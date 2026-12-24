@@ -1,0 +1,21 @@
+# Build & MyGo artifacts
+.mygo/
+build/
+dist/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Local user data & secrets
+data/
+.env
+.env.local
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

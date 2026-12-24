@@ -1,0 +1,139 @@
+package tgview
+
+import (
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+
+	"github.com/Annezx/TelegramGO/internal/app"
+	"github.com/Annezx/TelegramGO/internal/domain"
+)
+
+// settingsDialog configures Telegram API credentials, proxy settings, and logged-in accounts.
+func settingsDialog(mgr *app.AccountManager) {
+	hasStatus := ui.NewMemo(func() bool {
+		return mgr.State.SettingsMessage.Get() != ""
+	})
+
+	ui.Dialog(mgr.State.ShowSettings, func(panel ui.Element) {
+		panel.Style(s.Of(
+			s.Width(480),
+			s.Padding(22),
+			s.Radius(14),
+			s.Gap(12),
+		))
+
+		ui.Row().Style(s.Of(s.Width(s.Fill), s.Align(s.Center))).Children(func() {
+			ui.Text("TelegramGO 设置").Style(s.Of(s.FontSize(17), s.FontWeight(s.Bold), s.Grow(1)))
+			ui.Button("关闭").OnClick(func() {
+				mgr.State.ShowSettings.Set(false)
+			})
+		})
+
+		ui.Divider()
+
+		// Telegram API credentials section.
+		ui.Text("Telegram API 凭证（从 my.telegram.org 获取）").Style(s.Of(
+			s.FontSize(13),
+			s.FontWeight(s.Semibold),
+		))
+		ui.Row().Style(s.Of(s.Width(s.Fill), s.Gap(8))).Children(func() {
+			ui.TextInput(mgr.State.APIIDInput).
+				Placeholder("API ID (数字)").
+				Label("API ID").
+				Style(s.Width(140))
+			ui.TextInput(mgr.State.APIHashInput).
+				Placeholder("API Hash").
+				Label("API Hash").
+				Style(s.Grow(1))
+		})
+
+		// Network proxy section.
+		ui.Text("网络代理设置（SOCKS5 / HTTP / 直连）").Style(s.Of(
+			s.FontSize(13),
+			s.FontWeight(s.Semibold),
+		))
+		ui.Row().Style(s.Of(s.Width(s.Fill), s.Gap(8))).Children(func() {
+			ui.Select(mgr.State.ProxyTypeInput, []string{
+				string(domain.ProxyNone),
+				string(domain.ProxySOCKS5),
+				string(domain.ProxyHTTP),
+			}).Style(s.Width(110))
+			ui.TextInput(mgr.State.ProxyHostInput).
+				Placeholder("代理主机 (如 127.0.0.1)").
+				Label("代理主机").
+				Style(s.Grow(1))
+			ui.TextInput(mgr.State.ProxyPortInput).
+				Placeholder("端口").
+				Label("代理端口").
+				Style(s.Width(80))
+		})
+		ui.Row().Style(s.Of(s.Width(s.Fill), s.Gap(8))).Children(func() {
+			ui.TextInput(mgr.State.ProxyUserInput).
+				Placeholder("用户名（可选）").
+				Label("代理用户名").
+				Style(s.Grow(1))
+			ui.TextInput(mgr.State.ProxyPassInput).
+				Password(true).
+				Placeholder("密码（可选）").
+				Label("代理密码").
+				Style(s.Grow(1))
+		})
+
+		ui.Row().Style(s.Of(s.Width(s.Fill), s.Align(s.Center), s.Gap(8))).Children(func() {
+			ui.Show(hasStatus, func() {
+				ui.Text(mgr.State.SettingsMessage).Style(s.Of(
+					s.FontSize(12),
+					s.TextColor(colorBrand),
+					s.Grow(1),
+				))
+			})
+			ui.Spacer()
+			ui.PrimaryButton("保存配置").OnClick(func() {
+				mgr.SaveSettings()
+			})
+		})
+
+		ui.Divider()
+
+		// Multi-account overview.
+		ui.Row().Style(s.Of(s.Width(s.Fill), s.Align(s.Center))).Children(func() {
+			ui.Text("已登录账号（策略：仅活跃账号保活）").Style(s.Of(
+				s.FontSize(13),
+				s.FontWeight(s.Semibold),
+				s.Grow(1),
+			))
+			ui.Button("+ 添加账号").OnClick(func() {
+				mgr.State.ShowSettings.Set(false)
+				mgr.OpenAddAccountModal()
+			})
+		})
+
+		ui.Column().Style(s.Of(s.Width(s.Fill), s.Gap(6))).Children(func() {
+			ui.For(mgr.State.Accounts, func(a domain.AccountProfile) domain.AccountID {
+				return a.ID
+			}, func(acc domain.AccountProfile) {
+				id := acc.ID
+				ui.Row().Style(s.Of(
+					s.Width(s.Fill),
+					s.Padding(8, 10),
+					s.Radius(8),
+					s.Background(s.Palette.SurfaceHover),
+					s.Align(s.Center),
+					s.Gap(8),
+				)).Children(func() {
+					ui.Column().Style(s.Of(s.Grow(1), s.Gap(2))).Children(func() {
+						ui.Text(acc.DisplayName()).Style(s.Of(s.FontSize(13), s.FontWeight(s.Semibold)))
+						ui.Text(connectionLabel(acc.Connection)).Style(s.Of(s.FontSize(11), s.TextColor(s.Palette.TextMuted)))
+					})
+					ui.Button("切换").OnClick(func() {
+						mgr.SwitchAccount(id)
+						mgr.State.ShowSettings.Set(false)
+					})
+					ui.Button("退出").OnClick(func() {
+						mgr.LogoutAccount(id)
+					})
+				})
+			})
+		})
+	})
+}

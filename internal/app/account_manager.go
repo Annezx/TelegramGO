@@ -1,0 +1,1203 @@
+package app
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/Annezx/TelegramGO/internal/backend"
+	"github.com/Annezx/TelegramGO/internal/domain"
+	"github.com/Annezx/TelegramGO/internal/storage"
+)
+
+// AccountRuntime tracks the live connection, cache, and disconnect grace timer for one account.
+type AccountRuntime struct {
+	Profile         domain.AccountProfile
+	Cache           *storage.AccountCache
+	Session         storage.SessionStore
+	Backend         backend.Backend
+	Cancel          context.CancelFunc
+	DisconnectTimer *time.Timer
+	Connected       bool
+}
+
+// ManagerOptions configures AccountManager behavior.
+type ManagerOptions struct {
+	Registry        *storage.Registry
+	Factory         backend.Factory
+	Dispatcher      Dispatcher
+	DisconnectGrace time.Duration
+	SeedAccounts    []domain.AccountProfile
+	MockMode        bool
+}
+
+// AccountManager coordinates multi-account lifecycle under Active-Only Keep-Alive:
+// only the currently active account keeps its MTProto transport alive; inactive accounts
+// sleep after a short debounce grace period and catch up seamlessly upon switching back.
+type AccountManager struct {
+	mu              sync.Mutex
+	registry        *storage.Registry
+	factory         backend.Factory
+	dispatcher      Dispatcher
+	disconnectGrace time.Duration
+	mockMode        bool
+
+	State *RootState
+
+	runtimes    map[domain.AccountID]*AccountRuntime
+	activeID    domain.AccountID
+	pendingAuth *pendingAuthSession
+	nextLocalID atomic.Int64
+	rootCtx     context.Context
+	rootCancel  context.CancelFunc
+}
+
+type pendingAuthSession struct {
+	accountID     domain.AccountID
+	backend       backend.Backend
+	cancel        context.CancelFunc
+	phoneCodeHash string
+	phone         string
+}
+
+// NewAccountManager builds the coordinator, hydrates persisted or seeded accounts,
+// and prepares UI signals without starting network I/O until Start is called.
+func NewAccountManager(opts ManagerOptions) (*AccountManager, error) {
+	if opts.Registry == nil {
+		return nil, fmt.Errorf("registry is required")
+	}
+	if opts.Factory == nil {
+		return nil, fmt.Errorf("backend factory is required")
+	}
+	disp := opts.Dispatcher
+	if disp == nil {
+		disp = NewSerialDispatcher()
+	}
+	grace := opts.DisconnectGrace
+	if grace == 0 && !opts.MockMode {
+		grace = 3 * time.Second
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	m := &AccountManager{
+		registry:        opts.Registry,
+		factory:         opts.Factory,
+		dispatcher:      disp,
+		disconnectGrace: grace,
+		mockMode:        opts.MockMode,
+		State:           NewRootState(),
+		runtimes:        make(map[domain.AccountID]*AccountRuntime),
+		rootCtx:         ctx,
+		rootCancel:      cancel,
+	}
+
+	cfg := m.registry.Snapshot()
+	if len(cfg.Accounts) == 0 && len(opts.SeedAccounts) > 0 {
+		_ = m.registry.Update(func(c *storage.GlobalConfig) {
+			c.Accounts = append([]domain.AccountProfile(nil), opts.SeedAccounts...)
+			c.ActiveAccountID = opts.SeedAccounts[0].ID
+		})
+		cfg = m.registry.Snapshot()
+	}
+
+	// Populate settings signals from persisted config.
+	if cfg.Credentials.APIID > 0 {
+		m.State.APIIDInput.Set(strconv.Itoa(cfg.Credentials.APIID))
+	}
+	m.State.APIHashInput.Set(cfg.Credentials.APIHash)
+	if cfg.GlobalProxy.Type != "" {
+		m.State.ProxyTypeInput.Set(string(cfg.GlobalProxy.Type))
+	}
+	m.State.ProxyHostInput.Set(cfg.GlobalProxy.Host)
+	if cfg.GlobalProxy.Port > 0 {
+		m.State.ProxyPortInput.Set(strconv.Itoa(cfg.GlobalProxy.Port))
+	}
+	m.State.ProxyUserInput.Set(cfg.GlobalProxy.Username)
+	m.State.ProxyPassInput.Set(cfg.GlobalProxy.Password)
+	m.State.DarkMode.Set(cfg.DarkMode)
+
+	for i := range cfg.Accounts {
+		cfg.Accounts[i].Connection = domain.ConnSleeping
+		if _, err := m.ensureRuntimeLocked(cfg.Accounts[i]); err != nil {
+			return nil, err
+		}
+	}
+
+	m.State.Accounts.Set(cfg.Accounts)
+	if len(cfg.Accounts) > 0 {
+		active := cfg.ActiveAccountID
+		if active == "" || m.runtimes[active] == nil {
+			active = cfg.Accounts[0].ID
+		}
+		m.activeID = active
+		m.State.ActiveAccountID.Set(active)
+	}
+
+	return m, nil
+}
+
+// SetDispatcher installs the window's UI-thread dispatcher once the MyGo view mounts.
+func (m *AccountManager) SetDispatcher(d Dispatcher) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if d != nil {
+		m.dispatcher = d
+	}
+}
+
+// IsMockMode reports whether the client is running with the offline multi-account demo backend.
+func (m *AccountManager) IsMockMode() bool {
+	return m.mockMode
+}
+
+// Start activates the initial account (hydrating cache immediately, then dialing MTProto).
+func (m *AccountManager) Start() {
+	m.mu.Lock()
+	active := m.activeID
+	m.mu.Unlock()
+	if active != "" {
+		m.SwitchAccount(active)
+	}
+}
+
+// Close disconnects all active connections and releases resources.
+func (m *AccountManager) Close() {
+	m.rootCancel()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.pendingAuth != nil && m.pendingAuth.cancel != nil {
+		m.pendingAuth.cancel()
+		m.pendingAuth = nil
+	}
+	for _, rt := range m.runtimes {
+		if rt.DisconnectTimer != nil {
+			rt.DisconnectTimer.Stop()
+			rt.DisconnectTimer = nil
+		}
+		if rt.Cancel != nil {
+			rt.Cancel()
+			rt.Cancel = nil
+		}
+		if rt.Backend != nil {
+			_ = rt.Backend.Disconnect()
+		}
+	}
+}
+
+// SwitchAccount implements instant zero-flicker switching + Active-Only Keep-Alive scheduling:
+// 1. Hydrates the target account's local cache immediately onto the UI.
+// 2. Schedules a debounced disconnect for the previously active account.
+// 3. Connects the target account and performs incremental dialog/message sync.
+func (m *AccountManager) SwitchAccount(targetID domain.AccountID) {
+	m.mu.Lock()
+	target, ok := m.runtimes[targetID]
+	if !ok {
+		m.mu.Unlock()
+		return
+	}
+
+	prevID := m.activeID
+	var prev *AccountRuntime
+	if prevID != "" && prevID != targetID {
+		prev = m.runtimes[prevID]
+	}
+
+	// Cancel any pending disconnect if user switched back within the grace window.
+	if target.DisconnectTimer != nil {
+		target.DisconnectTimer.Stop()
+		target.DisconnectTimer = nil
+	}
+
+	m.activeID = targetID
+	_ = m.registry.Update(func(c *storage.GlobalConfig) {
+		c.ActiveAccountID = targetID
+	})
+
+	// Schedule graceful disconnect for the previous account (Active-Only Keep-Alive).
+	disconnectedPrevNow := false
+	if prev != nil {
+		disconnectedPrevNow = m.scheduleDisconnectLocked(prev)
+	}
+
+	cachedDialogs := target.Cache.Dialogs()
+	lastPeer := target.Cache.LastPeer()
+	if lastPeer.IsZero() && len(cachedDialogs) > 0 {
+		lastPeer = cachedDialogs[0].Peer
+	}
+	cachedMsgs := target.Cache.Messages(lastPeer)
+	savedDraft := target.Cache.Draft(lastPeer)
+	alreadyConnected := target.Connected
+	connState := target.Profile.Connection
+	if !alreadyConnected {
+		connState = domain.ConnConnecting
+	}
+	m.mu.Unlock()
+
+	if disconnectedPrevNow {
+		m.refreshAccountListAsync()
+	}
+
+	// Step 1: Hydrate target account immediately on the UI thread (zero blank screen).
+	m.post(func() {
+		m.State.ActiveAccountID.Set(targetID)
+		m.State.Connection.Set(connState)
+		if !alreadyConnected {
+			m.State.StatusBanner.Set("正在连接并同步增量消息…")
+		} else {
+			m.State.StatusBanner.Set("")
+		}
+		m.State.Dialogs.Set(cachedDialogs)
+		m.State.ActivePeer.Set(lastPeer)
+		m.State.Messages.Set(cachedMsgs)
+		m.State.Draft.Set(savedDraft)
+		m.State.ReplyToID.Set(0)
+		m.State.ReplyPreview.Set("")
+		m.State.SearchQuery.Set("")
+		m.State.FolderIndex.Set(0)
+	})
+
+	// Step 2: Connect target account if sleeping/disconnected, otherwise refresh history.
+	if !alreadyConnected {
+		m.connectRuntime(targetID)
+	} else if !lastPeer.IsZero() {
+		m.loadHistoryAsync(targetID, lastPeer)
+	}
+}
+
+// SwitchAccountByIndex supports Cmd/Ctrl+1..9 account rail shortcuts (1-based index).
+func (m *AccountManager) SwitchAccountByIndex(index int) {
+	accounts := m.State.Accounts.Peek()
+	if index < 1 || index > len(accounts) {
+		return
+	}
+	m.SwitchAccount(accounts[index-1].ID)
+}
+
+func (m *AccountManager) scheduleDisconnectLocked(rt *AccountRuntime) bool {
+	if rt.DisconnectTimer != nil {
+		rt.DisconnectTimer.Stop()
+	}
+	grace := m.disconnectGrace
+	if grace <= 0 {
+		m.disconnectRuntimeLocked(rt)
+		return true
+	}
+	rt.DisconnectTimer = time.AfterFunc(grace, func() {
+		m.mu.Lock()
+		if m.activeID == rt.Profile.ID {
+			m.mu.Unlock()
+			return
+		}
+		m.disconnectRuntimeLocked(rt)
+		m.mu.Unlock()
+		m.refreshAccountListAsync()
+	})
+	return false
+}
+
+func (m *AccountManager) disconnectRuntimeLocked(rt *AccountRuntime) {
+	if rt.DisconnectTimer != nil {
+		rt.DisconnectTimer.Stop()
+		rt.DisconnectTimer = nil
+	}
+	if rt.Cancel != nil {
+		rt.Cancel()
+		rt.Cancel = nil
+	}
+	if rt.Backend != nil {
+		_ = rt.Backend.Disconnect()
+	}
+	rt.Connected = false
+	rt.Profile.Connection = domain.ConnSleeping
+}
+
+func (m *AccountManager) connectRuntime(id domain.AccountID) {
+	m.mu.Lock()
+	rt, ok := m.runtimes[id]
+	if !ok {
+		m.mu.Unlock()
+		return
+	}
+	if rt.Backend == nil {
+		cfg := m.registry.Snapshot()
+		b, err := m.factory(backend.Config{
+			Account:      rt.Profile,
+			GlobalProxy:  cfg.GlobalProxy,
+			Credentials:  cfg.Credentials,
+			SessionStore: rt.Session,
+		})
+		if err != nil {
+			m.mu.Unlock()
+			m.post(func() {
+				if m.State.ActiveAccountID.Peek() == id {
+					m.State.Connection.Set(domain.ConnError)
+					m.State.StatusBanner.Set(err.Error())
+				}
+			})
+			return
+		}
+		rt.Backend = b
+	}
+	runCtx, cancel := context.WithCancel(m.rootCtx)
+	rt.Cancel = cancel
+	b := rt.Backend
+	m.mu.Unlock()
+
+	go func() {
+		_ = b.Connect(runCtx, func(ev domain.Event) {
+			m.handleBackendEvent(ev)
+		})
+	}()
+}
+
+func (m *AccountManager) handleBackendEvent(ev domain.Event) {
+	m.mu.Lock()
+	rt, ok := m.runtimes[ev.AccountID]
+	if !ok {
+		m.mu.Unlock()
+		return
+	}
+	isActive := m.activeID == ev.AccountID
+
+	switch ev.Kind {
+	case domain.EventConnectionChanged:
+		rt.Profile.Connection = ev.Connection
+		rt.Connected = ev.Connection == domain.ConnConnected
+		m.mu.Unlock()
+		m.refreshAccountListAsync()
+		if isActive {
+			m.post(func() {
+				m.State.Connection.Set(ev.Connection)
+				switch ev.Connection {
+				case domain.ConnConnecting:
+					m.State.StatusBanner.Set("正在建立 MTProto 连接…")
+				case domain.ConnSyncing:
+					m.State.StatusBanner.Set("正在补齐离线消息差量…")
+				case domain.ConnConnected:
+					m.State.StatusBanner.Set("")
+				case domain.ConnError:
+					m.State.StatusBanner.Set("连接异常：" + ev.ErrorText)
+				}
+			})
+		}
+
+	case domain.EventDialogsSynced:
+		dialogs := ev.Dialogs
+		sortDialogs(dialogs)
+		_ = rt.Cache.SaveDialogs(dialogs)
+		totalUnread := sumUnread(dialogs)
+		rt.Profile.LastUnread = totalUnread
+		_ = m.registry.Update(func(c *storage.GlobalConfig) {
+			for i := range c.Accounts {
+				if c.Accounts[i].ID == ev.AccountID {
+					c.Accounts[i].LastUnread = totalUnread
+					break
+				}
+			}
+		})
+		selectedPeer := rt.Cache.LastPeer()
+		if selectedPeer.IsZero() && len(dialogs) > 0 {
+			selectedPeer = dialogs[0].Peer
+			_ = rt.Cache.SaveLastPeer(selectedPeer)
+		}
+		m.mu.Unlock()
+
+		m.refreshAccountListAsync()
+		if isActive {
+			m.post(func() {
+				m.State.Dialogs.Set(dialogs)
+				if m.State.ActivePeer.Peek().IsZero() && !selectedPeer.IsZero() {
+					m.State.ActivePeer.Set(selectedPeer)
+				}
+			})
+			if !selectedPeer.IsZero() {
+				m.loadHistoryAsync(ev.AccountID, selectedPeer)
+			}
+		}
+
+	case domain.EventNewMessage:
+		if ev.Message == nil {
+			m.mu.Unlock()
+			return
+		}
+		msg := *ev.Message
+		msgs := rt.Cache.Messages(msg.Peer)
+		msgs = appendUniqueMessage(msgs, msg)
+		_ = rt.Cache.SaveMessages(msg.Peer, msgs)
+
+		dialogs := rt.Cache.Dialogs()
+		updated := false
+		for i := range dialogs {
+			if dialogs[i].Peer == msg.Peer {
+				dialogs[i].LastMessageID = msg.ID
+				dialogs[i].LastMessageSender = msg.SenderName
+				dialogs[i].LastMessageText = msg.Text
+				dialogs[i].LastMessageAt = msg.Date
+				if !msg.Outgoing && (!isActive || rt.Cache.LastPeer() != msg.Peer) {
+					dialogs[i].UnreadCount++
+				}
+				updated = true
+				break
+			}
+		}
+		if updated {
+			sortDialogs(dialogs)
+			_ = rt.Cache.SaveDialogs(dialogs)
+			rt.Profile.LastUnread = sumUnread(dialogs)
+		}
+		m.mu.Unlock()
+
+		m.refreshAccountListAsync()
+		if isActive {
+			m.post(func() {
+				if updated {
+					m.State.Dialogs.Set(dialogs)
+				}
+				if m.State.ActivePeer.Peek() == msg.Peer {
+					m.State.Messages.Set(msgs)
+				}
+			})
+		}
+
+	case domain.EventProfileUpdated:
+		if ev.Profile != nil {
+			rt.Profile.FirstName = ev.Profile.FirstName
+			rt.Profile.LastName = ev.Profile.LastName
+			rt.Profile.Username = ev.Profile.Username
+			rt.Profile.Phone = ev.Profile.Phone
+			rt.Profile.UserID = ev.Profile.UserID
+			_ = m.registry.Update(func(c *storage.GlobalConfig) {
+				for i := range c.Accounts {
+					if c.Accounts[i].ID == ev.AccountID {
+						c.Accounts[i].FirstName = ev.Profile.FirstName
+						c.Accounts[i].LastName = ev.Profile.LastName
+						c.Accounts[i].Username = ev.Profile.Username
+						c.Accounts[i].Phone = ev.Profile.Phone
+						c.Accounts[i].UserID = ev.Profile.UserID
+						break
+					}
+				}
+			})
+		}
+		m.mu.Unlock()
+		m.refreshAccountListAsync()
+
+	default:
+		m.mu.Unlock()
+	}
+}
+
+// SelectPeer switches the active conversation, hydrates cached messages, and marks read.
+func (m *AccountManager) SelectPeer(peer domain.PeerKey) {
+	if peer.IsZero() {
+		return
+	}
+	m.mu.Lock()
+	id := m.activeID
+	rt, ok := m.runtimes[id]
+	if !ok {
+		m.mu.Unlock()
+		return
+	}
+
+	// Persist current draft before leaving previous peer.
+	prevPeer := m.State.ActivePeer.Peek()
+	if !prevPeer.IsZero() && prevPeer != peer {
+		_ = rt.Cache.SaveDraft(prevPeer, m.State.Draft.Peek())
+	}
+
+	_ = rt.Cache.SaveLastPeer(peer)
+	cachedMsgs := rt.Cache.Messages(peer)
+	draft := rt.Cache.Draft(peer)
+
+	// Optimistically clear unread count for selected dialog.
+	dialogs := rt.Cache.Dialogs()
+	var maxID int64
+	changed := false
+	for i := range dialogs {
+		if dialogs[i].Peer == peer {
+			maxID = dialogs[i].LastMessageID
+			if dialogs[i].UnreadCount > 0 {
+				dialogs[i].UnreadCount = 0
+				changed = true
+			}
+			break
+		}
+	}
+	if changed {
+		_ = rt.Cache.SaveDialogs(dialogs)
+		rt.Profile.LastUnread = sumUnread(dialogs)
+	}
+	b := rt.Backend
+	m.mu.Unlock()
+
+	m.post(func() {
+		m.State.ActivePeer.Set(peer)
+		m.State.Messages.Set(cachedMsgs)
+		m.State.Draft.Set(draft)
+		m.State.ReplyToID.Set(0)
+		m.State.ReplyPreview.Set("")
+		if changed {
+			m.State.Dialogs.Set(dialogs)
+		}
+	})
+	if changed {
+		m.refreshAccountListAsync()
+		if b != nil && maxID > 0 {
+			go func() {
+				ctx, cancel := context.WithTimeout(m.rootCtx, 10*time.Second)
+				defer cancel()
+				_ = b.MarkRead(ctx, peer, maxID)
+			}()
+		}
+	}
+	m.loadHistoryAsync(id, peer)
+}
+
+func (m *AccountManager) loadHistoryAsync(id domain.AccountID, peer domain.PeerKey) {
+	m.mu.Lock()
+	rt, ok := m.runtimes[id]
+	if !ok || rt.Backend == nil {
+		m.mu.Unlock()
+		return
+	}
+	b := rt.Backend
+	m.mu.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(m.rootCtx, 15*time.Second)
+		defer cancel()
+		msgs, err := b.LoadHistory(ctx, peer, 0, 50)
+		if err != nil {
+			return
+		}
+		m.mu.Lock()
+		rt, ok := m.runtimes[id]
+		if !ok {
+			m.mu.Unlock()
+			return
+		}
+		_ = rt.Cache.SaveMessages(peer, msgs)
+		stillActive := m.activeID == id
+		m.mu.Unlock()
+
+		if stillActive {
+			m.post(func() {
+				if m.State.ActivePeer.Peek() == peer {
+					m.State.Messages.Set(msgs)
+				}
+			})
+		}
+	}()
+}
+
+// SendDraft performs optimistic sending for the current draft in the active peer.
+func (m *AccountManager) SendDraft() {
+	text := strings.TrimSpace(m.State.Draft.Peek())
+	peer := m.State.ActivePeer.Peek()
+	replyTo := m.State.ReplyToID.Peek()
+	replyPreview := m.State.ReplyPreview.Peek()
+	if text == "" || peer.IsZero() {
+		return
+	}
+
+	m.mu.Lock()
+	id := m.activeID
+	rt, ok := m.runtimes[id]
+	if !ok {
+		m.mu.Unlock()
+		return
+	}
+	localID := -m.nextLocalID.Add(1)
+	randomID := time.Now().UnixNano()
+	optimistic := domain.Message{
+		ID:           localID,
+		LocalID:      localID,
+		Peer:         peer,
+		SenderID:     rt.Profile.UserID,
+		SenderName:   rt.Profile.DisplayName(),
+		Outgoing:     true,
+		Date:         time.Now(),
+		ReplyToID:    replyTo,
+		ReplyPreview: replyPreview,
+		Text:         text,
+		Status:       domain.StatusSending,
+		RandomID:     randomID,
+	}
+
+	msgs := append(rt.Cache.Messages(peer), optimistic)
+	_ = rt.Cache.SaveMessages(peer, msgs)
+	_ = rt.Cache.SaveDraft(peer, "")
+
+	dialogs := rt.Cache.Dialogs()
+	for i := range dialogs {
+		if dialogs[i].Peer == peer {
+			dialogs[i].LastMessageSender = rt.Profile.DisplayName()
+			dialogs[i].LastMessageText = text
+			dialogs[i].LastMessageAt = optimistic.Date
+			dialogs[i].Draft = ""
+			break
+		}
+	}
+	sortDialogs(dialogs)
+	_ = rt.Cache.SaveDialogs(dialogs)
+	b := rt.Backend
+	m.mu.Unlock()
+
+	m.post(func() {
+		m.State.Draft.Set("")
+		m.State.ReplyToID.Set(0)
+		m.State.ReplyPreview.Set("")
+		m.State.Messages.Set(msgs)
+		m.State.Dialogs.Set(dialogs)
+	})
+
+	if b == nil {
+		return
+	}
+
+	go func() {
+		ctx, cancel := context.WithTimeout(m.rootCtx, 15*time.Second)
+		defer cancel()
+		sent, err := b.SendMessage(ctx, peer, text, replyTo, randomID)
+
+		m.mu.Lock()
+		rt, ok := m.runtimes[id]
+		if !ok {
+			m.mu.Unlock()
+			return
+		}
+		cur := rt.Cache.Messages(peer)
+		for i := range cur {
+			if cur[i].LocalID == localID {
+				if err != nil {
+					cur[i].Status = domain.StatusFailed
+				} else if sent != nil {
+					cur[i].ID = sent.ID
+					cur[i].Status = domain.StatusSent
+					cur[i].Date = sent.Date
+				}
+				break
+			}
+		}
+		_ = rt.Cache.SaveMessages(peer, cur)
+		stillActive := m.activeID == id
+		m.mu.Unlock()
+
+		if stillActive {
+			m.post(func() {
+				if m.State.ActivePeer.Peek() == peer {
+					m.State.Messages.Set(cur)
+				}
+			})
+		}
+	}()
+}
+
+// SetReply targets a specific message for replying in the composer.
+func (m *AccountManager) SetReply(msg domain.Message) {
+	m.post(func() {
+		m.State.ReplyToID.Set(msg.ID)
+		preview := msg.Text
+		if len([]rune(preview)) > 60 {
+			preview = string([]rune(preview)[:60]) + "…"
+		}
+		m.State.ReplyPreview.Set(msg.SenderName + ": " + preview)
+	})
+}
+
+// ClearReply removes the active reply quote bar.
+func (m *AccountManager) ClearReply() {
+	m.post(func() {
+		m.State.ReplyToID.Set(0)
+		m.State.ReplyPreview.Set("")
+	})
+}
+
+// ToggleDarkMode flips light/dark mode and persists the preference.
+func (m *AccountManager) ToggleDarkMode() {
+	next := !m.State.DarkMode.Peek()
+	_ = m.registry.Update(func(c *storage.GlobalConfig) {
+		c.DarkMode = next
+	})
+	m.post(func() {
+		m.State.DarkMode.Set(next)
+	})
+}
+
+// OpenAddAccountModal starts an isolated login flow without disrupting the current active account.
+func (m *AccountManager) OpenAddAccountModal() {
+	m.CancelPendingAuth()
+	m.post(func() {
+		m.State.AuthStep.Set(domain.AuthStepPhone)
+		m.State.AuthPhone.Set("")
+		m.State.AuthCode.Set("")
+		m.State.AuthPassword.Set("")
+		m.State.AuthPasswordHint.Set("")
+		m.State.AuthQRURL.Set("")
+		m.State.AuthLoading.Set(false)
+		m.State.AuthError.Set("")
+		m.State.ShowAddAccount.Set(true)
+	})
+}
+
+// CancelPendingAuth aborts any in-progress login modal and keeps the current active account untouched.
+func (m *AccountManager) CancelPendingAuth() {
+	m.mu.Lock()
+	pa := m.pendingAuth
+	m.pendingAuth = nil
+	m.mu.Unlock()
+
+	if pa != nil {
+		if pa.cancel != nil {
+			pa.cancel()
+		}
+		if pa.backend != nil {
+			_ = pa.backend.Disconnect()
+		}
+		_ = m.registry.RemoveAccountDir(pa.accountID)
+	}
+	m.post(func() {
+		m.State.ShowAddAccount.Set(false)
+		m.State.AuthLoading.Set(false)
+		m.State.AuthError.Set("")
+	})
+}
+
+func (m *AccountManager) ensurePendingAuth() (*pendingAuthSession, error) {
+	m.mu.Lock()
+	if m.pendingAuth != nil {
+		pa := m.pendingAuth
+		m.mu.Unlock()
+		return pa, nil
+	}
+
+	accID := domain.AccountID(fmt.Sprintf("acc_%d", time.Now().UnixNano()))
+	dir, err := m.registry.EnsureAccountDir(accID)
+	if err != nil {
+		m.mu.Unlock()
+		return nil, err
+	}
+	sess := storage.NewEncryptedSessionFile(m.registry.BaseDir(), dir)
+	cfg := m.registry.Snapshot()
+	b, err := m.factory(backend.Config{
+		Account:      domain.AccountProfile{ID: accID},
+		GlobalProxy:  cfg.GlobalProxy,
+		Credentials:  cfg.Credentials,
+		SessionStore: sess,
+	})
+	if err != nil {
+		m.mu.Unlock()
+		_ = m.registry.RemoveAccountDir(accID)
+		return nil, err
+	}
+	authCtx, cancel := context.WithCancel(m.rootCtx)
+	pa := &pendingAuthSession{
+		accountID: accID,
+		backend:   b,
+		cancel:    cancel,
+	}
+	m.pendingAuth = pa
+	m.mu.Unlock()
+
+	go func() {
+		_ = b.Connect(authCtx, func(domain.Event) {})
+	}()
+	return pa, nil
+}
+
+// SubmitPhone sends a Telegram verification code for a new account.
+func (m *AccountManager) SubmitPhone() {
+	phone := strings.TrimSpace(m.State.AuthPhone.Peek())
+	m.post(func() {
+		m.State.AuthLoading.Set(true)
+		m.State.AuthError.Set("")
+	})
+	go func() {
+		pa, err := m.ensurePendingAuth()
+		if err != nil {
+			m.post(func() {
+				m.State.AuthLoading.Set(false)
+				m.State.AuthError.Set(err.Error())
+			})
+			return
+		}
+		ctx, cancel := context.WithTimeout(m.rootCtx, 20*time.Second)
+		defer cancel()
+		hash, err := pa.backend.SendCode(ctx, phone)
+		if err != nil {
+			m.post(func() {
+				m.State.AuthLoading.Set(false)
+				m.State.AuthError.Set(err.Error())
+			})
+			return
+		}
+		m.mu.Lock()
+		if m.pendingAuth == pa {
+			pa.phone = phone
+			pa.phoneCodeHash = hash
+		}
+		m.mu.Unlock()
+
+		m.post(func() {
+			m.State.AuthLoading.Set(false)
+			m.State.AuthCode.Set("")
+			m.State.AuthStep.Set(domain.AuthStepCode)
+		})
+	}()
+}
+
+// SubmitAuthCode verifies the OTP code (or transitions to 2FA password step).
+func (m *AccountManager) SubmitAuthCode(code string) {
+	if code == "" {
+		code = m.State.AuthCode.Peek()
+	}
+	m.post(func() {
+		m.State.AuthLoading.Set(true)
+		m.State.AuthError.Set("")
+	})
+	go func() {
+		m.mu.Lock()
+		pa := m.pendingAuth
+		m.mu.Unlock()
+		if pa == nil {
+			m.post(func() {
+				m.State.AuthLoading.Set(false)
+				m.State.AuthError.Set("登录会话已失效，请重新输入手机号")
+				m.State.AuthStep.Set(domain.AuthStepPhone)
+			})
+			return
+		}
+		ctx, cancel := context.WithTimeout(m.rootCtx, 20*time.Second)
+		defer cancel()
+		needsPwd, hint, profile, err := pa.backend.SignInCode(ctx, pa.phone, pa.phoneCodeHash, code)
+		if err != nil {
+			m.post(func() {
+				m.State.AuthLoading.Set(false)
+				m.State.AuthError.Set(err.Error())
+			})
+			return
+		}
+		if needsPwd {
+			m.post(func() {
+				m.State.AuthLoading.Set(false)
+				m.State.AuthPassword.Set("")
+				m.State.AuthPasswordHint.Set(hint)
+				m.State.AuthStep.Set(domain.AuthStepPassword)
+			})
+			return
+		}
+		m.finishLogin(pa, profile)
+	}()
+}
+
+// SubmitAuthPassword completes 2FA verification for a new account.
+func (m *AccountManager) SubmitAuthPassword() {
+	pwd := m.State.AuthPassword.Peek()
+	m.post(func() {
+		m.State.AuthLoading.Set(true)
+		m.State.AuthError.Set("")
+	})
+	go func() {
+		m.mu.Lock()
+		pa := m.pendingAuth
+		m.mu.Unlock()
+		if pa == nil {
+			m.post(func() {
+				m.State.AuthLoading.Set(false)
+				m.State.AuthError.Set("登录会话已失效")
+			})
+			return
+		}
+		ctx, cancel := context.WithTimeout(m.rootCtx, 20*time.Second)
+		defer cancel()
+		profile, err := pa.backend.SignInPassword(ctx, pwd)
+		if err != nil {
+			m.post(func() {
+				m.State.AuthLoading.Set(false)
+				m.State.AuthError.Set(err.Error())
+			})
+			return
+		}
+		m.finishLogin(pa, profile)
+	}()
+}
+
+// StartQRAuth begins QR login inside the auth view/modal.
+func (m *AccountManager) StartQRAuth() {
+	m.post(func() {
+		m.State.AuthStep.Set(domain.AuthStepQR)
+		m.State.AuthLoading.Set(true)
+		m.State.AuthError.Set("")
+		m.State.AuthQRURL.Set("")
+	})
+	go func() {
+		pa, err := m.ensurePendingAuth()
+		if err != nil {
+			m.post(func() {
+				m.State.AuthLoading.Set(false)
+				m.State.AuthError.Set(err.Error())
+			})
+			return
+		}
+		ctx, cancel := context.WithTimeout(m.rootCtx, 2*time.Minute)
+		defer cancel()
+		profile, err := pa.backend.StartQRLogin(ctx, func(url string, _ time.Time) {
+			m.post(func() {
+				m.State.AuthLoading.Set(false)
+				m.State.AuthQRURL.Set(url)
+			})
+		})
+		if err != nil {
+			if ctx.Err() == nil {
+				m.post(func() {
+					m.State.AuthLoading.Set(false)
+					m.State.AuthError.Set(err.Error())
+				})
+			}
+			return
+		}
+		m.finishLogin(pa, profile)
+	}()
+}
+
+func (m *AccountManager) finishLogin(pa *pendingAuthSession, profile *domain.AccountProfile) {
+	if profile == nil {
+		return
+	}
+	profile.ID = pa.accountID
+	profile.LastActiveAt = time.Now()
+	profile.Connection = domain.ConnSleeping
+
+	m.mu.Lock()
+	if m.pendingAuth == pa {
+		m.pendingAuth = nil
+	}
+	// Close the temporary auth-stage connection cleanly; SwitchAccount will connect it as the active runtime.
+	if pa.cancel != nil {
+		pa.cancel()
+	}
+	_ = pa.backend.Disconnect()
+
+	_ = m.registry.Update(func(c *storage.GlobalConfig) {
+		c.Accounts = append(c.Accounts, *profile)
+		c.ActiveAccountID = profile.ID
+	})
+	_, _ = m.ensureRuntimeLocked(*profile)
+	m.mu.Unlock()
+
+	m.refreshAccountListAsync()
+	m.post(func() {
+		m.State.AuthLoading.Set(false)
+		m.State.ShowAddAccount.Set(false)
+	})
+	m.SwitchAccount(profile.ID)
+}
+
+// LogoutAccount logs out and removes one account's isolated directory, then switches to another if available.
+func (m *AccountManager) LogoutAccount(id domain.AccountID) {
+	m.mu.Lock()
+	rt, ok := m.runtimes[id]
+	if !ok {
+		m.mu.Unlock()
+		return
+	}
+	if rt.DisconnectTimer != nil {
+		rt.DisconnectTimer.Stop()
+	}
+	if rt.Cancel != nil {
+		rt.Cancel()
+	}
+	b := rt.Backend
+	delete(m.runtimes, id)
+
+	var nextActive domain.AccountID
+	_ = m.registry.Update(func(c *storage.GlobalConfig) {
+		filtered := make([]domain.AccountProfile, 0, len(c.Accounts))
+		for _, a := range c.Accounts {
+			if a.ID != id {
+				filtered = append(filtered, a)
+			}
+		}
+		c.Accounts = filtered
+		if c.ActiveAccountID == id {
+			if len(filtered) > 0 {
+				c.ActiveAccountID = filtered[0].ID
+			} else {
+				c.ActiveAccountID = ""
+			}
+		}
+		nextActive = c.ActiveAccountID
+	})
+	wasActive := m.activeID == id
+	if wasActive {
+		m.activeID = nextActive
+	}
+	m.mu.Unlock()
+
+	if b != nil {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = b.LogOut(ctx)
+			_ = m.registry.RemoveAccountDir(id)
+		}()
+	} else {
+		_ = m.registry.RemoveAccountDir(id)
+	}
+
+	m.refreshAccountListAsync()
+	if wasActive {
+		if nextActive != "" {
+			m.SwitchAccount(nextActive)
+		} else {
+			m.post(func() {
+				m.State.ActiveAccountID.Set("")
+				m.State.Dialogs.Set(nil)
+				m.State.Messages.Set(nil)
+				m.State.ActivePeer.Set(domain.PeerKey{})
+				m.State.Connection.Set(domain.ConnDisconnected)
+				m.State.AuthStep.Set(domain.AuthStepPhone)
+			})
+		}
+	}
+}
+
+// SaveSettings persists API credentials and global proxy configuration.
+func (m *AccountManager) SaveSettings() {
+	apiID, _ := strconv.Atoi(strings.TrimSpace(m.State.APIIDInput.Peek()))
+	apiHash := strings.TrimSpace(m.State.APIHashInput.Peek())
+	proxyType := domain.ProxyType(strings.TrimSpace(m.State.ProxyTypeInput.Peek()))
+	if proxyType == "" {
+		proxyType = domain.ProxyNone
+	}
+	proxyPort, _ := strconv.Atoi(strings.TrimSpace(m.State.ProxyPortInput.Peek()))
+
+	err := m.registry.Update(func(c *storage.GlobalConfig) {
+		c.Credentials = domain.APICredentials{APIID: apiID, APIHash: apiHash}
+		c.GlobalProxy = domain.ProxyConfig{
+			Type:     proxyType,
+			Host:     strings.TrimSpace(m.State.ProxyHostInput.Peek()),
+			Port:     proxyPort,
+			Username: strings.TrimSpace(m.State.ProxyUserInput.Peek()),
+			Password: strings.TrimSpace(m.State.ProxyPassInput.Peek()),
+		}
+	})
+	m.post(func() {
+		if err != nil {
+			m.State.SettingsMessage.Set("保存失败：" + err.Error())
+		} else {
+			m.State.SettingsMessage.Set("已保存配置，重新连接后生效")
+		}
+	})
+}
+
+func (m *AccountManager) ensureRuntimeLocked(profile domain.AccountProfile) (*AccountRuntime, error) {
+	if existing, ok := m.runtimes[profile.ID]; ok {
+		return existing, nil
+	}
+	dir, err := m.registry.EnsureAccountDir(profile.ID)
+	if err != nil {
+		return nil, err
+	}
+	cache, err := storage.OpenAccountCache(dir)
+	if err != nil {
+		return nil, err
+	}
+	sess := storage.NewEncryptedSessionFile(m.registry.BaseDir(), dir)
+	rt := &AccountRuntime{
+		Profile: profile,
+		Cache:   cache,
+		Session: sess,
+	}
+	m.runtimes[profile.ID] = rt
+	return rt, nil
+}
+
+func (m *AccountManager) refreshAccountListAsync() {
+	cfg := m.registry.Snapshot()
+	m.mu.Lock()
+	out := make([]domain.AccountProfile, 0, len(cfg.Accounts))
+	for _, acc := range cfg.Accounts {
+		if rt, ok := m.runtimes[acc.ID]; ok {
+			acc.Connection = rt.Profile.Connection
+			acc.LastUnread = rt.Profile.LastUnread
+		}
+		out = append(out, acc)
+	}
+	m.mu.Unlock()
+
+	m.post(func() {
+		m.State.Accounts.Set(out)
+	})
+}
+
+func (m *AccountManager) post(fn func()) {
+	m.mu.Lock()
+	d := m.dispatcher
+	m.mu.Unlock()
+	if d != nil {
+		d.Post(fn)
+	} else {
+		fn()
+	}
+}
+
+// ActiveRuntimeState returns the connection state of a given account (used in tests and status displays).
+func (m *AccountManager) AccountConnection(id domain.AccountID) domain.ConnectionState {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if rt, ok := m.runtimes[id]; ok {
+		return rt.Profile.Connection
+	}
+	return domain.ConnDisconnected
+}
+
+func sortDialogs(ds []domain.Dialog) {
+	slices.SortFunc(ds, func(a, b domain.Dialog) int {
+		if a.IsPinned != b.IsPinned {
+			if a.IsPinned {
+				return -1
+			}
+			return 1
+		}
+		if a.IsPinned && b.IsPinned && a.PinnedOrder != b.PinnedOrder {
+			if a.PinnedOrder < b.PinnedOrder {
+				return -1
+			}
+			return 1
+		}
+		if a.LastMessageAt.After(b.LastMessageAt) {
+			return -1
+		}
+		if a.LastMessageAt.Before(b.LastMessageAt) {
+			return 1
+		}
+		return 0
+	})
+}
+
+func sumUnread(ds []domain.Dialog) int {
+	total := 0
+	for _, d := range ds {
+		if !d.IsMuted {
+			total += d.UnreadCount
+		}
+	}
+	return total
+}
+
+func appendUniqueMessage(list []domain.Message, msg domain.Message) []domain.Message {
+	for i := range list {
+		if (msg.ID > 0 && list[i].ID == msg.ID) || (msg.RandomID != 0 && list[i].RandomID == msg.RandomID) {
+			list[i] = msg
+			return list
+		}
+	}
+	return append(list, msg)
+}

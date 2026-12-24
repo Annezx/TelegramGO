@@ -1,0 +1,109 @@
+package main
+
+import (
+	"flag"
+	"log"
+	"os"
+	"path/filepath"
+	"strconv"
+
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
+
+	"github.com/Annezx/TelegramGO/internal/app"
+	"github.com/Annezx/TelegramGO/internal/backend"
+	"github.com/Annezx/TelegramGO/internal/backend/gotd"
+	"github.com/Annezx/TelegramGO/internal/backend/mock"
+	"github.com/Annezx/TelegramGO/internal/domain"
+	"github.com/Annezx/TelegramGO/internal/storage"
+	tgview "github.com/Annezx/TelegramGO/internal/ui"
+)
+
+func main() {
+	mockFlag := flag.Bool("mock", false, "以多账号离线演示模式启动（无需 Telegram API 凭证）")
+	realFlag := flag.Bool("real", false, "强制使用真实 gotd/td MTProto 协议连接")
+	dataDirFlag := flag.String("data", "", "本地数据存储目录（默认位于系统用户配置目录）")
+	flag.Parse()
+
+	dataDir := *dataDirFlag
+	if dataDir == "" {
+		if cfgDir, err := os.UserConfigDir(); err == nil {
+			dataDir = filepath.Join(cfgDir, "TelegramGO")
+		} else {
+			dataDir = filepath.Join(".", "data")
+		}
+	}
+
+	reg, err := storage.OpenRegistry(dataDir)
+	if err != nil {
+		log.Fatalf("初始化存储注册表失败: %v", err)
+	}
+
+	// Load TELEGRAM_API_ID / TELEGRAM_API_HASH from environment if provided.
+	envAPIID, _ := strconv.Atoi(os.Getenv("TELEGRAM_API_ID"))
+	envAPIHash := os.Getenv("TELEGRAM_API_HASH")
+	if envAPIID > 0 && envAPIHash != "" {
+		_ = reg.Update(func(c *storage.GlobalConfig) {
+			c.Credentials = domain.APICredentials{APIID: envAPIID, APIHash: envAPIHash}
+		})
+	}
+
+	snap := reg.Snapshot()
+	useMock := *mockFlag || (!*realFlag && !snap.Credentials.Valid() && len(snap.Accounts) == 0)
+
+	var (
+		factory backend.Factory
+		seeds   []domain.AccountProfile
+	)
+	if useMock {
+		factory = mock.NewFactory()
+		seeds = mock.SeedAccounts()
+	} else {
+		factory = gotd.NewFactory()
+	}
+
+	mgr, err := app.NewAccountManager(app.ManagerOptions{
+		Registry:     reg,
+		Factory:      factory,
+		SeedAccounts: seeds,
+		MockMode:     useMock,
+	})
+	if err != nil {
+		log.Fatalf("初始化 AccountManager 失败: %v", err)
+	}
+	defer mgr.Close()
+
+	mygo.App.SetName("TelegramGO")
+	if mgr.State.DarkMode.Peek() {
+		mygo.Theme.SetSource(mygo.ThemeDark)
+	} else {
+		mygo.Theme.SetSource(mygo.ThemeSystem)
+	}
+
+	mygo.App.WhenReady(func() {
+		win := mygo.NewWindow(mygo.WindowOptions{
+			Title:     "TelegramGO",
+			Width:     1120,
+			Height:    720,
+			MinWidth:  780,
+			MinHeight: 520,
+			Content:   ui.View(tgview.RootView(mgr)),
+		})
+		_ = win
+
+		// Sync runtime theme switches with native window appearance.
+		ui.Watch(mgr.State.DarkMode.Get, func(dark, _ bool) {
+			if dark {
+				mygo.Theme.SetSource(mygo.ThemeDark)
+			} else {
+				mygo.Theme.SetSource(mygo.ThemeLight)
+			}
+		})
+
+		mgr.Start()
+	})
+
+	if err := mygo.App.Run(); err != nil {
+		log.Fatal(err)
+	}
+}

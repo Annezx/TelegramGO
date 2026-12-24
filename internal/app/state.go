@@ -1,0 +1,136 @@
+package app
+
+import (
+	"sync"
+
+	"github.com/egoist/mygo/ui"
+
+	"github.com/Annezx/TelegramGO/internal/domain"
+)
+
+// Dispatcher marshals state updates from background goroutines onto the MyGo UI main thread.
+type Dispatcher interface {
+	Post(fn func())
+}
+
+// SerialDispatcher serializes callbacks under a mutex to emulate MyGo's single-threaded
+// UI main loop in headless non-window unit tests.
+type SerialDispatcher struct {
+	mu sync.Mutex
+}
+
+// NewSerialDispatcher constructs a mutex-serialized test dispatcher.
+func NewSerialDispatcher() *SerialDispatcher {
+	return &SerialDispatcher{}
+}
+
+// Post runs fn exclusively, ensuring MyGo Signals are never accessed concurrently.
+func (d *SerialDispatcher) Post(fn func()) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	fn()
+}
+
+// RootState holds reactive MyGo signals shared across the entire window.
+type RootState struct {
+	Accounts        *ui.Signal[[]domain.AccountProfile]
+	ActiveAccountID *ui.Signal[domain.AccountID]
+
+	// Active account view signals (hydrated immediately from local cache on switch).
+	Connection   *ui.Signal[domain.ConnectionState]
+	StatusBanner *ui.Signal[string]
+	Dialogs      *ui.Signal[[]domain.Dialog]
+	ActivePeer   *ui.Signal[domain.PeerKey]
+	Messages     *ui.Signal[[]domain.Message]
+	SearchQuery  *ui.Signal[string]
+	FolderIndex  *ui.Signal[int]
+	Draft        *ui.Signal[string]
+	ReplyToID    *ui.Signal[int64]
+	ReplyPreview *ui.Signal[string]
+
+	// Overlays & workspace chrome.
+	ShowInfoDrawer *ui.Signal[bool]
+	ShowSettings   *ui.Signal[bool]
+	ShowAddAccount *ui.Signal[bool]
+	DarkMode       *ui.Signal[bool]
+	SplitSize      *ui.Signal[float32]
+
+	// Auth modal / first-login state.
+	AuthStep         *ui.Signal[domain.AuthStep]
+	AuthPhone        *ui.Signal[string]
+	AuthCode         *ui.Signal[string]
+	AuthPassword     *ui.Signal[string]
+	AuthPasswordHint *ui.Signal[string]
+	AuthQRURL        *ui.Signal[string]
+	AuthLoading      *ui.Signal[bool]
+	AuthError        *ui.Signal[string]
+
+	// Settings form signals.
+	APIIDInput      *ui.Signal[string]
+	APIHashInput    *ui.Signal[string]
+	ProxyTypeInput  *ui.Signal[string]
+	ProxyHostInput  *ui.Signal[string]
+	ProxyPortInput  *ui.Signal[string]
+	ProxyUserInput  *ui.Signal[string]
+	ProxyPassInput  *ui.Signal[string]
+	SettingsMessage *ui.Signal[string]
+}
+
+// NewRootState initializes all MyGo UI signals with sensible defaults.
+func NewRootState() *RootState {
+	return &RootState{
+		Accounts:        ui.NewSignalFunc([]domain.AccountProfile(nil), nil),
+		ActiveAccountID: ui.NewSignal(domain.AccountID("")),
+
+		Connection:   ui.NewSignal(domain.ConnDisconnected),
+		StatusBanner: ui.NewSignal(""),
+		Dialogs:      ui.NewSignalFunc([]domain.Dialog(nil), nil),
+		ActivePeer:   ui.NewSignal(domain.PeerKey{}),
+		Messages:     ui.NewSignalFunc([]domain.Message(nil), nil),
+		SearchQuery:  ui.NewSignal(""),
+		FolderIndex:  ui.NewSignal(0),
+		Draft:        ui.NewSignal(""),
+		ReplyToID:    ui.NewSignal(int64(0)),
+		ReplyPreview: ui.NewSignal(""),
+
+		ShowInfoDrawer: ui.NewSignal(false),
+		ShowSettings:   ui.NewSignal(false),
+		ShowAddAccount: ui.NewSignal(false),
+		DarkMode:       ui.NewSignal(false),
+		SplitSize:      ui.NewSignal(float32(310)),
+
+		AuthStep:         ui.NewSignal(domain.AuthStepPhone),
+		AuthPhone:        ui.NewSignal(""),
+		AuthCode:         ui.NewSignal(""),
+		AuthPassword:     ui.NewSignal(""),
+		AuthPasswordHint: ui.NewSignal(""),
+		AuthQRURL:        ui.NewSignal(""),
+		AuthLoading:      ui.NewSignal(false),
+		AuthError:        ui.NewSignal(""),
+
+		APIIDInput:      ui.NewSignal(""),
+		APIHashInput:    ui.NewSignal(""),
+		ProxyTypeInput:  ui.NewSignal(string(domain.ProxyNone)),
+		ProxyHostInput:  ui.NewSignal(""),
+		ProxyPortInput:  ui.NewSignal(""),
+		ProxyUserInput:  ui.NewSignal(""),
+		ProxyPassInput:  ui.NewSignal(""),
+		SettingsMessage: ui.NewSignal(""),
+	}
+}
+
+// FolderFromIndex converts the segmented tab index into a domain.DialogFolder.
+func FolderFromIndex(idx int) domain.DialogFolder {
+	switch idx {
+	case 1:
+		return domain.FolderDirect
+	case 2:
+		return domain.FolderGroups
+	case 3:
+		return domain.FolderChannels
+	case 4:
+		return domain.FolderUnread
+	default:
+		return domain.FolderAll
+	}
+}
