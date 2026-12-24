@@ -1,0 +1,100 @@
+name: Build Windows Client
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version override (e.g. 0.1.0)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install NSIS (for Windows installer)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nsis zip
+
+      - name: Build TelegramGO for Windows (${{ matrix.arch }})
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          VERSION_ARG=""
+          if [ -n "$INPUT_VERSION" ]; then
+            VERSION_ARG="-version ${INPUT_VERSION}"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            VERSION_ARG="-version ${REF_NAME}"
+          fi
+          go tool mygo build -platform "windows/${{ matrix.arch }}" -o build ${VERSION_ARG}
+          ls -lh "build/windows-${{ matrix.arch }}"
+
+      - name: Package portable zip
+        run: |
+          mkdir -p release-assets
+          OUT_DIR="build/windows-${{ matrix.arch }}"
+          (cd "$OUT_DIR" && zip -r "../../release-assets/TelegramGO-windows-${{ matrix.arch }}-portable.zip" TelegramGO.exe)
+          cp "$OUT_DIR"/TelegramGO.exe "release-assets/TelegramGO-windows-${{ matrix.arch }}.exe"
+          for installer in "$OUT_DIR"/*-setup-*.exe; do
+            if [ -f "$installer" ]; then
+              cp "$installer" release-assets/
+            fi
+          done
+          ls -lh release-assets/
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: TelegramGO-windows-${{ matrix.arch }}
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    needs: build-windows
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-all
+          merge-multiple: true
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-all/* --clobber
+          else
+            gh release create "$TAG" dist-all/* \
+              --title "TelegramGO $TAG" \
+              --generate-notes
+          fi
