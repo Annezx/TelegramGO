@@ -49,7 +49,7 @@ func accountBottomBar(mgr *app.AccountManager) {
 		Ref(&barAnchor).
 		Style(s.Of(
 			s.Width(s.Fill),
-			s.Height(62),
+			s.Height(bottomBarHeight),
 			s.NoShrink(true),
 			s.Background(colorAccountBarBg),
 			s.BorderColor(s.Palette.Border),

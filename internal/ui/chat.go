@@ -147,7 +147,7 @@ func chatPane(mgr *app.AccountManager) {
 					})
 
 					// Composer bar.
-					ui.Row().Style(styleComposerBar).Children(func() {
+					ui.Row().Style(styleComposerBar).Label("消息输入栏").Children(func() {
 						ui.TextInput(mgr.State.Draft).
 							Placeholder("输入消息，按 Enter 发送…").
 							OnSubmit(func() {

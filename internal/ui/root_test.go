@@ -70,7 +70,18 @@ func TestRootViewBottomAccountBarPopoverAndWindowControls(t *testing.T) {
 		t.Fatalf("expected theme toggle button to be removed from main bar")
 	}
 
-	// Verify bottom account bar sits at the bottom of the dialog sidebar.
+	// Verify bottom account bar sits at the bottom of the dialog sidebar and matches composer bar height/Y.
+	barRect, ok := tester.Find("账号切换栏")
+	if !ok {
+		t.Fatalf("expected bottom account bar '账号切换栏'")
+	}
+	composerRect, ok := tester.Find("消息输入栏")
+	if !ok {
+		t.Fatalf("expected chat composer bar '消息输入栏'")
+	}
+	if barRect.Y != composerRect.Y || barRect.H != composerRect.H {
+		t.Fatalf("expected bottom bars to align exactly: left=%+v right=%+v", barRect, composerRect)
+	}
 	switchRect, ok := tester.Find("切换账号")
 	if !ok {
 		t.Fatalf("expected bottom account switcher trigger '切换账号'")

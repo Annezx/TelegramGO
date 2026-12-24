@@ -52,13 +52,16 @@ var (
 		s.Align(s.Center),
 		s.Gap(12),
 	)
+	bottomBarHeight float32 = 62
+
 	styleComposerBar = s.Of(
 		s.Width(s.Fill),
+		s.Height(bottomBarHeight),
 		s.NoShrink(true),
 		s.Background(colorHeaderBg),
 		s.BorderColor(s.Palette.Border),
 		s.BorderWidth(s.Pad(1, 0, 0, 0)),
-		s.Padding(12, 16),
+		s.PaddingX(16),
 		s.Align(s.Center),
 		s.Gap(10),
 	)
