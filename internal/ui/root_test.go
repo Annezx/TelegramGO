@@ -288,3 +288,124 @@ func TestMilestone3RichTextLightboxAndFileDrop(t *testing.T) {
 		t.Fatalf("found disposed memos still referenced: %v", disposed)
 	}
 }
+
+func TestPillComposerAndEmojiPicker(t *testing.T) {
+	reg, err := storage.OpenRegistry(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenRegistry: %v", err)
+	}
+
+	mgr, err := app.NewAccountManager(app.ManagerOptions{
+		Registry:        reg,
+		Factory:         mock.NewFactory(mock.WithSyncDelay(0), mock.WithAutoReply(false)),
+		DisconnectGrace: 0,
+		SeedAccounts:    mock.SeedAccounts(),
+		MockMode:        true,
+	})
+	if err != nil {
+		t.Fatalf("NewAccountManager: %v", err)
+	}
+	defer mgr.Close()
+
+	tester := ui.NewTester(tgview.RootView(mgr), 1120, 720)
+	defer tester.Close()
+
+	mgr.Start()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tester.Frame()
+		if _, ok := tester.Find("胶囊消息框"); ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Verify layout order: [Attach Circle] < [Pill Input ... Emoji] < [Mic Circle].
+	attachRect, ok := tester.Find("添加附件")
+	if !ok {
+		t.Fatalf("expected circular attach button '添加附件'")
+	}
+	pillRect, ok := tester.Find("胶囊消息框")
+	if !ok {
+		t.Fatalf("expected capsule input box '胶囊消息框'")
+	}
+	emojiRect, ok := tester.Find("表情符号")
+	if !ok {
+		t.Fatalf("expected inline emoji button '表情符号'")
+	}
+	micRect, ok := tester.Find("语音消息")
+	if !ok {
+		t.Fatalf("expected circular microphone button '语音消息' when draft is empty")
+	}
+	if !(attachRect.X < pillRect.X && pillRect.X < emojiRect.X && emojiRect.X+emojiRect.W <= pillRect.X+pillRect.W && pillRect.X+pillRect.W < micRect.X) {
+		t.Fatalf("unexpected pill composer geometry: attach=%+v pill=%+v emoji=%+v mic=%+v",
+			attachRect, pillRect, emojiRect, micRect)
+	}
+	if attachRect.W != 42 || attachRect.H != 42 || micRect.W != 42 || micRect.H != 42 || pillRect.H != 42 {
+		t.Fatalf("expected 42x42 circular buttons and 42px pill height: attach=%+v pill=%+v mic=%+v",
+			attachRect, pillRect, micRect)
+	}
+
+	// Open Emoji Picker popover upward.
+	if err := tester.Click("表情符号"); err != nil {
+		t.Fatalf("click emoji button: %v", err)
+	}
+	tester.Frame()
+	if _, ok := tester.Find("搜索表情"); !ok {
+		t.Fatalf("expected emoji picker search field '搜索表情'")
+	}
+
+	// Pick 🚀 from Recent tab and verify it inserts into draft and swaps mic -> send button.
+	if err := tester.Click("表情 🚀"); err != nil {
+		t.Fatalf("click rocket emoji: %v", err)
+	}
+	tester.Frame()
+	if got := mgr.State.Draft.Peek(); got != "🚀" {
+		t.Fatalf("expected draft to be '🚀', got %q", got)
+	}
+	if _, ok := tester.Find("发送消息"); !ok {
+		t.Fatalf("expected right circular button to switch from mic to '发送消息'")
+	}
+
+	// Switch to Gestures tab and pick 👍.
+	if err := tester.Click("表情分类 手势"); err != nil {
+		t.Fatalf("click gestures tab: %v", err)
+	}
+	tester.Frame()
+	if err := tester.Click("表情 👍"); err != nil {
+		t.Fatalf("click thumbs-up emoji: %v", err)
+	}
+	tester.Frame()
+	if got := mgr.State.Draft.Peek(); got != "🚀👍" {
+		t.Fatalf("expected draft to be '🚀👍', got %q", got)
+	}
+
+	// Close emoji popover by toggling the smiley button, then click circular send button.
+	if err := tester.Click("表情符号"); err != nil {
+		t.Fatalf("close emoji popover: %v", err)
+	}
+	tester.Frame()
+	if err := tester.Click("发送消息"); err != nil {
+		t.Fatalf("click circular send button: %v", err)
+	}
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tester.Frame()
+		if _, ok := tester.Find("语音消息"); ok && tester.HasText("🚀👍") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !tester.HasText("🚀👍") {
+		t.Fatalf("expected sent emoji message '🚀👍' in chat list")
+	}
+	if _, ok := tester.Find("语音消息"); !ok {
+		t.Fatalf("expected right circular button to return to '语音消息' after sending")
+	}
+
+	if disposed := tester.DisposedMemos(); len(disposed) > 0 {
+		t.Fatalf("found disposed memos still referenced: %v", disposed)
+	}
+}

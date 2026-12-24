@@ -3,12 +3,19 @@ package tgview
 import (
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/Annezx/TelegramGO/internal/app"
 	"github.com/Annezx/TelegramGO/internal/domain"
+)
+
+var (
+	svgEmojiSmiley = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"/><circle cx="9" cy="9.5" r="1.2" fill="currentColor" stroke="none"/><circle cx="15" cy="9.5" r="1.2" fill="currentColor" stroke="none"/><path d="M8 13.8h8a4.2 4.2 0 0 1-8 0z"/></svg>`))
+	svgMicrophone  = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3.5" width="6" height="10.5" rx="3"/><path d="M5.8 11.2a6.2 6.2 0 0 0 12.4 0"/><line x1="12" y1="17.4" x2="12" y2="20.5"/></svg>`))
+	svgSendPlane   = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 3.5L14.5 20.5L11 13L3.5 9.5L21 3.5Z"/><line x1="21" y1="3.5" x2="11" y2="13"/></svg>`))
 )
 
 // chatPane renders the active conversation header, SQLite FTS5 search bar, virtualized rich message stream,
@@ -359,47 +366,151 @@ func chatPane(mgr *app.AccountManager) {
 							})
 						})
 
-						// Composer bar (aligned 62 DIP height with left bottom account bar).
+						// Composer bar (aligned 62 DIP height with left bottom account bar):
+						// [Circular Paperclip]  ( [Borderless TextInput]  [Smiley Emoji] )  [Circular Mic / Send]
 						ui.Row().Style(styleComposerBar).Label("消息输入栏").Children(func() {
+							c := ui.Current()
+							emojiOpen := ui.NewSignal(false)
+							var emojiAnchor ui.Element
+							var inputEl *ui.TextInputElement
+
+							// Left circular attachment button.
 							ui.ButtonBase().
 								Label("添加附件").
 								Tooltip("发送图片或文件（也支持直接拖拽文件到聊天区）").
-								Style(styleHeaderIconBtn).
+								Style(styleComposerCircleBtn).
 								OnClick(func() {
 									pickAndAttachFile(mgr)
 								}).
 								Children(func() {
-									ui.Icon(svgPaperclip).Style(s.Size(18, 18))
+									ui.Icon(svgPaperclip).Style(s.Size(20, 20))
 								})
 
-							ui.TextInput(mgr.State.Draft).
-								Placeholder(func() string {
-									if mgr.State.EditingMsgID.Get() > 0 {
-										return "编辑消息内容，按 Enter 保存…"
-									}
-									if mgr.State.PendingFilePath.Get() != "" {
-										return "添加图片/文件说明（可选），按 Enter 发送…"
-									}
-									return "输入消息，按 Enter 发送…"
-								}).
-								OnSubmit(func() {
-									mgr.SendDraft()
-								}).
-								Label("消息输入框").
-								Style(s.Of(s.Grow(1)))
+							// Center rounded capsule input box containing borderless TextInput + inline Emoji button.
+							ui.Row().Style(styleComposerPill).Label("胶囊消息框").Children(func() {
+								inputEl = ui.TextInputBase(mgr.State.Draft).
+									Placeholder(func() string {
+										if mgr.State.EditingMsgID.Get() > 0 {
+											return "编辑消息内容..."
+										}
+										if mgr.State.PendingFilePath.Get() != "" {
+											return "添加图片/文件说明..."
+										}
+										return "输入消息..."
+									}).
+									OnSubmit(func() {
+										mgr.SendDraft()
+									})
+								inputEl.
+									Label("消息输入框").
+									Style(s.Of(
+										s.Grow(1),
+										s.MinWidth(0),
+										s.Padding(9, 2),
+										s.Overflow(s.Clip),
+										s.Cursor(s.CursorText),
+										s.FontSize(14),
+										s.Background(s.Transparent),
+										s.TextColor(colorBubbleText),
+										s.PlaceholderColor(colorComposerPlaceholder),
+										s.CaretColor(colorBrand),
+									))
 
-							ui.PrimaryButton(func() string {
-								if mgr.State.EditingMsgID.Get() > 0 {
-									return "保存"
+								ui.ButtonBase().
+									Ref(&emojiAnchor).
+									Label("表情符号").
+									Tooltip("插入 Emoji 表情").
+									Style(s.Of(
+										s.Size(32, 32),
+										s.NoShrink(true),
+										s.Radius(16),
+										s.Align(s.Center),
+										s.Justify(s.Center),
+										s.Dynamic(func() s.Attr {
+											if emojiOpen.Get() {
+												return s.Of(
+													s.Background(colorHeaderBtnActive),
+													s.TextColor(colorBrand),
+												)
+											}
+											return s.Of(
+												s.TextColor(colorComposerPlaceholder),
+												s.Hover(s.Of(
+													s.Background(colorComposerPillHover),
+													s.TextColor(colorComposerIcon),
+												)),
+											)
+										}),
+									)).
+									OnClick(func() {
+										emojiOpen.Set(!emojiOpen.Peek())
+									}).
+									Children(func() {
+										ui.Icon(svgEmojiSmiley).Style(s.Size(22, 22))
+									})
+							})
+
+							// Upward Emoji Picker Popover anchored to the smiley button.
+							emojiPickerPopover(emojiAnchor, emojiOpen, func(emoji string) {
+								if inputEl != nil {
+									cur := mgr.State.Draft.Peek()
+									start, end := inputEl.TextSelection()
+									if cur != "" && start == 0 && end == 0 {
+										n := utf8.RuneCountInString(cur)
+										inputEl.ReplaceText(n, n, emoji)
+									} else {
+										inputEl.ReplaceText(start, end, emoji)
+									}
+									return
 								}
-								return "发送"
-							}).
-								Disabled(func() bool {
-									return strings.TrimSpace(mgr.State.Draft.Get()) == "" && mgr.State.PendingFilePath.Get() == ""
-								}).
-								OnClick(func() {
-									mgr.SendDraft()
+								mgr.State.Draft.Update(func(cur string) string {
+									return cur + emoji
 								})
+							})
+
+							// Right circular action button: Microphone when empty, Send / Save when ready.
+							canSend := ui.NewMemo(func() bool {
+								return strings.TrimSpace(mgr.State.Draft.Get()) != "" ||
+									mgr.State.PendingFilePath.Get() != ""
+							})
+							ui.Show(canSend, func() {
+								ui.ButtonBase().
+									Label(func() string {
+										if mgr.State.EditingMsgID.Get() > 0 {
+											return "保存消息"
+										}
+										return "发送消息"
+									}).
+									Tooltip(func() string {
+										if mgr.State.EditingMsgID.Get() > 0 {
+											return "保存编辑 (Enter)"
+										}
+										return "发送消息 (Enter)"
+									}).
+									Style(styleComposerSendCircleBtn).
+									OnClick(func() {
+										mgr.SendDraft()
+									}).
+									Children(func() {
+										ui.Icon(func() *ui.SVG {
+											if mgr.State.EditingMsgID.Get() > 0 {
+												return svgCheckmark
+											}
+											return svgSendPlane
+										}).Style(s.Size(19, 19))
+									})
+							}, func() {
+								ui.ButtonBase().
+									Label("语音消息").
+									Tooltip("语音消息（后续版本支持，也可点击左侧回形针发送音频文件）").
+									Style(styleComposerCircleBtn).
+									OnClick(func() {
+										c.Toast("语音录制将在后续版本支持，可点击左侧回形针发送音频文件")
+									}).
+									Children(func() {
+										ui.Icon(svgMicrophone).Style(s.Size(20, 20))
+									})
+							})
 						})
 					}, func() {
 						// Empty state when no conversation is selected.
