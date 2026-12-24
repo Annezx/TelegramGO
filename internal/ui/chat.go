@@ -2,6 +2,7 @@ package tgview
 
 import (
 	"fmt"
+	"strings"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -38,11 +39,29 @@ func chatPane(mgr *app.AccountManager) {
 		return mgr.State.ReplyToID.Get() > 0
 	})
 
+	visibleMessages := ui.NewMemoFunc(func() []domain.Message {
+		all := mgr.State.Messages.Get()
+		if !mgr.State.ShowChatSearch.Get() {
+			return all
+		}
+		q := strings.ToLower(strings.TrimSpace(mgr.State.ChatSearchQuery.Get()))
+		if q == "" {
+			return all
+		}
+		out := make([]domain.Message, 0, len(all))
+		for _, m := range all {
+			if strings.Contains(strings.ToLower(m.Text), q) || strings.Contains(strings.ToLower(m.SenderName), q) {
+				out = append(out, m)
+			}
+		}
+		return out
+	}, nil)
+
 	ui.Column().Style(styleChatPane).Children(func() {
-		// Unified draggable chat header bar with the 3 window buttons in a rounded rectangle at top-right.
-		ui.Row().Style(styleHeaderBar).DragWindow().Children(func() {
+		// Unified draggable chat header bar with Search SVG + Info SVG + unboxed window controls aligned at top-right.
+		ui.Row().Style(s.Of(styleHeaderBar, s.Padding(0, 8, 0, 16), s.Gap(4))).DragWindow().Children(func() {
 			ui.Show(hasPeer, func() {
-				ui.Column().Style(s.Of(s.Grow(1), s.Gap(2))).Children(func() {
+				ui.Column().Style(s.Of(s.Grow(1), s.MinWidth(0), s.Gap(2))).Children(func() {
 					ui.Text(func() string {
 						if d := activeDialog.Get(); d != nil {
 							return d.Title
@@ -72,20 +91,99 @@ func chatPane(mgr *app.AccountManager) {
 					}).Style(s.Of(s.FontSize(12), s.TextColor(s.Palette.TextMuted)))
 				})
 
-				ui.Button(func() string {
-					if mgr.State.ShowInfoDrawer.Get() {
-						return "收起详情"
-					}
-					return "详情"
-				}).OnClick(func() {
-					mgr.State.ShowInfoDrawer.Update(func(v bool) bool { return !v })
-				})
+				// Search SVG button placed immediately to the left of the Info SVG button.
+				ui.ButtonBase().
+					Label("搜索聊天记录").
+					Tooltip("搜索当前会话消息").
+					Style(s.Of(
+						styleHeaderIconBtn,
+						s.Dynamic(func() s.Attr {
+							if mgr.State.ShowChatSearch.Get() {
+								return s.Of(s.Background(colorHeaderBtnActive), s.TextColor(colorBrand))
+							}
+							return s.Of()
+						}),
+					)).
+					OnClick(func() {
+						next := !mgr.State.ShowChatSearch.Peek()
+						mgr.State.ShowChatSearch.Set(next)
+						if !next {
+							mgr.State.ChatSearchQuery.Set("")
+						}
+					}).
+					Children(func() {
+						ui.Icon(svgChatSearch).Style(s.Size(16, 16))
+					})
+
+				// Info drawer toggle SVG button alongside the window controls.
+				ui.ButtonBase().
+					Label("会话详情").
+					Tooltip(func() string {
+						if mgr.State.ShowInfoDrawer.Get() {
+							return "收起会话详情"
+						}
+						return "打开会话详情"
+					}).
+					Style(s.Of(
+						styleHeaderIconBtn,
+						s.Dynamic(func() s.Attr {
+							if mgr.State.ShowInfoDrawer.Get() {
+								return s.Of(s.Background(colorHeaderBtnActive), s.TextColor(colorBrand))
+							}
+							return s.Of()
+						}),
+					)).
+					OnClick(func() {
+						mgr.State.ShowInfoDrawer.Update(func(v bool) bool { return !v })
+					}).
+					Children(func() {
+						ui.Icon(svgChatInfo).Style(s.Size(16, 16))
+					})
+
+				// Subtle divider between chat actions and window controls.
+				ui.Box().Style(s.Of(
+					s.Width(1),
+					s.Height(16),
+					s.NoShrink(true),
+					s.MarginX(4),
+					s.Background(s.Palette.Border),
+				))
 			}, func() {
 				ui.Spacer()
 			})
 
-			// Embedded rounded-rectangle window controls pinned to the top-right of the chat area.
-			windowControlsPill(mgr)
+			// Unboxed window control buttons at the far top-right of the window.
+			windowControls(mgr)
+		})
+
+		// Collapsible in-chat message search strip.
+		ui.Show(func() bool {
+			return hasPeer.Get() && mgr.State.ShowChatSearch.Get()
+		}, func() {
+			ui.Row().Style(s.Of(
+				s.Width(s.Fill),
+				s.Background(colorHeaderBg),
+				s.BorderColor(s.Palette.Border),
+				s.BorderWidth(s.Pad(0, 0, 1, 0)),
+				s.Padding(8, 16),
+				s.Align(s.Center),
+				s.Gap(8),
+			)).Children(func() {
+				ui.SearchField(mgr.State.ChatSearchQuery).
+					Placeholder("在当前会话中搜索消息…").
+					Label("当前会话搜索框").
+					Style(s.Grow(1))
+				ui.Text(func() string {
+					if strings.TrimSpace(mgr.State.ChatSearchQuery.Get()) == "" {
+						return ""
+					}
+					return fmt.Sprintf("%d 条匹配", len(visibleMessages.Get()))
+				}).Style(s.Of(s.FontSize(12), s.TextColor(s.Palette.TextMuted)))
+				ui.Button("×").Label("关闭消息搜索").OnClick(func() {
+					mgr.State.ShowChatSearch.Set(false)
+					mgr.State.ChatSearchQuery.Set("")
+				})
+			})
 		})
 
 		// Optional connection / incremental sync status banner.
@@ -109,7 +207,7 @@ func chatPane(mgr *app.AccountManager) {
 			ui.Column().Style(s.Of(s.Grow(1), s.Height(s.Fill), s.MinWidth(0))).Children(func() {
 				ui.Show(hasPeer, func() {
 					// Virtualized message list with automatic FollowEnd.
-					ui.List(mgr.State.Messages, func(m domain.Message) int64 {
+					ui.List(visibleMessages, func(m domain.Message) int64 {
 						return m.StableKey()
 					}, func(m domain.Message, _ ui.ListRow) {
 						messageBubbleRow(mgr, m)

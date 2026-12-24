@@ -58,6 +58,8 @@ type RootState struct {
 
 	// Overlays & workspace chrome.
 	ShowInfoDrawer  *ui.Signal[bool]
+	ShowChatSearch  *ui.Signal[bool]
+	ChatSearchQuery *ui.Signal[string]
 	ShowSettings    *ui.Signal[bool]
 	ShowAddAccount  *ui.Signal[bool]
 	DarkMode        *ui.Signal[bool]
@@ -105,6 +107,8 @@ func NewRootState() *RootState {
 		ReplyPreview: ui.NewSignal(""),
 
 		ShowInfoDrawer:  ui.NewSignal(false),
+		ShowChatSearch:  ui.NewSignal(false),
+		ChatSearchQuery: ui.NewSignal(""),
 		ShowSettings:    ui.NewSignal(false),
 		ShowAddAccount:  ui.NewSignal(false),
 		DarkMode:        ui.NewSignal(false),

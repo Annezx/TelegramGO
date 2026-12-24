@@ -51,11 +51,11 @@ func RootView(mgr *app.AccountManager) func() {
 					ui.Row().Style(s.Of(
 						s.Width(s.Fill),
 						s.Height(58),
-						s.PaddingX(16),
+						s.Padding(0, 8, 0, 16),
 						s.Align(s.Center),
 						s.Justify(s.End),
 					)).DragWindow().Children(func() {
-						windowControlsPill(mgr)
+						windowControls(mgr)
 					})
 					ui.Column().Style(s.Of(
 						s.Width(s.Fill),

@@ -321,6 +321,8 @@ func (m *AccountManager) SwitchAccount(targetID domain.AccountID) {
 		m.State.ReplyToID.Set(0)
 		m.State.ReplyPreview.Set("")
 		m.State.SearchQuery.Set("")
+		m.State.ShowChatSearch.Set(false)
+		m.State.ChatSearchQuery.Set("")
 		m.State.FolderIndex.Set(0)
 	})
 
@@ -605,6 +607,8 @@ func (m *AccountManager) SelectPeer(peer domain.PeerKey) {
 		m.State.Draft.Set(draft)
 		m.State.ReplyToID.Set(0)
 		m.State.ReplyPreview.Set("")
+		m.State.ShowChatSearch.Set(false)
+		m.State.ChatSearchQuery.Set("")
 		if changed {
 			m.State.Dialogs.Set(dialogs)
 		}

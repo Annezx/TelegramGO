@@ -8,6 +8,8 @@ import (
 )
 
 var (
+	svgChatSearch     = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5"/><line x1="12" y1="12" x2="15.5" y2="15.5"/></svg>`))
+	svgChatInfo       = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.8" width="14" height="12.4" rx="2.2"/><line x1="11.5" y1="2.8" x2="11.5" y2="15.2"/></svg>`))
 	svgWindowMinimize = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"><line x1="2" y1="6" x2="10" y2="6"/></svg>`))
 	svgWindowMaximize = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1.2"/></svg>`))
 	svgWindowRestore  = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"><rect x="2" y="3.8" width="6.2" height="6.2" rx="1"/><path d="M4.2 3.8V2.8A1 1 0 0 1 5.2 1.8H9.2A1 1 0 0 1 10.2 2.8V6.8A1 1 0 0 1 9.2 7.8H8.2"/></svg>`))
@@ -15,36 +17,26 @@ var (
 )
 
 var (
-	colorWindowPillBg     = s.LightDark(s.Hex("#F3F6F9"), s.Hex("#202B36"))
-	colorWindowPillBorder = s.LightDark(s.Hex("#DCE3EA"), s.Hex("#2E3D4D"))
-	colorWindowBtnHover   = s.LightDark(s.Hex("#E4EBF2"), s.Hex("#2B3A4A"))
-	colorWindowBtnPress   = s.LightDark(s.Hex("#D5E0EB"), s.Hex("#34465A"))
+	colorHeaderBtnHover   = s.LightDark(s.Hex("#E7EEF5"), s.Hex("#253342"))
+	colorHeaderBtnPress   = s.LightDark(s.Hex("#D8E3EE"), s.Hex("#2F4052"))
+	colorHeaderBtnActive  = s.LightDark(s.Hex("#E0F2FE"), s.Hex("#1E3A54"))
 	colorWindowCloseHover = s.Hex("#E81123")
 	colorWindowClosePress = s.Hex("#C50F1F")
 
-	styleWindowControlsPill = s.Of(
+	styleHeaderIconBtn = s.Of(
+		s.Size(32, 32),
 		s.NoShrink(true),
-		s.Radius(10),
-		s.Background(colorWindowPillBg),
-		s.BorderColor(colorWindowPillBorder),
-		s.BorderWidth(1),
-		s.Padding(3),
-		s.Gap(2),
-		s.Align(s.Center),
-	)
-
-	styleWindowControlBtn = s.Of(
-		s.Size(32, 26),
 		s.Radius(7),
 		s.Align(s.Center),
 		s.Justify(s.Center),
 		s.TextColor(colorBubbleText),
-		s.Hover(s.Background(colorWindowBtnHover)),
-		s.Pressed(s.Background(colorWindowBtnPress)),
+		s.Hover(s.Background(colorHeaderBtnHover)),
+		s.Pressed(s.Background(colorHeaderBtnPress)),
 	)
 
 	styleWindowCloseBtn = s.Of(
-		s.Size(32, 26),
+		s.Size(34, 32),
+		s.NoShrink(true),
 		s.Radius(7),
 		s.Align(s.Center),
 		s.Justify(s.Center),
@@ -60,18 +52,17 @@ var (
 	)
 )
 
-// windowControlsPill renders the minimize, maximize/restore, and close buttons
-// inside a rounded rectangle container embedded in the top-right corner of the chat area.
-func windowControlsPill(mgr *app.AccountManager) {
+// windowControls renders unboxed minimize, maximize/restore, and close buttons
+// placed inline at the top-right corner of the window without any outer pill wrapper.
+func windowControls(mgr *app.AccountManager) {
 	ui.Row().
-		Style(styleWindowControlsPill).
-		Label("窗口控制栏").
+		Style(s.Of(s.NoShrink(true), s.Align(s.Center), s.Gap(2))).
 		Children(func() {
 			// Minimize button.
 			ui.ButtonBase().
 				Label("最小化窗口").
 				Tooltip("最小化").
-				Style(styleWindowControlBtn).
+				Style(s.Of(styleHeaderIconBtn, s.Width(34))).
 				OnClick(func() {
 					mgr.MinimizeWindow()
 				}).
@@ -88,7 +79,7 @@ func windowControlsPill(mgr *app.AccountManager) {
 					}
 					return "最大化"
 				}).
-				Style(styleWindowControlBtn).
+				Style(s.Of(styleHeaderIconBtn, s.Width(34))).
 				MaximizeButton().
 				OnClick(func() {
 					mgr.ToggleMaximizeWindow()

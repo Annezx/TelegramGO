@@ -90,17 +90,63 @@ func TestRootViewBottomAccountBarPopoverAndWindowControls(t *testing.T) {
 		t.Fatalf("expected bottom account bar below dialog list, got %+v", switchRect)
 	}
 
-	// Verify embedded rounded-rectangle window controls in top-right of chat area.
+	// Verify top-right action strip ordering: [Search SVG] [Info SVG] | [Minimize] [Maximize] [Close] with no pill box.
+	searchBtnRect, ok := tester.Find("搜索聊天记录")
+	if !ok {
+		t.Fatalf("expected chat search SVG button '搜索聊天记录'")
+	}
+	infoBtnRect, ok := tester.Find("会话详情")
+	if !ok {
+		t.Fatalf("expected chat info SVG button '会话详情'")
+	}
+	minRect, ok := tester.Find("最小化窗口")
+	if !ok {
+		t.Fatalf("expected minimize button '最小化窗口'")
+	}
 	maxRect := tester.MaximizeButton()
 	if maxRect.W <= 0 || maxRect.H <= 0 {
 		t.Fatalf("expected MaximizeButton hit rect to be registered for Windows Snap Layouts, got %+v", maxRect)
 	}
+	closeRect, ok := tester.Find("关闭窗口")
+	if !ok {
+		t.Fatalf("expected close button '关闭窗口'")
+	}
+	if !(searchBtnRect.X < infoBtnRect.X && infoBtnRect.X < minRect.X && minRect.X < maxRect.X && maxRect.X < closeRect.X) {
+		t.Fatalf("expected horizontal order Search < Info < Min < Max < Close, got search=%+v info=%+v min=%+v max=%+v close=%+v",
+			searchBtnRect, infoBtnRect, minRect, maxRect, closeRect)
+	}
 	if maxRect.X < 900 || maxRect.Y > 60 {
-		t.Fatalf("expected MaximizeButton in top-right of chat area, got %+v", maxRect)
+		t.Fatalf("expected window controls in far top-right corner, got %+v", maxRect)
 	}
 	if !tester.DragRegionAt(ui.Point{X: 700, Y: 28}) {
 		t.Fatalf("expected chat header area to be a draggable window handle")
 	}
+
+	// Verify clicking Search SVG toggles the in-chat search bar.
+	if err := tester.Click("搜索聊天记录"); err != nil {
+		t.Fatalf("click chat search button: %v", err)
+	}
+	tester.Frame()
+	if _, ok := tester.Find("当前会话搜索框"); !ok {
+		t.Fatalf("expected in-chat search field after clicking Search SVG button")
+	}
+	if err := tester.Click("关闭消息搜索"); err != nil {
+		t.Fatalf("click close chat search: %v", err)
+	}
+	tester.Frame()
+
+	// Verify clicking Info SVG toggles the right-side info drawer.
+	if err := tester.Click("会话详情"); err != nil {
+		t.Fatalf("click chat info button: %v", err)
+	}
+	tester.Frame()
+	if !tester.HasText("会话标识") {
+		t.Fatalf("expected info drawer to open after clicking Info SVG button")
+	}
+	if err := tester.Click("关闭详情"); err != nil {
+		t.Fatalf("click close info drawer: %v", err)
+	}
+	tester.Frame()
 
 	if err := tester.Click("最小化窗口"); err != nil {
 		t.Fatalf("click minimize button: %v", err)
