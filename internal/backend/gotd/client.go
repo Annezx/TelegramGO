@@ -187,19 +187,47 @@ func (c *Client) waitReady(ctx context.Context) (*tg.Client, error) {
 }
 
 // SendCode triggers Telegram auth.sendCode for the provided phone number.
-func (c *Client) SendCode(ctx context.Context, phone string) (string, error) {
+func (c *Client) SendCode(ctx context.Context, phone string) (domain.SentCodeInfo, error) {
 	if _, err := c.waitReady(ctx); err != nil {
-		return "", err
+		return domain.SentCodeInfo{}, err
 	}
 	sent, err := c.client.Auth().SendCode(ctx, strings.TrimSpace(phone), auth.SendCodeOptions{})
 	if err != nil {
-		return "", err
+		return domain.SentCodeInfo{}, err
 	}
 	switch s := sent.(type) {
 	case *tg.AuthSentCode:
-		return s.PhoneCodeHash, nil
+		codeLen := 6
+		if sized, ok := s.Type.(interface{ GetLength() int }); ok && sized.GetLength() > 0 {
+			codeLen = sized.GetLength()
+		}
+		return domain.SentCodeInfo{
+			PhoneCodeHash: s.PhoneCodeHash,
+			CodeLength:    codeLen,
+			DeliveryHint:  describeSentCodeType(s.Type),
+		}, nil
 	default:
-		return "", errors.New("账号已登录或不支持的验证码响应类型")
+		return domain.SentCodeInfo{}, errors.New("账号已登录或不支持的验证码响应类型")
+	}
+}
+
+func describeSentCodeType(t tg.AuthSentCodeTypeClass) string {
+	switch v := t.(type) {
+	case *tg.AuthSentCodeTypeApp:
+		return "验证码已发送至你的 Telegram 客户端"
+	case *tg.AuthSentCodeTypeSMS:
+		return "短信验证码已发送至手机"
+	case *tg.AuthSentCodeTypeEmailCode:
+		if v.EmailPattern != "" {
+			return "验证码已发送至邮箱 " + v.EmailPattern
+		}
+		return "验证码已发送至绑定邮箱"
+	case *tg.AuthSentCodeTypeFragmentSMS:
+		return "验证码已发送至 Fragment"
+	case *tg.AuthSentCodeTypeCall:
+		return "验证码将通过语音电话播报"
+	default:
+		return "验证码已发送"
 	}
 }
 

@@ -330,22 +330,26 @@ func (c *Client) Disconnect() error {
 	return nil
 }
 
-// SendCode simulates sending a Telegram verification code.
-func (c *Client) SendCode(_ context.Context, phone string) (string, error) {
+// SendCode simulates sending a 6-digit Telegram verification code.
+func (c *Client) SendCode(_ context.Context, phone string) (domain.SentCodeInfo, error) {
 	phone = strings.TrimSpace(phone)
 	if len(phone) < 5 {
-		return "", errors.New("请输入有效的国际手机号（例如 +86 13800138000）")
+		return domain.SentCodeInfo{}, errors.New("请输入有效的国际手机号（例如 +86 13800138000）")
 	}
-	return "mock_hash_" + phone, nil
+	return domain.SentCodeInfo{
+		PhoneCodeHash: "mock_hash_" + phone,
+		CodeLength:    6,
+		DeliveryHint:  "演示模式：任意 6 位数字即可登录（输入 222222 体验两步验证）",
+	}, nil
 }
 
-// SignInCode accepts any 5-digit code in mock mode; code "22222" triggers the 2FA password step.
+// SignInCode accepts 5- or 6-digit codes in mock mode; "222222" or "22222" triggers 2FA.
 func (c *Client) SignInCode(_ context.Context, phone, _, code string) (bool, string, *domain.AccountProfile, error) {
 	code = strings.TrimSpace(code)
 	if len(code) < 5 {
-		return false, "", nil, errors.New("请输入 5 位验证码（演示模式任意 5 位数字即可，输入 22222 可体验两步验证）")
+		return false, "", nil, errors.New("请输入完整验证码（演示模式任意 6 位数字即可，输入 222222 可体验两步验证）")
 	}
-	if code == "22222" {
+	if code == "222222" || code == "22222" {
 		return true, "演示密码提示：输入任意非空密码", nil, nil
 	}
 	profile := c.buildSignedInProfile(phone)

@@ -800,6 +800,8 @@ func (m *AccountManager) OpenAddAccountModal() {
 		m.State.AuthStep.Set(domain.AuthStepPhone)
 		m.State.AuthPhone.Set("")
 		m.State.AuthCode.Set("")
+		m.State.AuthCodeLength.Set(6)
+		m.State.AuthCodeHint.Set("")
 		m.State.AuthPassword.Set("")
 		m.State.AuthPasswordHint.Set("")
 		m.State.AuthQRURL.Set("")
@@ -892,7 +894,7 @@ func (m *AccountManager) SubmitPhone() {
 		}
 		ctx, cancel := context.WithTimeout(m.rootCtx, 20*time.Second)
 		defer cancel()
-		hash, err := pa.backend.SendCode(ctx, phone)
+		info, err := pa.backend.SendCode(ctx, phone)
 		if err != nil {
 			m.post(func() {
 				m.State.AuthLoading.Set(false)
@@ -900,16 +902,22 @@ func (m *AccountManager) SubmitPhone() {
 			})
 			return
 		}
+		codeLen := info.CodeLength
+		if codeLen <= 0 {
+			codeLen = 6
+		}
 		m.mu.Lock()
 		if m.pendingAuth == pa {
 			pa.phone = phone
-			pa.phoneCodeHash = hash
+			pa.phoneCodeHash = info.PhoneCodeHash
 		}
 		m.mu.Unlock()
 
 		m.post(func() {
 			m.State.AuthLoading.Set(false)
 			m.State.AuthCode.Set("")
+			m.State.AuthCodeLength.Set(codeLen)
+			m.State.AuthCodeHint.Set(info.DeliveryHint)
 			m.State.AuthStep.Set(domain.AuthStepCode)
 		})
 	}()

@@ -17,8 +17,8 @@ type Backend interface {
 	// Disconnect stops the active connection cleanly (used when switching accounts under active-only keep-alive).
 	Disconnect() error
 
-	// SendCode initiates phone number login and returns the phoneCodeHash.
-	SendCode(ctx context.Context, phone string) (phoneCodeHash string, err error)
+	// SendCode initiates phone number login and returns the hash, expected code length, and delivery hint.
+	SendCode(ctx context.Context, phone string) (domain.SentCodeInfo, error)
 
 	// SignInCode verifies the OTP code. If 2FA is enabled, needsPassword is true.
 	SignInCode(ctx context.Context, phone, phoneCodeHash, code string) (needsPassword bool, hint string, profile *domain.AccountProfile, err error)

@@ -145,11 +145,12 @@ func TestAddAccountPhoneOTPAnd2FAFlow(t *testing.T) {
 	mgr.SubmitPhone()
 
 	waitUntil(t, disp, 2*time.Second, func() bool {
-		return mgr.State.AuthStep.Peek() == domain.AuthStepCode
-	}, "advance to AuthStepCode")
+		return mgr.State.AuthStep.Peek() == domain.AuthStepCode &&
+			mgr.State.AuthCodeLength.Peek() == 6
+	}, "advance to AuthStepCode with 6-digit code")
 
-	// Mock code "22222" triggers 2FA password step.
-	mgr.SubmitAuthCode("22222")
+	// Mock code "222222" triggers 2FA password step.
+	mgr.SubmitAuthCode("222222")
 	waitUntil(t, disp, 2*time.Second, func() bool {
 		return mgr.State.AuthStep.Peek() == domain.AuthStepPassword
 	}, "advance to AuthStepPassword")

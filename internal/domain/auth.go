@@ -24,12 +24,21 @@ func (c APICredentials) Valid() bool {
 	return c.APIID > 0 && c.APIHash != ""
 }
 
+// SentCodeInfo holds metadata returned by Telegram auth.sendCode.
+type SentCodeInfo struct {
+	PhoneCodeHash string
+	CodeLength    int
+	DeliveryHint  string
+}
+
 // AuthState describes the active login session state for adding or signing in an account.
 type AuthState struct {
 	AccountID     AccountID
 	Step          AuthStep
 	Phone         string
 	PhoneCodeHash string
+	CodeLength    int
+	DeliveryHint  string
 	PasswordHint  string
 	QRTokenURL    string
 	QRExpiresAt   time.Time

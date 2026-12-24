@@ -68,6 +68,8 @@ type RootState struct {
 	AuthStep         *ui.Signal[domain.AuthStep]
 	AuthPhone        *ui.Signal[string]
 	AuthCode         *ui.Signal[string]
+	AuthCodeLength   *ui.Signal[int]
+	AuthCodeHint     *ui.Signal[string]
 	AuthPassword     *ui.Signal[string]
 	AuthPasswordHint *ui.Signal[string]
 	AuthQRURL        *ui.Signal[string]
@@ -112,6 +114,8 @@ func NewRootState() *RootState {
 		AuthStep:         ui.NewSignal(domain.AuthStepPhone),
 		AuthPhone:        ui.NewSignal(""),
 		AuthCode:         ui.NewSignal(""),
+		AuthCodeLength:   ui.NewSignal(6),
+		AuthCodeHint:     ui.NewSignal(""),
 		AuthPassword:     ui.NewSignal(""),
 		AuthPasswordHint: ui.NewSignal(""),
 		AuthQRURL:        ui.NewSignal(""),

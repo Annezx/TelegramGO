@@ -51,16 +51,46 @@ func authCard(mgr *app.AccountManager, modal bool) {
 						s.FontSize(13),
 						s.TextColor(s.Palette.TextMuted),
 					))
-					ui.OneTimeCodeInput(mgr.State.AuthCode).
-						Length(5).
-						OnComplete(func(code string) {
-							mgr.SubmitAuthCode(code)
-						}).
-						Label("验证码")
-					ui.Row().Style(s.Of(s.Width(s.Fill), s.Gap(8))).Children(func() {
+					ui.Text(func() string {
+						if h := mgr.State.AuthCodeHint.Get(); h != "" {
+							return h
+						}
+						return "请输入收到的验证码"
+					}).Style(s.Of(
+						s.FontSize(12),
+						s.TextColor(colorBrand),
+					))
+					ui.DynamicOn(mgr.State.AuthCodeLength.Get, func(codeLen int) {
+						if codeLen <= 0 {
+							codeLen = 6
+						}
+						ui.OneTimeCodeInput(mgr.State.AuthCode).
+							Length(codeLen).
+							OnComplete(func(code string) {
+								mgr.SubmitAuthCode(code)
+							}).
+							OnSubmit(func() {
+								mgr.SubmitAuthCode(mgr.State.AuthCode.Peek())
+							}).
+							Label("验证码")
+					})
+					ui.Row().Style(s.Of(s.Width(s.Fill), s.Align(s.Center), s.Gap(8))).Children(func() {
 						ui.Button("返回修改手机号").OnClick(func() {
 							mgr.State.AuthError.Set("")
 							mgr.State.AuthStep.Set(domain.AuthStepPhone)
+						})
+						ui.Button(func() string {
+							if mgr.State.AuthCodeLength.Get() == 5 {
+								return "改用 6 位"
+							}
+							return "改用 5 位"
+						}).OnClick(func() {
+							mgr.State.AuthCode.Set("")
+							if mgr.State.AuthCodeLength.Peek() == 5 {
+								mgr.State.AuthCodeLength.Set(6)
+							} else {
+								mgr.State.AuthCodeLength.Set(5)
+							}
 						})
 						ui.Spacer()
 						ui.PrimaryButton("验证登录").
