@@ -7,11 +7,6 @@ import (
 // Telegram-inspired semantic colors that adapt automatically to light and dark themes.
 var (
 	colorBrand        = s.Hex("#2AABEE")
-	colorBrandHover   = s.Hex("#229ED9")
-	colorRailBg       = s.LightDark(s.Hex("#17212B"), s.Hex("#0E1621"))
-	colorRailBorder   = s.LightDark(s.Hex("#233140"), s.Hex("#1B2735"))
-	colorRailText     = s.Hex("#E8F1F8")
-	colorRailMuted    = s.Hex("#7E95AA")
 	colorSidebarBg    = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#17212B"))
 	colorChatBg       = s.LightDark(s.Hex("#E7EBF0"), s.Hex("#0E1621"))
 	colorHeaderBg     = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#17212B"))
@@ -33,17 +28,6 @@ var (
 		s.Width(s.Fill),
 		s.Height(s.Fill),
 		s.Background(colorChatBg),
-	)
-	styleRail = s.Of(
-		s.Width(68),
-		s.NoShrink(true),
-		s.Height(s.Fill),
-		s.Background(colorRailBg),
-		s.BorderColor(colorRailBorder),
-		s.BorderWidth(s.Pad(0, 1, 0, 0)),
-		s.PaddingY(12),
-		s.Align(s.Center),
-		s.Gap(10),
 	)
 	styleSidebar = s.Of(
 		s.Width(s.Fill),

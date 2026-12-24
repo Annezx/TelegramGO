@@ -104,7 +104,10 @@ func dialogSidebar(mgr *app.AccountManager) {
 			RowHeight(68).
 			Label("会话列表").
 			RowLabel(func(d domain.Dialog) string { return d.Title }).
-			Style(s.Of(s.Width(s.Fill), s.Grow(1)))
+			Style(s.Of(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)))
+
+		// Bottom account switcher bar (with upward Popover & Settings button).
+		accountBottomBar(mgr)
 	})
 }
 

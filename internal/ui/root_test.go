@@ -22,7 +22,7 @@ func (s *spyWindowController) Minimize()       { s.minimized++ }
 func (s *spyWindowController) ToggleMaximize() { s.maximized++ }
 func (s *spyWindowController) Close()          { s.closed++ }
 
-func TestRootViewMultiAccountRailAndMessaging(t *testing.T) {
+func TestRootViewBottomAccountBarPopoverAndWindowControls(t *testing.T) {
 	reg, err := storage.OpenRegistry(t.TempDir())
 	if err != nil {
 		t.Fatalf("OpenRegistry: %v", err)
@@ -62,6 +62,23 @@ func TestRootViewMultiAccountRailAndMessaging(t *testing.T) {
 		t.Fatalf("expected initial work account dialog to be rendered")
 	}
 
+	// Verify removed TG logo and theme toggle icon are no longer shown in the bar.
+	if tester.HasExactText("TG") {
+		t.Fatalf("expected TG badge icon to be removed")
+	}
+	if _, found := tester.AccessNamed("切换主题"); found {
+		t.Fatalf("expected theme toggle button to be removed from main bar")
+	}
+
+	// Verify bottom account bar sits at the bottom of the dialog sidebar.
+	switchRect, ok := tester.Find("切换账号")
+	if !ok {
+		t.Fatalf("expected bottom account switcher trigger '切换账号'")
+	}
+	if switchRect.Y < 620 || switchRect.X > 320 {
+		t.Fatalf("expected bottom account bar below dialog list, got %+v", switchRect)
+	}
+
 	// Verify embedded rounded-rectangle window controls in top-right of chat area.
 	maxRect := tester.MaximizeButton()
 	if maxRect.W <= 0 || maxRect.H <= 0 {
@@ -87,9 +104,18 @@ func TestRootViewMultiAccountRailAndMessaging(t *testing.T) {
 		t.Fatalf("unexpected window control counts: %+v", spyWin)
 	}
 
-	// Click the second account ("Lin Personal") in the leftmost Rail bar.
+	// Open the upward account Popover from the bottom bar.
+	if err := tester.Click("切换账号"); err != nil {
+		t.Fatalf("click bottom account switcher: %v", err)
+	}
+	tester.Frame()
+	if !tester.HasText("账号列表") || !tester.HasText("2 个账号") {
+		t.Fatalf("expected upward account popover showing '账号列表' and '2 个账号'")
+	}
+
+	// Click the second account ("Lin Personal") inside the Popover.
 	if err := tester.Click("Lin Personal"); err != nil {
-		t.Fatalf("click second account in Rail bar: %v", err)
+		t.Fatalf("click second account in popover: %v", err)
 	}
 
 	deadline = time.Now().Add(2 * time.Second)
@@ -101,19 +127,23 @@ func TestRootViewMultiAccountRailAndMessaging(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	if !tester.HasText("Sora") {
-		t.Fatalf("expected personal account dialog 'Sora' after switching via Rail bar")
+		t.Fatalf("expected personal account dialog 'Sora' after switching via popover")
 	}
 
-	// Verify opening the Add Account modal via the Rail "+" button.
+	// Re-open popover and click "添加账号" to open the Add Account modal.
+	if err := tester.Click("切换账号"); err != nil {
+		t.Fatalf("re-open bottom account switcher: %v", err)
+	}
+	tester.Frame()
 	if err := tester.Click("添加账号"); err != nil {
-		t.Fatalf("click add account button: %v", err)
+		t.Fatalf("click add account inside popover: %v", err)
 	}
 	tester.Frame()
 	if !tester.HasText("添加新账号") {
 		t.Fatalf("expected add account modal to open")
 	}
 
-	// Verify no reactive leaks or untracked signal reads in MyGo Native UI.
+	// Verify no reactive leaks or disposed memos in MyGo Native UI.
 	if disposed := tester.DisposedMemos(); len(disposed) > 0 {
 		t.Fatalf("found disposed memos still referenced: %v", disposed)
 	}

@@ -24,6 +24,7 @@ func settingsDialog(mgr *app.AccountManager) {
 
 		ui.Row().Style(s.Of(s.Width(s.Fill), s.Align(s.Center))).Children(func() {
 			ui.Text("TelegramGO 设置").Style(s.Of(s.FontSize(17), s.FontWeight(s.Bold), s.Grow(1)))
+			ui.Switch(mgr.State.DarkMode, "深色模式")
 			ui.Button("关闭").OnClick(func() {
 				mgr.State.ShowSettings.Set(false)
 			})

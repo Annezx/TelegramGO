@@ -13,7 +13,7 @@ func RootView(mgr *app.AccountManager) func() {
 		ctx := ui.Current()
 		mgr.SetDispatcher(ctx)
 
-		// Global Cmd/Ctrl + 1..9 shortcuts for instant multi-account Rail switching.
+		// Global Cmd/Ctrl + 1..9 shortcuts for instant multi-account switching.
 		digitKeys := []ui.Key{
 			ui.Key1, ui.Key2, ui.Key3, ui.Key4, ui.Key5,
 			ui.Key6, ui.Key7, ui.Key8, ui.Key9,
@@ -24,6 +24,9 @@ func RootView(mgr *app.AccountManager) func() {
 				mgr.SwitchAccountByIndex(idx)
 			})
 		}
+		ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyA, func() {
+			mgr.OpenAddAccountModal()
+		})
 
 		hasAccounts := ui.NewMemo(func() bool {
 			return len(mgr.State.Accounts.Get()) > 0
@@ -31,16 +34,13 @@ func RootView(mgr *app.AccountManager) func() {
 
 		ui.Row().Style(styleRoot).Children(func() {
 			ui.Show(hasAccounts, func() {
-				// 1. Dedicated leftmost narrow Rail bar (68px).
-				accountRail(mgr)
-
-				// 2. Resizable SplitView: dialog sidebar + chat pane (with embedded top-right window controls & info drawer).
+				// Resizable SplitView: dialog sidebar (with bottom account bar) + chat pane (with embedded top-right window controls & info drawer).
 				ui.Split(mgr.State.SplitSize, func() {
 					dialogSidebar(mgr)
 				}, func() {
 					chatPane(mgr)
 				}).
-					Limits(ui.SplitLimits{FirstMin: 240, FirstMax: 440, SecondMin: 360}).
+					Limits(ui.SplitLimits{FirstMin: 260, FirstMax: 440, SecondMin: 360}).
 					Style(s.Of(s.Grow(1), s.Height(s.Fill)))
 			}, func() {
 				// Full-window initial login view when no account is logged in yet.

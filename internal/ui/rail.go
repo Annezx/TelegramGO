@@ -2,6 +2,7 @@ package tgview
 
 import (
 	"fmt"
+	"runtime"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -10,206 +11,393 @@ import (
 	"github.com/Annezx/TelegramGO/internal/domain"
 )
 
-// accountRail renders the dedicated leftmost narrow Rail bar (68px) for instant
-// multi-account switching under the Active-Only Keep-Alive policy.
-func accountRail(mgr *app.AccountManager) {
-	isSelected := ui.NewSelector(mgr.State.ActiveAccountID)
+var (
+	svgChevronUpDown = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6.2L8 3.2L11 6.2"/><path d="M5 9.8L8 12.8L11 9.8"/></svg>`))
+	svgSettingsGear  = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="2.8"/><path d="M16.2 12.2a1.3 1.3 0 0 0 .26 1.43l.05.05a1.58 1.58 0 1 1-2.24 2.24l-.05-.05a1.3 1.3 0 0 0-1.43-.26 1.3 1.3 0 0 0-.79 1.19v.14a1.58 1.58 0 0 1-3.16 0v-.07a1.3 1.3 0 0 0-.85-1.19 1.3 1.3 0 0 0-1.43.26l-.05.05a1.58 1.58 0 1 1-2.24-2.24l.05-.05a1.3 1.3 0 0 0 .26-1.43 1.3 1.3 0 0 0-1.19-.79h-.14a1.58 1.58 0 0 1 0-3.16h.07a1.3 1.3 0 0 0 1.19-.85 1.3 1.3 0 0 0-.26-1.43l-.05-.05a1.58 1.58 0 1 1 2.24-2.24l.05.05a1.3 1.3 0 0 0 1.43.26h.06a1.3 1.3 0 0 0 .79-1.19v-.14a1.58 1.58 0 0 1 3.16 0v.07a1.3 1.3 0 0 0 .79 1.19 1.3 1.3 0 0 0 1.43-.26l.05-.05a1.58 1.58 0 1 1 2.24 2.24l-.05.05a1.3 1.3 0 0 0-.26 1.43v.06a1.3 1.3 0 0 0 1.19.79h.14a1.58 1.58 0 0 1 0 3.16h-.07a1.3 1.3 0 0 0-1.19.79z"/></svg>`))
+	svgCheckmark     = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.5L6.5 11.8L12.8 4.6"/></svg>`))
+	svgUserPlus      = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.5" cy="7" r="3.2"/><path d="M5.5 16c0-2.6 2.2-4.4 5-4.4s5 1.8 5 4.4"/><line x1="3.5" y1="10.5" x2="3.5" y2="14.5"/><line x1="1.5" y1="12.5" x2="5.5" y2="12.5"/></svg>`))
+)
 
-	ui.Column().Style(styleRail).Label("账号切换栏").Children(func() {
-		// App brand badge at top of Rail (draggable handle).
-		ui.Box().Style(s.Of(
-			s.Size(40, 40),
-			s.Radius(12),
-			s.Background(colorBrand),
+var (
+	colorAccountBarBg     = s.LightDark(s.Hex("#F7F9FB"), s.Hex("#141E28"))
+	colorPopoverBg        = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#1E242B"))
+	colorPopoverBorder    = s.LightDark(s.Hex("#DCE3EA"), s.Hex("#323B46"))
+	colorPopoverRowHover  = s.LightDark(s.Hex("#F1F5F9"), s.Hex("#28313C"))
+	colorPopoverSelected  = s.LightDark(s.Hex("#E3F2FD"), s.Hex("#26344B"))
+	colorUnreadPillBg     = s.Hex("#3B82F6")
+	colorShortcutText     = s.LightDark(s.Hex("#94A3B8"), s.Hex("#6B7280"))
+	colorSettingsBtnHover = s.LightDark(s.Hex("#E7EEF5"), s.Hex("#253342"))
+)
+
+// accountBottomBar renders the compact account switcher dock at the bottom of the dialog sidebar,
+// with an upward Popover listing all logged-in accounts and an "添加账号…" action.
+func accountBottomBar(mgr *app.AccountManager) {
+	popoverOpen := ui.NewSignal(false)
+
+	activeProfile := ui.NewMemo(func() domain.AccountProfile {
+		id := mgr.State.ActiveAccountID.Get()
+		for _, a := range mgr.State.Accounts.Get() {
+			if a.ID == id {
+				return a
+			}
+		}
+		return domain.AccountProfile{FirstName: "TelegramGO"}
+	})
+
+	var barAnchor ui.Element
+	ui.Row().
+		Ref(&barAnchor).
+		Style(s.Of(
+			s.Width(s.Fill),
+			s.Height(62),
+			s.NoShrink(true),
+			s.Background(colorAccountBarBg),
+			s.BorderColor(s.Palette.Border),
+			s.BorderWidth(s.Pad(1, 0, 0, 0)),
+			s.Padding(8, 10),
 			s.Align(s.Center),
-			s.Justify(s.Center),
-		)).DragWindow().Tooltip("TelegramGO · 纯 Go 多账号客户端").Children(func() {
-			ui.Text("TG").Style(s.Of(
-				s.TextColor(s.Hex("#FFFFFF")),
-				s.FontSize(15),
-				s.FontWeight(s.Bold),
-			))
+			s.Gap(6),
+		)).
+		Label("账号切换栏").
+		Children(func() {
+			// Main clickable active-account summary button (toggles upward popover).
+			ui.ButtonBase().
+				Label("切换账号").
+				Tooltip("点击展开账号列表").
+				Style(s.Of(
+					s.Grow(1),
+					s.MinWidth(0),
+					s.Height(46),
+					s.Radius(10),
+					s.PaddingX(8),
+					s.Align(s.Center),
+					s.Gap(10),
+					s.Hover(s.Background(colorPopoverRowHover)),
+				)).
+				OnClick(func() {
+					popoverOpen.Set(!popoverOpen.Peek())
+				}).
+				Children(func() {
+					// Circular avatar for active account.
+					ui.Box().Style(s.Of(
+						s.Size(36, 36),
+						s.NoShrink(true),
+						s.Radius(18),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						s.Dynamic(func() s.Attr {
+							return s.Background(parseHexOrBrand(activeProfile.Get().AvatarColor))
+						}),
+					)).Children(func() {
+						ui.Text(func() string {
+							return activeProfile.Get().Initials()
+						}).Style(s.Of(
+							s.TextColor(s.Hex("#FFFFFF")),
+							s.FontSize(13),
+							s.FontWeight(s.Bold),
+						))
+					})
+
+					// Display name + username/phone subtitle.
+					ui.Column().Style(s.Of(s.Grow(1), s.MinWidth(0), s.Gap(2))).Children(func() {
+						ui.Text(func() string {
+							return activeProfile.Get().DisplayName()
+						}).Style(s.Of(
+							s.FontSize(13),
+							s.FontWeight(s.Semibold),
+							s.SingleLine(true),
+							s.Ellipsis("…"),
+						))
+						ui.Text(func() string {
+							return accountSubtitle(activeProfile.Get())
+						}).Style(s.Of(
+							s.FontSize(11),
+							s.TextColor(s.Palette.TextMuted),
+							s.SingleLine(true),
+							s.Ellipsis("…"),
+						))
+					})
+
+					// Unread pill if active account has unread messages.
+					ui.Show(func() bool {
+						return activeProfile.Get().LastUnread > 0
+					}, func() {
+						unreadPill(func() int { return activeProfile.Get().LastUnread })
+					})
+
+					// Up/Down chevron indicator.
+					ui.Icon(svgChevronUpDown).Style(s.Of(
+						s.Size(15, 15),
+						s.NoShrink(true),
+						s.TextColor(s.Palette.TextMuted),
+					))
+				})
+
+			// Settings gear icon button on the far right.
+			ui.ButtonBase().
+				Label("设置").
+				Tooltip("API 凭证、代理与主题设置").
+				Style(s.Of(
+					s.Size(36, 36),
+					s.NoShrink(true),
+					s.Radius(10),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.TextColor(s.Palette.TextMuted),
+					s.Hover(s.Of(
+						s.Background(colorSettingsBtnHover),
+						s.TextColor(colorBubbleText),
+					)),
+				)).
+				OnClick(func() {
+					popoverOpen.Set(false)
+					mgr.State.SettingsMessage.Set("")
+					mgr.State.ShowSettings.Set(true)
+				}).
+				Children(func() {
+					ui.Icon(svgSettingsGear).Style(s.Size(18, 18))
+				})
 		})
 
-		ui.Box().Style(s.Of(
-			s.Width(32),
-			s.Height(1),
-			s.Background(colorRailBorder),
-			s.MarginY(2),
+	// Upward Popover anchored above the bottom account bar.
+	ui.Popover(barAnchor, popoverOpen, func(panel ui.Element) {
+		panel.Style(s.Of(
+			s.MinWidth(260),
+			s.Radius(14),
+			s.Background(colorPopoverBg),
+			s.BorderColor(colorPopoverBorder),
+			s.BorderWidth(1),
+			s.Padding(8),
+			s.Gap(4),
 		))
 
-		// Logged-in accounts vertical rail.
-		ui.Column().Style(s.Of(
-			s.Width(s.Fill),
-			s.Align(s.Center),
-			s.Gap(10),
-		)).Children(func() {
-			ui.For(mgr.State.Accounts, func(a domain.AccountProfile) domain.AccountID {
-				return a.ID
-			}, func(acc domain.AccountProfile) {
-				accountRailItem(mgr, acc, isSelected)
-			})
-		})
-
-		// Add account "+" button.
-		ui.ButtonBase().
-			Label("添加账号").
-			Tooltip("添加新的 Telegram 账号").
-			Style(s.Of(
-				s.Size(42, 42),
-				s.Radius(21),
-				s.Background(s.Hex("#243447")),
-				s.Align(s.Center),
-				s.Justify(s.Center),
-				s.Hover(s.Background(colorBrandHover)),
-			)).
-			OnClick(func() {
-				mgr.OpenAddAccountModal()
-			}).
-			Children(func() {
-				ui.Text("+").Style(s.Of(
-					s.TextColor(colorRailText),
-					s.FontSize(22),
-					s.FontWeight(s.Medium),
-				))
-			})
-
-		ui.Spacer()
-
-		// Theme toggle button.
-		ui.ButtonBase().
-			Label("切换主题").
-			Tooltip("切换浅色 / 深色主题").
-			Style(s.Of(
-				s.Size(38, 38),
-				s.Radius(10),
-				s.Align(s.Center),
-				s.Justify(s.Center),
-				s.Hover(s.Background(s.Hex("#243447"))),
-			)).
-			OnClick(func() {
-				mgr.ToggleDarkMode()
-			}).
-			Children(func() {
-				ui.Text(func() string {
-					if mgr.State.DarkMode.Get() {
-						return "☀"
-					}
-					return "☾"
-				}).Style(s.Of(s.TextColor(colorRailText), s.FontSize(17)))
-			})
-
-		// Settings / Proxy button.
-		ui.ButtonBase().
-			Label("设置").
-			Tooltip("API 凭证、代理与多账号设置").
-			Style(s.Of(
-				s.Size(38, 38),
-				s.Radius(10),
-				s.Align(s.Center),
-				s.Justify(s.Center),
-				s.Hover(s.Background(s.Hex("#243447"))),
-			)).
-			OnClick(func() {
-				mgr.State.SettingsMessage.Set("")
-				mgr.State.ShowSettings.Set(true)
-			}).
-			Children(func() {
-				ui.Text("⚙").Style(s.Of(s.TextColor(colorRailText), s.FontSize(17)))
-			})
+		accountPopoverContent(mgr, popoverOpen)
+	}, ui.Placement{
+		Side:       ui.SideTop,
+		Align:      s.Start,
+		Offset:     8,
+		EdgeMargin: 8,
+		MatchWidth: true,
 	})
 }
 
-func accountRailItem(mgr *app.AccountManager, acc domain.AccountProfile, isSelected *ui.Selector[domain.AccountID]) {
-	id := acc.ID
-	avatarBg := parseHexOrBrand(acc.AvatarColor)
-	statusLabel := connectionLabel(acc.Connection)
-	tip := fmt.Sprintf("%s (%s) · %s", acc.DisplayName(), formatUsername(acc.Username), statusLabel)
+func accountPopoverContent(mgr *app.AccountManager, popoverOpen *ui.Signal[bool]) {
+	isSelected := ui.NewSelector(mgr.State.ActiveAccountID)
 
-	ui.Row().
-		Style(s.Of(
-			s.Width(s.Fill),
-			s.Align(s.Center),
-			s.Justify(s.Center),
-			s.Gap(4),
-		)).
-		Children(func() {
-			// Left active indicator pill.
-			ui.Box().Style(s.Of(
-				s.Width(4),
-				s.Radius(2),
-				s.Dynamic(func() s.Attr {
-					if isSelected.Is(id) {
-						return s.Of(s.Height(28), s.Background(colorBrand))
-					}
-					return s.Of(s.Height(8), s.Background(s.Transparent))
-				}),
-			))
+	// Header row: "账号列表" + "N 个账号".
+	ui.Row().Style(s.Of(
+		s.Width(s.Fill),
+		s.Padding(4, 10, 8, 10),
+		s.Align(s.Center),
+		s.Justify(s.SpaceBetween),
+	)).Children(func() {
+		ui.Text("账号列表").Style(s.Of(
+			s.FontSize(12),
+			s.FontWeight(s.Medium),
+			s.TextColor(s.Palette.TextMuted),
+		))
+		ui.Text(func() string {
+			return fmt.Sprintf("%d 个账号", len(mgr.State.Accounts.Get()))
+		}).Style(s.Of(
+			s.FontSize(12),
+			s.TextColor(s.Palette.TextMuted),
+		))
+	})
 
-			// Account avatar button with status dot and unread pill.
-			ui.ButtonBase().
-				Label(acc.DisplayName()).
-				Tooltip(tip).
-				Style(s.Of(
-					s.Size(44, 44),
-					s.Align(s.Center),
-					s.Justify(s.Center),
-					s.Background(avatarBg),
-					s.Dynamic(func() s.Attr {
-						if isSelected.Is(id) {
-							return s.Of(
-								s.Radius(14),
-								s.BorderColor(s.Hex("#FFFFFF")),
-								s.BorderWidth(2),
-								s.Opacity(1.0),
-							)
-						}
-						return s.Of(
-							s.Radius(22),
-							s.Opacity(0.75),
-							s.Hover(s.Of(s.Radius(16), s.Opacity(1.0))),
-						)
-					}),
-				)).
-				OnClick(func() {
-					mgr.SwitchAccount(id)
-				}).
-				ContextMenu(func(m *ui.Menu) {
-					m.Item("切换到 " + acc.DisplayName()).OnClick(func() {
-						mgr.SwitchAccount(id)
-					})
-					m.Separator()
-					m.Item("退出并移除此账号").Danger().OnClick(func() {
-						mgr.LogoutAccount(id)
-					})
-				}).
-				Children(func() {
-					ui.Column().Style(s.Of(s.Align(s.Center), s.Justify(s.Center), s.Gap(2))).Children(func() {
-						ui.Text(acc.Initials()).Style(s.Of(
-							s.TextColor(s.Hex("#FFFFFF")),
-							s.FontSize(14),
-							s.FontWeight(s.Bold),
-						))
-						// Connection state dot (green=online, amber=syncing, gray=sleeping).
-						ui.Box().Style(s.Of(
-							s.Size(6, 6),
-							s.Radius(3),
-							s.Background(connectionDotColor(acc.Connection)),
-						))
-					})
-				})
+	ui.Divider()
 
-			// Small unread indicator dot/number on right edge when unread > 0.
-			if acc.LastUnread > 0 {
-				ui.Box().Style(s.Of(
-					s.Size(6, 6),
-					s.Radius(3),
-					s.Background(colorBrand),
-				))
-			} else {
-				ui.Box().Style(s.Size(6, 6))
+	// Account rows.
+	ui.Column().Style(s.Of(s.Width(s.Fill), s.PaddingY(4), s.Gap(2))).Children(func() {
+		ui.Dynamic(func() {
+			accounts := mgr.State.Accounts.Get()
+			for idx, acc := range accounts {
+				accountPopoverRow(mgr, acc, idx+1, isSelected, popoverOpen)
 			}
 		})
+	})
+
+	ui.Divider()
+
+	// Bottom "添加账号…" action row.
+	ui.ButtonBase().
+		Label("添加账号").
+		Style(s.Of(
+			s.Width(s.Fill),
+			s.Height(42),
+			s.Radius(10),
+			s.PaddingX(10),
+			s.Align(s.Center),
+			s.Gap(10),
+			s.Hover(s.Background(colorPopoverRowHover)),
+		)).
+		OnClick(func() {
+			popoverOpen.Set(false)
+			mgr.OpenAddAccountModal()
+		}).
+		Children(func() {
+			ui.Icon(svgUserPlus).Style(s.Of(
+				s.Size(18, 18),
+				s.NoShrink(true),
+				s.TextColor(colorUnreadPillBg),
+			))
+			ui.Text("添加账号…").Style(s.Of(
+				s.Grow(1),
+				s.FontSize(13),
+				s.FontWeight(s.Medium),
+			))
+			ui.Text(addAccountShortcutLabel()).Style(s.Of(
+				s.NoShrink(true),
+				s.FontSize(12),
+				s.TextColor(colorShortcutText),
+			))
+		})
+}
+
+func accountPopoverRow(
+	mgr *app.AccountManager,
+	acc domain.AccountProfile,
+	index int,
+	isSelected *ui.Selector[domain.AccountID],
+	popoverOpen *ui.Signal[bool],
+) {
+	id := acc.ID
+	avatarBg := parseHexOrBrand(acc.AvatarColor)
+
+	ui.ButtonBase().
+		Label(acc.DisplayName()).
+		Style(s.Of(
+			s.Width(s.Fill),
+			s.Height(52),
+			s.Radius(10),
+			s.PaddingX(10),
+			s.Align(s.Center),
+			s.Gap(10),
+			s.Dynamic(func() s.Attr {
+				if isSelected.Is(id) {
+					return s.Background(colorPopoverSelected)
+				}
+				return s.Hover(s.Background(colorPopoverRowHover))
+			}),
+		)).
+		OnClick(func() {
+			popoverOpen.Set(false)
+			mgr.SwitchAccount(id)
+		}).
+		ContextMenu(func(m *ui.Menu) {
+			m.Item("切换到 " + acc.DisplayName()).OnClick(func() {
+				popoverOpen.Set(false)
+				mgr.SwitchAccount(id)
+			})
+			m.Separator()
+			m.Item("退出并移除此账号").Danger().OnClick(func() {
+				popoverOpen.Set(false)
+				mgr.LogoutAccount(id)
+			})
+		}).
+		Children(func() {
+			// Circular initials avatar.
+			ui.Box().Style(s.Of(
+				s.Size(36, 36),
+				s.NoShrink(true),
+				s.Radius(18),
+				s.Background(avatarBg),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+			)).Children(func() {
+				ui.Text(acc.Initials()).Style(s.Of(
+					s.TextColor(s.Hex("#FFFFFF")),
+					s.FontSize(13),
+					s.FontWeight(s.Bold),
+				))
+			})
+
+			// Name + @username / phone.
+			ui.Column().Style(s.Of(s.Grow(1), s.MinWidth(0), s.Gap(2))).Children(func() {
+				ui.Text(acc.DisplayName()).Style(s.Of(
+					s.FontSize(13),
+					s.FontWeight(s.Semibold),
+					s.SingleLine(true),
+					s.Ellipsis("…"),
+				))
+				ui.Text(accountSubtitle(acc)).Style(s.Of(
+					s.FontSize(11),
+					s.TextColor(s.Palette.TextMuted),
+					s.SingleLine(true),
+					s.Ellipsis("…"),
+				))
+			})
+
+			// Right indicator: checkmark for active, unread pill if >0, else shortcut hint.
+			ui.Show(func() bool {
+				return isSelected.Is(id)
+			}, func() {
+				ui.Icon(svgCheckmark).Style(s.Of(
+					s.Size(16, 16),
+					s.NoShrink(true),
+					s.TextColor(colorUnreadPillBg),
+				))
+			}, func() {
+				if acc.LastUnread > 0 {
+					unread := acc.LastUnread
+					unreadPill(func() int { return unread })
+				} else if index >= 1 && index <= 9 {
+					ui.Text(accountShortcutLabel(index)).Style(s.Of(
+						s.NoShrink(true),
+						s.FontSize(12),
+						s.TextColor(colorShortcutText),
+					))
+				}
+			})
+		})
+}
+
+func unreadPill(count func() int) {
+	ui.Box().Style(s.Of(
+		s.NoShrink(true),
+		s.MinWidth(24),
+		s.Height(20),
+		s.PaddingX(7),
+		s.Radius(10),
+		s.Background(colorUnreadPillBg),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+	)).Children(func() {
+		ui.Text(func() string {
+			n := count()
+			if n > 99 {
+				return "99+"
+			}
+			return fmt.Sprintf("%d", n)
+		}).Style(s.Of(
+			s.TextColor(s.Hex("#FFFFFF")),
+			s.FontSize(11),
+			s.FontWeight(s.Bold),
+		))
+	})
+}
+
+func accountSubtitle(acc domain.AccountProfile) string {
+	if acc.Username != "" {
+		return "@" + acc.Username
+	}
+	if acc.Phone != "" {
+		return acc.Phone
+	}
+	return connectionLabel(acc.Connection)
+}
+
+func accountShortcutLabel(index int) string {
+	if runtime.GOOS == "darwin" {
+		return fmt.Sprintf("⌘%d", index)
+	}
+	return fmt.Sprintf("Ctrl+%d", index)
+}
+
+func addAccountShortcutLabel() string {
+	if runtime.GOOS == "darwin" {
+		return "⇧⌘A"
+	}
+	return "Ctrl+Shift+A"
 }
 
 func connectionDotColor(st domain.ConnectionState) s.Color {
@@ -240,11 +428,4 @@ func connectionLabel(st domain.ConnectionState) string {
 	default:
 		return "未连接"
 	}
-}
-
-func formatUsername(u string) string {
-	if u == "" {
-		return "未设置用户名"
-	}
-	return "@" + u
 }
