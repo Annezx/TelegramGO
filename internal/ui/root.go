@@ -34,7 +34,7 @@ func RootView(mgr *app.AccountManager) func() {
 				// 1. Dedicated leftmost narrow Rail bar (68px).
 				accountRail(mgr)
 
-				// 2. Resizable SplitView: dialog sidebar + chat pane.
+				// 2. Resizable SplitView: dialog sidebar + chat pane (with embedded top-right window controls & info drawer).
 				ui.Split(mgr.State.SplitSize, func() {
 					dialogSidebar(mgr)
 				}, func() {
@@ -42,18 +42,29 @@ func RootView(mgr *app.AccountManager) func() {
 				}).
 					Limits(ui.SplitLimits{FirstMin: 240, FirstMax: 440, SecondMin: 360}).
 					Style(s.Of(s.Grow(1), s.Height(s.Fill)))
-
-				// 3. Collapsible right-side chat info drawer.
-				infoDrawer(mgr)
 			}, func() {
 				// Full-window initial login view when no account is logged in yet.
 				ui.Column().Style(s.Of(
 					s.Width(s.Fill),
 					s.Height(s.Fill),
-					s.Align(s.Center),
-					s.Justify(s.Center),
 				)).Children(func() {
-					authCard(mgr, false)
+					ui.Row().Style(s.Of(
+						s.Width(s.Fill),
+						s.Height(58),
+						s.PaddingX(16),
+						s.Align(s.Center),
+						s.Justify(s.End),
+					)).DragWindow().Children(func() {
+						windowControlsPill(mgr)
+					})
+					ui.Column().Style(s.Of(
+						s.Width(s.Fill),
+						s.Grow(1),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+					)).Children(func() {
+						authCard(mgr, false)
+					})
 				})
 			})
 		})

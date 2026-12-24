@@ -52,9 +52,12 @@ type AccountManager struct {
 	runtimes    map[domain.AccountID]*AccountRuntime
 	activeID    domain.AccountID
 	pendingAuth *pendingAuthSession
+	windowCtrl  WindowController
 	nextLocalID atomic.Int64
 	rootCtx     context.Context
 	rootCancel  context.CancelFunc
+	closed      bool
+	wg          sync.WaitGroup
 }
 
 type pendingAuthSession struct {
@@ -150,6 +153,50 @@ func (m *AccountManager) SetDispatcher(d Dispatcher) {
 	}
 }
 
+// SetWindowController connects the native desktop window (or a test double) to custom chrome buttons.
+func (m *AccountManager) SetWindowController(wc WindowController) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.windowCtrl = wc
+}
+
+// MinimizeWindow minimizes the host desktop window.
+func (m *AccountManager) MinimizeWindow() {
+	m.mu.Lock()
+	wc := m.windowCtrl
+	m.mu.Unlock()
+	if wc != nil {
+		wc.Minimize()
+	}
+}
+
+// ToggleMaximizeWindow toggles between maximized and normal window bounds.
+func (m *AccountManager) ToggleMaximizeWindow() {
+	m.mu.Lock()
+	wc := m.windowCtrl
+	m.mu.Unlock()
+	if wc != nil {
+		wc.ToggleMaximize()
+	}
+}
+
+// CloseWindow closes the host desktop window.
+func (m *AccountManager) CloseWindow() {
+	m.mu.Lock()
+	wc := m.windowCtrl
+	m.mu.Unlock()
+	if wc != nil {
+		wc.Close()
+	}
+}
+
+// SetWindowMaximized updates the reactive maximized flag for the custom restore/maximize icon.
+func (m *AccountManager) SetWindowMaximized(maximized bool) {
+	m.post(func() {
+		m.State.WindowMaximized.Set(maximized)
+	})
+}
+
 // IsMockMode reports whether the client is running with the offline multi-account demo backend.
 func (m *AccountManager) IsMockMode() bool {
 	return m.mockMode
@@ -165,11 +212,11 @@ func (m *AccountManager) Start() {
 	}
 }
 
-// Close disconnects all active connections and releases resources.
+// Close disconnects all active connections and waits for background workers to exit cleanly.
 func (m *AccountManager) Close() {
 	m.rootCancel()
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.closed = true
 	if m.pendingAuth != nil && m.pendingAuth.cancel != nil {
 		m.pendingAuth.cancel()
 		m.pendingAuth = nil
@@ -187,6 +234,22 @@ func (m *AccountManager) Close() {
 			_ = rt.Backend.Disconnect()
 		}
 	}
+	m.mu.Unlock()
+	m.wg.Wait()
+}
+
+func (m *AccountManager) goRun(fn func()) {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	m.wg.Add(1)
+	m.mu.Unlock()
+	go func() {
+		defer m.wg.Done()
+		fn()
+	}()
 }
 
 // SwitchAccount implements instant zero-flicker switching + Active-Only Keep-Alive scheduling:
@@ -348,11 +411,11 @@ func (m *AccountManager) connectRuntime(id domain.AccountID) {
 	b := rt.Backend
 	m.mu.Unlock()
 
-	go func() {
+	m.goRun(func() {
 		_ = b.Connect(runCtx, func(ev domain.Event) {
 			m.handleBackendEvent(ev)
 		})
-	}()
+	})
 }
 
 func (m *AccountManager) handleBackendEvent(ev domain.Event) {
@@ -1139,6 +1202,10 @@ func (m *AccountManager) refreshAccountListAsync() {
 
 func (m *AccountManager) post(fn func()) {
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
 	d := m.dispatcher
 	m.mu.Unlock()
 	if d != nil {

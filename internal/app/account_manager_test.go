@@ -158,6 +158,11 @@ func TestAddAccountPhoneOTPAnd2FAFlow(t *testing.T) {
 	mgr.SubmitAuthPassword()
 
 	waitUntil(t, disp, 2*time.Second, func() bool {
-		return len(mgr.State.Accounts.Peek()) == 3 && !mgr.State.ShowAddAccount.Peek()
-	}, "3rd account added and active")
+		active := mgr.State.ActiveAccountID.Peek()
+		return len(mgr.State.Accounts.Peek()) == 3 &&
+			!mgr.State.ShowAddAccount.Peek() &&
+			active != "acc_work" && active != "acc_personal" &&
+			mgr.AccountConnection(active) == domain.ConnConnected &&
+			len(mgr.State.Dialogs.Peek()) > 0
+	}, "3rd account added, connected, and dialogs synced")
 }

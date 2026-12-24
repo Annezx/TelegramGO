@@ -12,6 +12,16 @@ import (
 	tgview "github.com/Annezx/TelegramGO/internal/ui"
 )
 
+type spyWindowController struct {
+	minimized int
+	maximized int
+	closed    int
+}
+
+func (s *spyWindowController) Minimize()       { s.minimized++ }
+func (s *spyWindowController) ToggleMaximize() { s.maximized++ }
+func (s *spyWindowController) Close()          { s.closed++ }
+
 func TestRootViewMultiAccountRailAndMessaging(t *testing.T) {
 	reg, err := storage.OpenRegistry(t.TempDir())
 	if err != nil {
@@ -30,6 +40,9 @@ func TestRootViewMultiAccountRailAndMessaging(t *testing.T) {
 	}
 	defer mgr.Close()
 
+	spyWin := &spyWindowController{}
+	mgr.SetWindowController(spyWin)
+
 	tester := ui.NewTester(tgview.RootView(mgr), 1120, 720)
 	defer tester.Close()
 
@@ -47,6 +60,31 @@ func TestRootViewMultiAccountRailAndMessaging(t *testing.T) {
 
 	if !tester.HasText("TelegramGO 核心开发组") {
 		t.Fatalf("expected initial work account dialog to be rendered")
+	}
+
+	// Verify embedded rounded-rectangle window controls in top-right of chat area.
+	maxRect := tester.MaximizeButton()
+	if maxRect.W <= 0 || maxRect.H <= 0 {
+		t.Fatalf("expected MaximizeButton hit rect to be registered for Windows Snap Layouts, got %+v", maxRect)
+	}
+	if maxRect.X < 900 || maxRect.Y > 60 {
+		t.Fatalf("expected MaximizeButton in top-right of chat area, got %+v", maxRect)
+	}
+	if !tester.DragRegionAt(ui.Point{X: 700, Y: 28}) {
+		t.Fatalf("expected chat header area to be a draggable window handle")
+	}
+
+	if err := tester.Click("最小化窗口"); err != nil {
+		t.Fatalf("click minimize button: %v", err)
+	}
+	if err := tester.Click("最大化窗口"); err != nil {
+		t.Fatalf("click maximize button: %v", err)
+	}
+	if err := tester.Click("关闭窗口"); err != nil {
+		t.Fatalf("click close button: %v", err)
+	}
+	if spyWin.minimized != 1 || spyWin.maximized != 1 || spyWin.closed != 1 {
+		t.Fatalf("unexpected window control counts: %+v", spyWin)
 	}
 
 	// Click the second account ("Lin Personal") in the leftmost Rail bar.

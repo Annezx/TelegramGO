@@ -13,6 +13,14 @@ type Dispatcher interface {
 	Post(fn func())
 }
 
+// WindowController abstracts native desktop window actions so the custom title-bar
+// controls work identically on real MyGo windows and inside headless unit tests.
+type WindowController interface {
+	Minimize()
+	ToggleMaximize()
+	Close()
+}
+
 // SerialDispatcher serializes callbacks under a mutex to emulate MyGo's single-threaded
 // UI main loop in headless non-window unit tests.
 type SerialDispatcher struct {
@@ -49,11 +57,12 @@ type RootState struct {
 	ReplyPreview *ui.Signal[string]
 
 	// Overlays & workspace chrome.
-	ShowInfoDrawer *ui.Signal[bool]
-	ShowSettings   *ui.Signal[bool]
-	ShowAddAccount *ui.Signal[bool]
-	DarkMode       *ui.Signal[bool]
-	SplitSize      *ui.Signal[float32]
+	ShowInfoDrawer  *ui.Signal[bool]
+	ShowSettings    *ui.Signal[bool]
+	ShowAddAccount  *ui.Signal[bool]
+	DarkMode        *ui.Signal[bool]
+	SplitSize       *ui.Signal[float32]
+	WindowMaximized *ui.Signal[bool]
 
 	// Auth modal / first-login state.
 	AuthStep         *ui.Signal[domain.AuthStep]
@@ -93,11 +102,12 @@ func NewRootState() *RootState {
 		ReplyToID:    ui.NewSignal(int64(0)),
 		ReplyPreview: ui.NewSignal(""),
 
-		ShowInfoDrawer: ui.NewSignal(false),
-		ShowSettings:   ui.NewSignal(false),
-		ShowAddAccount: ui.NewSignal(false),
-		DarkMode:       ui.NewSignal(false),
-		SplitSize:      ui.NewSignal(float32(310)),
+		ShowInfoDrawer:  ui.NewSignal(false),
+		ShowSettings:    ui.NewSignal(false),
+		ShowAddAccount:  ui.NewSignal(false),
+		DarkMode:        ui.NewSignal(false),
+		SplitSize:       ui.NewSignal(float32(310)),
+		WindowMaximized: ui.NewSignal(false),
 
 		AuthStep:         ui.NewSignal(domain.AuthStepPhone),
 		AuthPhone:        ui.NewSignal(""),

@@ -16,14 +16,14 @@ func accountRail(mgr *app.AccountManager) {
 	isSelected := ui.NewSelector(mgr.State.ActiveAccountID)
 
 	ui.Column().Style(styleRail).Label("账号切换栏").Children(func() {
-		// App brand badge at top of Rail.
+		// App brand badge at top of Rail (draggable handle).
 		ui.Box().Style(s.Of(
 			s.Size(40, 40),
 			s.Radius(12),
 			s.Background(colorBrand),
 			s.Align(s.Center),
 			s.Justify(s.Center),
-		)).Tooltip("TelegramGO · 纯 Go 多账号客户端").Children(func() {
+		)).DragWindow().Tooltip("TelegramGO · 纯 Go 多账号客户端").Children(func() {
 			ui.Text("TG").Style(s.Of(
 				s.TextColor(s.Hex("#FFFFFF")),
 				s.FontSize(15),

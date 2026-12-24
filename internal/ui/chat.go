@@ -39,25 +39,9 @@ func chatPane(mgr *app.AccountManager) {
 	})
 
 	ui.Column().Style(styleChatPane).Children(func() {
-		// Optional connection / incremental sync status banner.
-		ui.Show(hasBanner, func() {
-			ui.Row().Style(s.Of(
-				s.Width(s.Fill),
-				s.Background(colorInfoBannerBg),
-				s.Padding(6, 16),
-				s.Align(s.Center),
-				s.Gap(8),
-			)).Children(func() {
-				ui.Text(mgr.State.StatusBanner).Style(s.Of(
-					s.FontSize(12),
-					s.TextColor(colorBubbleText),
-				))
-			})
-		})
-
-		ui.Show(hasPeer, func() {
-			// Chat header bar.
-			ui.Row().Style(styleHeaderBar).Children(func() {
+		// Unified draggable chat header bar with the 3 window buttons in a rounded rectangle at top-right.
+		ui.Row().Style(styleHeaderBar).DragWindow().Children(func() {
+			ui.Show(hasPeer, func() {
 				ui.Column().Style(s.Of(s.Grow(1), s.Gap(2))).Children(func() {
 					ui.Text(func() string {
 						if d := activeDialog.Get(); d != nil {
@@ -96,79 +80,110 @@ func chatPane(mgr *app.AccountManager) {
 				}).OnClick(func() {
 					mgr.State.ShowInfoDrawer.Update(func(v bool) bool { return !v })
 				})
+			}, func() {
+				ui.Spacer()
 			})
 
-			// Virtualized message list with automatic FollowEnd.
-			ui.List(mgr.State.Messages, func(m domain.Message) int64 {
-				return m.StableKey()
-			}, func(m domain.Message, _ ui.ListRow) {
-				messageBubbleRow(mgr, m)
-			}).
-				FollowEnd().
-				EstimatedRowHeight(64).
-				Label("消息记录").
-				Style(s.Of(s.Width(s.Fill), s.Grow(1), s.Padding(12, 16)))
+			// Embedded rounded-rectangle window controls pinned to the top-right of the chat area.
+			windowControlsPill(mgr)
+		})
 
-			// Optional reply quote bar above composer.
-			ui.Show(hasReply, func() {
-				ui.Row().Style(s.Of(
-					s.Width(s.Fill),
-					s.Background(colorHeaderBg),
-					s.BorderColor(s.Palette.Border),
-					s.BorderWidth(s.Pad(1, 0, 0, 0)),
-					s.Padding(6, 16),
-					s.Align(s.Center),
-					s.Gap(10),
-				)).Children(func() {
-					ui.Box().Style(s.Of(s.Width(3), s.Height(24), s.Radius(2), s.Background(colorBrand)))
-					ui.Column().Style(s.Of(s.Grow(1), s.Gap(1))).Children(func() {
-						ui.Text("回复消息").Style(s.Of(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(colorBrand)))
-						ui.Text(mgr.State.ReplyPreview).Style(s.Of(
-							s.FontSize(12),
-							s.TextColor(s.Palette.TextMuted),
-							s.SingleLine(true),
-							s.Ellipsis("…"),
-						))
+		// Optional connection / incremental sync status banner.
+		ui.Show(hasBanner, func() {
+			ui.Row().Style(s.Of(
+				s.Width(s.Fill),
+				s.Background(colorInfoBannerBg),
+				s.Padding(6, 16),
+				s.Align(s.Center),
+				s.Gap(8),
+			)).Children(func() {
+				ui.Text(mgr.State.StatusBanner).Style(s.Of(
+					s.FontSize(12),
+					s.TextColor(colorBubbleText),
+				))
+			})
+		})
+
+		// Chat body + optional right info drawer underneath the top header.
+		ui.Row().Style(s.Of(s.Width(s.Fill), s.Grow(1), s.MinHeight(0))).Children(func() {
+			ui.Column().Style(s.Of(s.Grow(1), s.Height(s.Fill), s.MinWidth(0))).Children(func() {
+				ui.Show(hasPeer, func() {
+					// Virtualized message list with automatic FollowEnd.
+					ui.List(mgr.State.Messages, func(m domain.Message) int64 {
+						return m.StableKey()
+					}, func(m domain.Message, _ ui.ListRow) {
+						messageBubbleRow(mgr, m)
+					}).
+						FollowEnd().
+						EstimatedRowHeight(64).
+						Label("消息记录").
+						Style(s.Of(s.Width(s.Fill), s.Grow(1), s.Padding(12, 16)))
+
+					// Optional reply quote bar above composer.
+					ui.Show(hasReply, func() {
+						ui.Row().Style(s.Of(
+							s.Width(s.Fill),
+							s.Background(colorHeaderBg),
+							s.BorderColor(s.Palette.Border),
+							s.BorderWidth(s.Pad(1, 0, 0, 0)),
+							s.Padding(6, 16),
+							s.Align(s.Center),
+							s.Gap(10),
+						)).Children(func() {
+							ui.Box().Style(s.Of(s.Width(3), s.Height(24), s.Radius(2), s.Background(colorBrand)))
+							ui.Column().Style(s.Of(s.Grow(1), s.Gap(1))).Children(func() {
+								ui.Text("回复消息").Style(s.Of(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(colorBrand)))
+								ui.Text(mgr.State.ReplyPreview).Style(s.Of(
+									s.FontSize(12),
+									s.TextColor(s.Palette.TextMuted),
+									s.SingleLine(true),
+									s.Ellipsis("…"),
+								))
+							})
+							ui.Button("×").Label("取消回复").OnClick(func() {
+								mgr.ClearReply()
+							})
+						})
 					})
-					ui.Button("×").Label("取消回复").OnClick(func() {
-						mgr.ClearReply()
+
+					// Composer bar.
+					ui.Row().Style(styleComposerBar).Children(func() {
+						ui.TextInput(mgr.State.Draft).
+							Placeholder("输入消息，按 Enter 发送…").
+							OnSubmit(func() {
+								mgr.SendDraft()
+							}).
+							Label("消息输入框").
+							Style(s.Of(s.Grow(1)))
+
+						ui.PrimaryButton("发送").
+							Disabled(func() bool {
+								return mgr.State.Draft.Get() == ""
+							}).
+							OnClick(func() {
+								mgr.SendDraft()
+							})
+					})
+				}, func() {
+					// Empty state when no conversation is selected.
+					ui.Column().Style(s.Of(
+						s.Width(s.Fill),
+						s.Height(s.Fill),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						s.Gap(8),
+					)).Children(func() {
+						ui.Text("TelegramGO").Style(s.Of(s.FontSize(22), s.FontWeight(s.Bold), s.TextColor(colorBrand)))
+						ui.Text("从左侧选择一个会话开始聊天，或通过最左侧 Rail 栏切换账号").Style(s.Of(
+							s.FontSize(13),
+							s.TextColor(s.Palette.TextMuted),
+						))
 					})
 				})
 			})
 
-			// Composer bar.
-			ui.Row().Style(styleComposerBar).Children(func() {
-				ui.TextInput(mgr.State.Draft).
-					Placeholder("输入消息，按 Enter 发送…").
-					OnSubmit(func() {
-						mgr.SendDraft()
-					}).
-					Label("消息输入框").
-					Style(s.Of(s.Grow(1)))
-
-				ui.PrimaryButton("发送").
-					Disabled(func() bool {
-						return mgr.State.Draft.Get() == ""
-					}).
-					OnClick(func() {
-						mgr.SendDraft()
-					})
-			})
-		}, func() {
-			// Empty state when no conversation is selected.
-			ui.Column().Style(s.Of(
-				s.Width(s.Fill),
-				s.Height(s.Fill),
-				s.Align(s.Center),
-				s.Justify(s.Center),
-				s.Gap(8),
-			)).Children(func() {
-				ui.Text("TelegramGO").Style(s.Of(s.FontSize(22), s.FontWeight(s.Bold), s.TextColor(colorBrand)))
-				ui.Text("从左侧选择一个会话开始聊天，或通过最左侧 Rail 栏切换账号").Style(s.Of(
-					s.FontSize(13),
-					s.TextColor(s.Palette.TextMuted),
-				))
-			})
+			// Collapsible chat info drawer aligned cleanly below the top-right window controls.
+			infoDrawer(mgr)
 		})
 	})
 }

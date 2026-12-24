@@ -46,8 +46,8 @@ func dialogSidebar(mgr *app.AccountManager) {
 	})
 
 	ui.Column().Style(styleSidebar).Children(func() {
-		// Active account top header.
-		ui.Row().Style(styleHeaderBar).Children(func() {
+		// Active account top header (draggable window handle).
+		ui.Row().Style(styleHeaderBar).DragWindow().Children(func() {
 			ui.Column().Style(s.Of(s.Grow(1), s.Gap(2))).Children(func() {
 				ui.Row().Style(s.Of(s.Align(s.Center), s.Gap(6))).Children(func() {
 					ui.Text(activeAccountName).Style(s.Of(

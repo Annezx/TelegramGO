@@ -82,14 +82,21 @@ func main() {
 
 	mygo.App.WhenReady(func() {
 		win := mygo.NewWindow(mygo.WindowOptions{
-			Title:     "TelegramGO",
-			Width:     1120,
-			Height:    720,
-			MinWidth:  780,
-			MinHeight: 520,
-			Content:   ui.View(tgview.RootView(mgr)),
+			Title:             "TelegramGO",
+			Width:             1120,
+			Height:            720,
+			MinWidth:          780,
+			MinHeight:         520,
+			TitleBarStyle:     mygo.TitleBarHidden,
+			TitleBarHeight:    58,
+			HideWindowButtons: true,
+			Content:           ui.View(tgview.RootView(mgr)),
 		})
-		_ = win
+		mgr.SetWindowController(win)
+		mgr.SetWindowMaximized(win.IsMaximized())
+		win.OnMaximize(func() { mgr.SetWindowMaximized(true) })
+		win.OnUnmaximize(func() { mgr.SetWindowMaximized(false) })
+		win.OnRestore(func() { mgr.SetWindowMaximized(win.IsMaximized()) })
 
 		// Sync runtime theme switches with native window appearance.
 		ui.Watch(mgr.State.DarkMode.Get, func(dark, _ bool) {
