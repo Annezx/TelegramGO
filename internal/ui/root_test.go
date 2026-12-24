@@ -577,3 +577,86 @@ func TestMessageImageAndVideoPreviewLightbox(t *testing.T) {
 		t.Fatalf("found disposed memos still referenced: %v", disposed)
 	}
 }
+
+func TestDialogListAvatarsAndSelectedRowContrast(t *testing.T) {
+	reg, err := storage.OpenRegistry(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenRegistry: %v", err)
+	}
+
+	mgr, err := app.NewAccountManager(app.ManagerOptions{
+		Registry:        reg,
+		Factory:         mock.NewFactory(mock.WithSyncDelay(0), mock.WithAutoReply(false)),
+		DisconnectGrace: 0,
+		SeedAccounts:    mock.SeedAccounts(),
+		MockMode:        true,
+	})
+	if err != nil {
+		t.Fatalf("NewAccountManager: %v", err)
+	}
+	defer mgr.Close()
+
+	tester := ui.NewTester(tgview.RootView(mgr), 1120, 720)
+	defer tester.Close()
+
+	mgr.Start()
+
+	// Wait until dialog avatars finish prefetching and render as ui.Image elements.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tester.Frame()
+		_, hasDevAvatar := tester.Find("会话头像 TelegramGO 核心开发组")
+		_, hasEgoistAvatar := tester.Find("会话头像 Egoist")
+		if hasDevAvatar && hasEgoistAvatar {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, ok := tester.Find("会话头像 TelegramGO 核心开发组"); !ok {
+		t.Fatalf("expected circular avatar image for 'TelegramGO 核心开发组'")
+	}
+	if _, ok := tester.Find("会话头像 Egoist"); !ok {
+		t.Fatalf("expected circular avatar image for 'Egoist'")
+	}
+	// Saved Messages has no photo ID and should fall back to initials "SM".
+	if !tester.HasExactText("SM") {
+		t.Fatalf("expected initials fallback 'SM' for dialog without profile photo")
+	}
+
+	// Click 'Egoist' in the dialog list so the list has keyboard focus and selects the row.
+	if err := tester.Click("Egoist"); err != nil {
+		t.Fatalf("click dialog row 'Egoist': %v", err)
+	}
+	tester.Frame()
+	if !tester.HasText("MyGo 1.0 的 RichText") {
+		t.Fatalf("expected Egoist conversation messages after clicking selected row")
+	}
+
+	// Verify rendered pixels of the focused selected row contain high-contrast dark title ink (not white-on-light-blue).
+	frame := tester.Image()
+	rowRect, ok := tester.Find("Egoist")
+	if !ok {
+		t.Fatalf("expected selected row rect for 'Egoist'")
+	}
+	darkTitlePixels := 0
+	x0 := max(0, int(rowRect.X)+60)
+	x1 := min(frame.Bounds().Max.X, int(rowRect.X+rowRect.W)-60)
+	y0 := max(0, int(rowRect.Y)+8)
+	y1 := min(frame.Bounds().Max.Y, int(rowRect.Y+rowRect.H/2))
+	for y := y0; y < y1; y++ {
+		for x := x0; x < x1; x++ {
+			c := frame.RGBAAt(x, y)
+			// Dark text ink has low luminance (< 110) against light blue selection (#DCEFFE).
+			if int(c.R)+int(c.G)+int(c.B) < 330 {
+				darkTitlePixels++
+			}
+		}
+	}
+	if darkTitlePixels < 20 {
+		t.Fatalf("expected crisp dark title text pixels on light selected dialog row, found only %d", darkTitlePixels)
+	}
+
+	if disposed := tester.DisposedMemos(); len(disposed) > 0 {
+		t.Fatalf("found disposed memos still referenced: %v", disposed)
+	}
+}

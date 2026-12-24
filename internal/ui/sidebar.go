@@ -101,6 +101,8 @@ func dialogSidebar(mgr *app.AccountManager) {
 			dialogRow(mgr, d, r)
 		}).
 			Select(mgr.State.ActivePeer).
+			SelectionColor(colorRowSelected).
+			SelectionTextColor(colorRowSelectedText).
 			RowHeight(68).
 			Label("会话列表").
 			RowLabel(func(d domain.Dialog) string { return d.Title }).
@@ -112,7 +114,6 @@ func dialogSidebar(mgr *app.AccountManager) {
 }
 
 func dialogRow(mgr *app.AccountManager, d domain.Dialog, r ui.ListRow) {
-	avatarColor := parseHexOrBrand(d.AvatarColor)
 	preview := d.LastMessageText
 	if d.Draft != "" {
 		preview = "[草稿] " + d.Draft
@@ -138,23 +139,10 @@ func dialogRow(mgr *app.AccountManager, d domain.Dialog, r ui.ListRow) {
 			mgr.SelectPeer(d.Peer)
 		}).
 		Children(func() {
-			// Avatar circle with initials.
-			ui.Box().Style(s.Of(
-				s.Size(44, 44),
-				s.NoShrink(true),
-				s.Radius(22),
-				s.Background(avatarColor),
-				s.Align(s.Center),
-				s.Justify(s.Center),
-			)).Children(func() {
-				ui.Text(d.Initials()).Style(s.Of(
-					s.TextColor(s.Hex("#FFFFFF")),
-					s.FontSize(14),
-					s.FontWeight(s.Bold),
-				))
-			})
+			// Circular peer avatar (real Telegram profile photo when cached, initials fallback otherwise).
+			peerAvatar(mgr, d, 44, 14, true)
 
-			// Title + preview column.
+			// Title + preview column with explicit high-contrast colors on selected rows.
 			ui.Column().Style(s.Of(s.Grow(1), s.Gap(4), s.MinWidth(0))).Children(func() {
 				ui.Row().Style(s.Of(s.Width(s.Fill), s.Align(s.Center), s.Gap(6))).Children(func() {
 					titleText := d.Title
@@ -167,11 +155,22 @@ func dialogRow(mgr *app.AccountManager, d domain.Dialog, r ui.ListRow) {
 						s.FontWeight(s.Semibold),
 						s.SingleLine(true),
 						s.Ellipsis("…"),
+						s.Dynamic(func() s.Attr {
+							if r.Selected() {
+								return s.TextColor(colorRowSelectedText)
+							}
+							return s.TextColor(colorBubbleText)
+						}),
 					))
 					ui.Text(formatShortTime(d.LastMessageAt)).Style(s.Of(
 						s.NoShrink(true),
 						s.FontSize(11),
-						s.TextColor(s.Palette.TextMuted),
+						s.Dynamic(func() s.Attr {
+							if r.Selected() {
+								return s.TextColor(colorRowSelectedMuted)
+							}
+							return s.TextColor(colorBubbleMuted)
+						}),
 					))
 				})
 
@@ -179,9 +178,14 @@ func dialogRow(mgr *app.AccountManager, d domain.Dialog, r ui.ListRow) {
 					ui.Text(preview).Style(s.Of(
 						s.Grow(1),
 						s.FontSize(12),
-						s.TextColor(s.Palette.TextMuted),
 						s.SingleLine(true),
 						s.Ellipsis("…"),
+						s.Dynamic(func() s.Attr {
+							if r.Selected() {
+								return s.TextColor(colorRowSelectedMuted)
+							}
+							return s.TextColor(colorBubbleMuted)
+						}),
 					))
 					if d.UnreadCount > 0 {
 						ui.Badge(fmt.Sprintf("%d", d.UnreadCount)).Style(s.Of(
@@ -193,6 +197,58 @@ func dialogRow(mgr *app.AccountManager, d domain.Dialog, r ui.ListRow) {
 				})
 			})
 		})
+}
+
+// peerAvatar renders a circular profile image for a dialog peer when cached locally,
+// falling back gracefully to a colored circle with initials.
+func peerAvatar(mgr *app.AccountManager, d domain.Dialog, size float32, fontSize float32, showOnline bool) {
+	avatarColor := parseHexOrBrand(d.AvatarColor)
+	var bmp *ui.Bitmap
+	if d.AvatarLocalPath != "" {
+		bmp, _ = mgr.LoadBitmap(d.AvatarLocalPath, int(size*2))
+	}
+
+	ui.Box().Style(s.Of(
+		s.Width(size),
+		s.Height(size),
+		s.NoShrink(true),
+	)).Children(func() {
+		ui.Box().Style(s.Of(
+			s.Width(size),
+			s.Height(size),
+			s.Radius(size/2),
+			s.Overflow(s.Clip),
+			s.Background(avatarColor),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+		)).Children(func() {
+			if bmp != nil {
+				ui.Image(bmp).
+					Fit(ui.Cover).
+					Label("会话头像 " + d.Title).
+					Style(s.Of(s.Width(s.Fill), s.Height(s.Fill)))
+			} else {
+				ui.Text(d.Initials()).Style(s.Of(
+					s.TextColor(s.Hex("#FFFFFF")),
+					s.FontSize(fontSize),
+					s.FontWeight(s.Bold),
+				))
+			}
+		})
+
+		if showOnline && d.IsOnline {
+			ui.Box().Style(s.Of(
+				s.Position(s.Absolute),
+				s.Right(0),
+				s.Bottom(0),
+				s.Size(12, 12),
+				s.Radius(6),
+				s.Background(colorOnline),
+				s.BorderColor(colorSidebarBg),
+				s.BorderWidth(2),
+			))
+		}
+	})
 }
 
 func formatShortTime(t time.Time) string {

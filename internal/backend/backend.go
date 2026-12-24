@@ -56,6 +56,9 @@ type Backend interface {
 	// DownloadThumbnail downloads a lightweight preview thumbnail (e.g., video poster frame) to destPath.
 	DownloadThumbnail(ctx context.Context, media domain.MediaAttachment, destPath string) (string, error)
 
+	// DownloadPeerAvatar downloads a peer's profile photo (small square JPEG/PNG) to destPath.
+	DownloadPeerAvatar(ctx context.Context, peer domain.PeerKey, photoID int64, dcID int, destPath string) (string, error)
+
 	// MarkRead marks messages up to maxID as read in the given peer.
 	MarkRead(ctx context.Context, peer domain.PeerKey, maxID int64) error
 }

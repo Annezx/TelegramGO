@@ -147,6 +147,8 @@ func (c *Client) seedData() {
 				Title:             "TelegramGO 核心开发组",
 				Username:          "telegramgo_dev",
 				AvatarColor:       "#0EA5E9",
+				AvatarPhotoID:     7002001,
+				AvatarFileKey:     "mock_avatar_chat_2001_7002001",
 				IsPinned:          true,
 				PinnedOrder:       1,
 				MemberCount:       12,
@@ -161,6 +163,8 @@ func (c *Client) seedData() {
 				Title:           "Egoist",
 				Username:        "egoist",
 				AvatarColor:     "#10B981",
+				AvatarPhotoID:   7002002,
+				AvatarFileKey:   "mock_avatar_user_2002_7002002",
 				IsOnline:        true,
 				LastMessageID:   203,
 				LastMessageText: "试试 ui.RichText 渲染粗体、代码片段和链接，还能点开隐藏剧透。",
@@ -172,6 +176,8 @@ func (c *Client) seedData() {
 				Title:           "Go & MTProto 技术周刊",
 				Username:        "go_mtproto_news",
 				AvatarColor:     "#F59E0B",
+				AvatarPhotoID:   7002003,
+				AvatarFileKey:   "mock_avatar_channel_2003_7002003",
 				IsVerified:      true,
 				MemberCount:     18420,
 				LastMessageID:   302,
@@ -309,6 +315,8 @@ func (c *Client) seedData() {
 				Title:           "Sora",
 				Username:        "sora_photo",
 				AvatarColor:     "#EC4899",
+				AvatarPhotoID:   7003001,
+				AvatarFileKey:   "mock_avatar_user_3001_7003001",
 				IsOnline:        true,
 				IsPinned:        true,
 				PinnedOrder:     1,
@@ -739,6 +747,64 @@ func (c *Client) DownloadThumbnail(_ context.Context, media domain.MediaAttachme
 		return "", err
 	}
 	return destPath, nil
+}
+
+// DownloadPeerAvatar generates a crisp deterministic square avatar PNG for offline demo dialogs.
+func (c *Client) DownloadPeerAvatar(_ context.Context, peer domain.PeerKey, photoID int64, _ int, destPath string) (string, error) {
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o700); err != nil {
+		return "", err
+	}
+	if err := writeDemoAvatarPNG(destPath, peer.ID^photoID, 96); err != nil {
+		return "", err
+	}
+	return destPath, nil
+}
+
+func writeDemoAvatarPNG(path string, seed int64, size int) error {
+	palettes := [][2]color.RGBA{
+		{{R: 14, G: 165, B: 233, A: 255}, {R: 37, G: 99, B: 235, A: 255}},
+		{{R: 16, G: 185, B: 129, A: 255}, {R: 5, G: 150, B: 105, A: 255}},
+		{{R: 245, G: 158, B: 11, A: 255}, {R: 234, G: 88, B: 12, A: 255}},
+		{{R: 236, G: 72, B: 153, A: 255}, {R: 168, G: 85, B: 247, A: 255}},
+		{{R: 99, G: 102, B: 241, A: 255}, {R: 14, G: 165, B: 233, A: 255}},
+	}
+	idx := int(seed)
+	if idx < 0 {
+		idx = -idx
+	}
+	pair := palettes[idx%len(palettes)]
+	c1, c2 := pair[0], pair[1]
+
+	img := image.NewRGBA(image.Rect(0, 0, size, size))
+	half := float64(size) / 2
+	for y := 0; y < size; y++ {
+		ty := float64(y) / float64(size-1)
+		for x := 0; x < size; x++ {
+			tx := float64(x) / float64(size-1)
+			t := (tx + ty) / 2
+			r := uint8(float64(c1.R)*(1-t) + float64(c2.R)*t)
+			g := uint8(float64(c1.G)*(1-t) + float64(c2.G)*t)
+			b := uint8(float64(c1.B)*(1-t) + float64(c2.B)*t)
+
+			// Crisp stylized silhouette / geometric highlight so it visibly reads as an avatar image.
+			dx := float64(x) - half
+			dyHead := float64(y) - half*0.76
+			dyBody := float64(y) - half*1.58
+			inHead := dx*dx+dyHead*dyHead <= (half*0.30)*(half*0.30)
+			inBody := dx*dx/(half*0.56*half*0.56)+dyBody*dyBody/(half*0.48*half*0.48) <= 1.0
+			if inHead || inBody {
+				img.SetRGBA(x, y, color.RGBA{R: 248, G: 250, B: 252, A: 255})
+			} else {
+				img.SetRGBA(x, y, color.RGBA{R: r, G: g, B: b, A: 255})
+			}
+		}
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return png.Encode(f, img)
 }
 
 func writeDemoPNG(path string, w, h int) error {

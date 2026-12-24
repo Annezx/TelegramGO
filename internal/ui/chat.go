@@ -104,7 +104,12 @@ func chatPane(mgr *app.AccountManager) {
 			// Unified draggable chat header bar with Search SVG + Info SVG + unboxed window controls aligned at top-right.
 			ui.Row().Style(s.Of(styleHeaderBar, s.Padding(0, 8, 0, 16), s.Gap(4))).DragWindow().Children(func() {
 				ui.Show(hasPeer, func() {
-					ui.Column().Style(s.Of(s.Grow(1), s.MinWidth(0), s.Gap(2))).Children(func() {
+					ui.Dynamic(func() {
+						if d := activeDialog.Get(); d != nil {
+							peerAvatar(mgr, *d, 36, 13, false)
+						}
+					})
+					ui.Column().Style(s.Of(s.Grow(1), s.MinWidth(0), s.Gap(2), s.Margin(0, 0, 0, 6))).Children(func() {
 						ui.Text(func() string {
 							if d := activeDialog.Get(); d != nil {
 								return d.Title

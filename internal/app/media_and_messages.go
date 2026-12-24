@@ -567,6 +567,151 @@ func (m *AccountManager) autoPrefetchMedia(id domain.AccountID, peer domain.Peer
 	}
 }
 
+// autoPrefetchDialogAvatars downloads missing profile photos for visible dialogs concurrently
+// (bounded to 4 workers) and persists them into the account's SQLite media LRU cache.
+func (m *AccountManager) autoPrefetchDialogAvatars(id domain.AccountID, dialogs []domain.Dialog) {
+	type avatarJob struct {
+		peer    domain.PeerKey
+		photoID int64
+		dcID    int
+		fileKey string
+	}
+
+	m.mu.Lock()
+	rt, ok := m.runtimes[id]
+	if !ok || rt.Backend == nil || rt.Cache == nil || m.activeID != id {
+		m.mu.Unlock()
+		return
+	}
+	b := rt.Backend
+	mediaDir := rt.Cache.MediaDir()
+
+	jobs := make([]avatarJob, 0, min(len(dialogs), 60))
+	for _, d := range dialogs {
+		if len(jobs) >= 60 {
+			break
+		}
+		if d.AvatarPhotoID == 0 || d.AvatarLocalPath != "" {
+			continue
+		}
+		key := d.AvatarFileKey
+		if key == "" {
+			key = fmt.Sprintf("avatar_%s_%d", d.Peer.String(), d.AvatarPhotoID)
+		}
+		inFlightKey := string(id) + ":" + key
+		if m.avatarInFlight[inFlightKey] {
+			continue
+		}
+		m.avatarInFlight[inFlightKey] = true
+		jobs = append(jobs, avatarJob{
+			peer:    d.Peer,
+			photoID: d.AvatarPhotoID,
+			dcID:    d.AvatarDCID,
+			fileKey: key,
+		})
+	}
+	m.mu.Unlock()
+
+	if len(jobs) == 0 {
+		return
+	}
+
+	jobCh := make(chan avatarJob, len(jobs))
+	for _, j := range jobs {
+		jobCh <- j
+	}
+	close(jobCh)
+
+	workers := min(4, len(jobs))
+	for w := 0; w < workers; w++ {
+		m.goRun(func() {
+			for job := range jobCh {
+				inFlightKey := string(id) + ":" + job.fileKey
+				func() {
+					defer func() {
+						m.mu.Lock()
+						delete(m.avatarInFlight, inFlightKey)
+						m.mu.Unlock()
+					}()
+
+					m.mu.Lock()
+					stillActive := m.activeID == id
+					rt, ok := m.runtimes[id]
+					var cachedPath string
+					var found bool
+					if ok && rt.Cache != nil {
+						cachedPath, found = rt.Cache.LookupMedia(job.fileKey)
+					}
+					m.mu.Unlock()
+					if !stillActive || !ok {
+						return
+					}
+					if found && cachedPath != "" {
+						m.updateDialogAvatarPath(id, job.peer, job.fileKey, cachedPath)
+						return
+					}
+
+					destPath := filepath.Join(mediaDir, sanitizeFileName(job.fileKey+".jpg"))
+					ctx, cancel := context.WithTimeout(m.rootCtx, 20*time.Second)
+					localPath, err := b.DownloadPeerAvatar(ctx, job.peer, job.photoID, job.dcID, destPath)
+					cancel()
+					if err != nil || localPath == "" {
+						return
+					}
+
+					var sizeBytes int64
+					if stat, serr := os.Stat(localPath); serr == nil {
+						sizeBytes = stat.Size()
+					}
+					m.mu.Lock()
+					if rt, ok := m.runtimes[id]; ok && rt.Cache != nil {
+						_ = rt.Cache.PutMedia(job.fileKey, localPath, "image/jpeg", sizeBytes)
+						_ = rt.Cache.PruneMediaLRU(mediaCacheMaxBytes)
+					}
+					m.mu.Unlock()
+
+					m.updateDialogAvatarPath(id, job.peer, job.fileKey, localPath)
+				}()
+			}
+		})
+	}
+}
+
+func (m *AccountManager) updateDialogAvatarPath(id domain.AccountID, peer domain.PeerKey, fileKey, localPath string) {
+	m.mu.Lock()
+	rt, ok := m.runtimes[id]
+	if !ok || rt.Cache == nil {
+		m.mu.Unlock()
+		return
+	}
+	dialogs := rt.Cache.Dialogs()
+	changed := false
+	for i := range dialogs {
+		if dialogs[i].Peer == peer {
+			if dialogs[i].AvatarFileKey == "" || dialogs[i].AvatarFileKey == fileKey {
+				if dialogs[i].AvatarLocalPath != localPath {
+					dialogs[i].AvatarLocalPath = localPath
+					changed = true
+				}
+			}
+			break
+		}
+	}
+	if changed {
+		_ = rt.Cache.SaveDialogs(dialogs)
+	}
+	stillActive := m.activeID == id
+	m.mu.Unlock()
+
+	if changed && stillActive {
+		m.post(func() {
+			if m.State.ActiveAccountID.Peek() == id {
+				m.State.Dialogs.Set(dialogs)
+			}
+		})
+	}
+}
+
 func (m *AccountManager) updateMessageThumbPath(id domain.AccountID, peer domain.PeerKey, stableKey int64, thumbPath string, durSec float64, w, h int) {
 	m.mu.Lock()
 	rt, ok := m.runtimes[id]

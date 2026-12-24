@@ -26,6 +26,7 @@ import (
 	"github.com/gotd/td/telegram/downloader"
 	"github.com/gotd/td/telegram/uploader"
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 	xproxy "golang.org/x/net/proxy"
 
 	"github.com/Annezx/TelegramGO/internal/backend"
@@ -401,11 +402,21 @@ func (c *Client) LoadDialogs(ctx context.Context, limit int) ([]domain.Dialog, e
 				if _, online := u.Status.(*tg.UserStatusOnline); online {
 					item.IsOnline = true
 				}
+				if p, ok := u.Photo.(*tg.UserProfilePhoto); ok && p.PhotoID != 0 {
+					item.AvatarPhotoID = p.PhotoID
+					item.AvatarDCID = p.DCID
+					item.AvatarFileKey = fmt.Sprintf("avatar_user_%d_%d", u.ID, p.PhotoID)
+				}
 			}
 		case domain.PeerChat:
 			if ch, ok := chats[peer.ID]; ok {
 				item.Title = ch.Title
 				item.MemberCount = ch.ParticipantsCount
+				if p, ok := ch.Photo.(*tg.ChatPhoto); ok && p.PhotoID != 0 {
+					item.AvatarPhotoID = p.PhotoID
+					item.AvatarDCID = p.DCID
+					item.AvatarFileKey = fmt.Sprintf("avatar_chat_%d_%d", ch.ID, p.PhotoID)
+				}
 			}
 		case domain.PeerChannel:
 			if ch, ok := channels[peer.ID]; ok {
@@ -414,6 +425,16 @@ func (c *Client) LoadDialogs(ctx context.Context, limit int) ([]domain.Dialog, e
 				item.Username = ch.Username
 				item.IsVerified = ch.Verified
 				item.MemberCount = ch.ParticipantsCount
+				if p, ok := ch.Photo.(*tg.ChatPhoto); ok && p.PhotoID != 0 {
+					item.AvatarPhotoID = p.PhotoID
+					item.AvatarDCID = p.DCID
+					item.AvatarFileKey = fmt.Sprintf("avatar_channel_%d_%d", ch.ID, p.PhotoID)
+				}
+			}
+		}
+		if item.AvatarFileKey != "" && c.cfg.Cache != nil {
+			if cachedAvatar, ok := c.cfg.Cache.LookupMedia(item.AvatarFileKey); ok {
+				item.AvatarLocalPath = cachedAvatar
 			}
 		}
 		if item.Title == "" {
@@ -711,12 +732,8 @@ func (c *Client) SendMedia(ctx context.Context, peer domain.PeerKey, filePath st
 	}, nil
 }
 
-// DownloadMedia streams a photo, video, or document from Telegram to destPath using gotd's downloader.
+// DownloadMedia streams a photo, video, or document from Telegram to destPath using gotd's FileDC downloader.
 func (c *Client) DownloadMedia(ctx context.Context, media domain.MediaAttachment, destPath string, onProgress func(float64)) (string, error) {
-	api, err := c.waitReady(ctx)
-	if err != nil {
-		return "", err
-	}
 	var loc tg.InputFileLocationClass
 	if media.Kind == domain.MediaPhoto && !media.IsDocument {
 		if media.FileID == 0 {
@@ -738,53 +755,13 @@ func (c *Client) DownloadMedia(ctx context.Context, media domain.MediaAttachment
 			FileReference: media.FileReference,
 		}
 	}
-
-	if err := os.MkdirAll(filepath.Dir(destPath), 0o700); err != nil {
-		return "", err
-	}
-	tmpPath := destPath + ".part"
-
-	builder := downloader.NewDownloader().Download(api, loc)
-	if media.SizeBytes > 0 {
-		builder = builder.WithSize(media.SizeBytes)
-	}
-	if onProgress != nil {
-		builder = builder.WithProgress(func(done, total int64) {
-			denom := total
-			if denom <= 0 {
-				denom = media.SizeBytes
-			}
-			if denom > 0 {
-				p := float64(done) / float64(denom)
-				if p > 1 {
-					p = 1
-				}
-				onProgress(p)
-			}
-		})
-	}
-	if _, err := builder.ToPath(ctx, tmpPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", err
-	}
-	if err := os.Rename(tmpPath, destPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", err
-	}
-	if onProgress != nil {
-		onProgress(1)
-	}
-	return destPath, nil
+	return c.downloadLocation(ctx, loc, media.DCID, media.SizeBytes, destPath, onProgress)
 }
 
 // DownloadThumbnail downloads a lightweight preview frame (e.g., video poster thumbnail) from Telegram.
 func (c *Client) DownloadThumbnail(ctx context.Context, media domain.MediaAttachment, destPath string) (string, error) {
 	if media.ThumbSize == "" || media.FileID == 0 {
 		return "", errors.New("缺少缩略图定位信息")
-	}
-	api, err := c.waitReady(ctx)
-	if err != nil {
-		return "", err
 	}
 	var loc tg.InputFileLocationClass
 	if media.IsDocument || media.Kind != domain.MediaPhoto {
@@ -802,18 +779,91 @@ func (c *Client) DownloadThumbnail(ctx context.Context, media domain.MediaAttach
 			ThumbSize:     media.ThumbSize,
 		}
 	}
+	return c.downloadLocation(ctx, loc, media.DCID, 0, destPath, nil)
+}
 
+// DownloadPeerAvatar downloads a peer's profile photo (user, group, or channel) using FileDC cross-DC support.
+func (c *Client) DownloadPeerAvatar(ctx context.Context, peer domain.PeerKey, photoID int64, dcID int, destPath string) (string, error) {
+	if peer.IsZero() || photoID == 0 {
+		return "", errors.New("缺少头像定位信息")
+	}
+	inputPeer, err := c.toInputPeer(peer)
+	if err != nil {
+		return "", err
+	}
+	loc := &tg.InputPeerPhotoFileLocation{
+		Peer:    inputPeer,
+		PhotoID: photoID,
+		Big:     false,
+	}
+	return c.downloadLocation(ctx, loc, dcID, 0, destPath, nil)
+}
+
+func (c *Client) fileAPI(ctx context.Context, dcID int) (*tg.Client, error) {
+	baseAPI, err := c.waitReady(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if dcID > 0 && c.client != nil {
+		if inv, dcErr := c.client.FileDC(ctx, dcID); dcErr == nil && inv != nil {
+			return tg.NewClient(inv), nil
+		}
+	}
+	return baseAPI, nil
+}
+
+func (c *Client) downloadLocation(ctx context.Context, loc tg.InputFileLocationClass, dcID int, sizeBytes int64, destPath string, onProgress func(float64)) (string, error) {
+	api, err := c.fileAPI(ctx, dcID)
+	if err != nil {
+		return "", err
+	}
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o700); err != nil {
 		return "", err
 	}
 	tmpPath := destPath + ".part"
-	if _, err := downloader.NewDownloader().Download(api, loc).ToPath(ctx, tmpPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", err
+
+	runDownload := func(targetAPI *tg.Client) error {
+		builder := downloader.NewDownloader().Download(targetAPI, loc)
+		if sizeBytes > 0 {
+			builder = builder.WithSize(sizeBytes)
+		}
+		if onProgress != nil {
+			builder = builder.WithProgress(func(done, total int64) {
+				denom := total
+				if denom <= 0 {
+					denom = sizeBytes
+				}
+				if denom > 0 {
+					p := float64(done) / float64(denom)
+					if p > 1 {
+						p = 1
+					}
+					onProgress(p)
+				}
+			})
+		}
+		_, derr := builder.ToPath(ctx, tmpPath)
+		return derr
+	}
+
+	if err := runDownload(api); err != nil {
+		// Handle FILE_MIGRATE_X automatically if the initial DC didn't match.
+		if rpcErr, ok := tgerr.AsType(err, "FILE_MIGRATE"); ok && rpcErr.Argument > 0 && c.client != nil {
+			if inv, dcErr := c.client.FileDC(ctx, rpcErr.Argument); dcErr == nil && inv != nil {
+				err = runDownload(tg.NewClient(inv))
+			}
+		}
+		if err != nil {
+			_ = os.Remove(tmpPath)
+			return "", err
+		}
 	}
 	if err := os.Rename(tmpPath, destPath); err != nil {
 		_ = os.Remove(tmpPath)
 		return "", err
+	}
+	if onProgress != nil {
+		onProgress(1)
 	}
 	return destPath, nil
 }

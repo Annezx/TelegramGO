@@ -49,16 +49,17 @@ type AccountManager struct {
 
 	State *RootState
 
-	runtimes    map[domain.AccountID]*AccountRuntime
-	activeID    domain.AccountID
-	pendingAuth *pendingAuthSession
-	windowCtrl  WindowController
-	bitmaps     *storage.BitmapCache
-	nextLocalID atomic.Int64
-	rootCtx     context.Context
-	rootCancel  context.CancelFunc
-	closed      bool
-	wg          sync.WaitGroup
+	runtimes       map[domain.AccountID]*AccountRuntime
+	activeID       domain.AccountID
+	pendingAuth    *pendingAuthSession
+	windowCtrl     WindowController
+	bitmaps        *storage.BitmapCache
+	avatarInFlight map[string]bool
+	nextLocalID    atomic.Int64
+	rootCtx        context.Context
+	rootCancel     context.CancelFunc
+	closed         bool
+	wg             sync.WaitGroup
 }
 
 type pendingAuthSession struct {
@@ -96,7 +97,8 @@ func NewAccountManager(opts ManagerOptions) (*AccountManager, error) {
 		mockMode:        opts.MockMode,
 		State:           NewRootState(),
 		runtimes:        make(map[domain.AccountID]*AccountRuntime),
-		bitmaps:         storage.NewBitmapCache(48),
+		bitmaps:         storage.NewBitmapCache(128),
+		avatarInFlight:  make(map[string]bool),
 		rootCtx:         ctx,
 		rootCancel:      cancel,
 	}
@@ -480,6 +482,13 @@ func (m *AccountManager) handleBackendEvent(ev domain.Event) {
 
 	case domain.EventDialogsSynced:
 		dialogs := ev.Dialogs
+		for i := range dialogs {
+			if dialogs[i].AvatarLocalPath == "" && dialogs[i].AvatarFileKey != "" {
+				if cachedAvatar, found := rt.Cache.LookupMedia(dialogs[i].AvatarFileKey); found {
+					dialogs[i].AvatarLocalPath = cachedAvatar
+				}
+			}
+		}
 		sortDialogs(dialogs)
 		_ = rt.Cache.SaveDialogs(dialogs)
 		totalUnread := sumUnread(dialogs)
@@ -507,6 +516,7 @@ func (m *AccountManager) handleBackendEvent(ev domain.Event) {
 					m.State.ActivePeer.Set(selectedPeer)
 				}
 			})
+			m.autoPrefetchDialogAvatars(ev.AccountID, dialogs)
 			if !selectedPeer.IsZero() {
 				m.loadHistoryAsync(ev.AccountID, selectedPeer)
 			}

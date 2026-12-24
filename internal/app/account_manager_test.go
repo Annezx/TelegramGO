@@ -359,10 +359,17 @@ func TestImageAndVideoPreviewPrefetchLightboxAndGallery(t *testing.T) {
 
 	mgr.Start()
 
-	// Wait for both photo (104) full image and video (105) poster thumbnail to auto-prefetch.
+	// Wait for photo (104), video poster (105), and dialog avatars to auto-prefetch.
 	var videoMsg domain.Message
+	var avatarPath string
 	waitUntil(t, disp, 2*time.Second, func() bool {
-		var photoReady, videoThumbReady bool
+		var photoReady, videoThumbReady, avatarReady bool
+		for _, d := range mgr.State.Dialogs.Peek() {
+			if d.Title == "TelegramGO 核心开发组" && d.AvatarLocalPath != "" {
+				avatarReady = true
+				avatarPath = d.AvatarLocalPath
+			}
+		}
 		for _, m := range mgr.State.Messages.Peek() {
 			if m.ID == 104 && m.Media != nil && m.Media.LocalPath != "" {
 				photoReady = true
@@ -372,8 +379,12 @@ func TestImageAndVideoPreviewPrefetchLightboxAndGallery(t *testing.T) {
 				videoMsg = m
 			}
 		}
-		return photoReady && videoThumbReady
-	}, "photo image and video poster thumbnail auto-prefetched")
+		return photoReady && videoThumbReady && avatarReady
+	}, "photo image, video poster thumbnail, and dialog avatar auto-prefetched")
+
+	if info, err := os.Stat(avatarPath); err != nil || info.Size() == 0 {
+		t.Fatalf("expected non-empty dialog avatar file at %s, err=%v", avatarPath, err)
+	}
 
 	if info, err := os.Stat(videoMsg.Media.ThumbLocalPath); err != nil || info.Size() == 0 {
 		t.Fatalf("expected non-empty video poster thumbnail at %s, err=%v", videoMsg.Media.ThumbLocalPath, err)

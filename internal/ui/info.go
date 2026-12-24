@@ -44,19 +44,7 @@ func infoDrawer(mgr *app.AccountManager) {
 					return
 				}
 				ui.Column().Style(s.Of(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.PaddingY(8))).Children(func() {
-					ui.Box().Style(s.Of(
-						s.Size(64, 64),
-						s.Radius(32),
-						s.Background(parseHexOrBrand(d.AvatarColor)),
-						s.Align(s.Center),
-						s.Justify(s.Center),
-					)).Children(func() {
-						ui.Text(d.Initials()).Style(s.Of(
-							s.TextColor(s.Hex("#FFFFFF")),
-							s.FontSize(22),
-							s.FontWeight(s.Bold),
-						))
-					})
+					peerAvatar(mgr, *d, 64, 22, false)
 					ui.Text(d.Title).Style(s.Of(s.FontSize(16), s.FontWeight(s.Bold)))
 					if d.Username != "" {
 						ui.Text("@" + d.Username).Style(s.Of(s.FontSize(13), s.TextColor(colorBrand)))
