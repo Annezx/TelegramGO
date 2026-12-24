@@ -7,8 +7,11 @@ const (
 	EventConnectionChanged EventKind = "connection_changed"
 	EventDialogsSynced     EventKind = "dialogs_synced"
 	EventNewMessage        EventKind = "new_message"
+	EventMessageEdited     EventKind = "message_edited"
+	EventMessagesDeleted   EventKind = "messages_deleted"
 	EventMessageConfirmed  EventKind = "message_confirmed"
 	EventMessagesRead      EventKind = "messages_read"
+	EventOutboxRead        EventKind = "outbox_read"
 	EventProfileUpdated    EventKind = "profile_updated"
 	EventQRTokenUpdated    EventKind = "qr_token_updated"
 )
@@ -22,6 +25,8 @@ type Event struct {
 	Peer       PeerKey
 	Dialogs    []Dialog
 	Message    *Message
+	MessageIDs []int64
+	MaxReadID  int64
 	LocalID    int64
 	NewMsgID   int64
 	Status     SendStatus

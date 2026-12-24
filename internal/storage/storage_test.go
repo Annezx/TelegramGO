@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -64,24 +65,78 @@ func TestRegistryAndEncryptedSessionIsolation(t *testing.T) {
 		t.Fatalf("LoadSession mismatch: got %q, want %q", loaded, secret)
 	}
 
-	// Verify per-account cache isolation and cleanup on logout.
+	// Verify SQLite cache, Peer AccessHash, FTS5 + CJK search, UpdateState, and Media LRU.
 	cache, err := OpenAccountCache(dir)
 	if err != nil {
 		t.Fatalf("OpenAccountCache: %v", err)
 	}
 	peer := domain.PeerKey{Type: domain.PeerUser, ID: 42}
+	if err := cache.SaveDialogs([]domain.Dialog{{
+		Peer:          peer,
+		AccessHash:    987654321,
+		Title:         "Alice",
+		LastMessageAt: time.Now(),
+	}}); err != nil {
+		t.Fatalf("SaveDialogs: %v", err)
+	}
+	if got := cache.PeerAccessHash(peer); got != 987654321 {
+		t.Fatalf("PeerAccessHash mismatch: got %d, want 987654321", got)
+	}
+
 	if err := cache.SaveDraft(peer, "hello draft"); err != nil {
 		t.Fatalf("SaveDraft: %v", err)
 	}
-	if err := cache.SaveMessages(peer, []domain.Message{{ID: 1, Peer: peer, Text: "hi", Date: time.Now()}}); err != nil {
+	if err := cache.SaveMessages(peer, []domain.Message{
+		{ID: 1, Peer: peer, SenderName: "Alice", Text: "MyGo Native UI 虚拟列表非常顺滑", Date: time.Now()},
+		{ID: 2, Peer: peer, SenderName: "Bob", Text: "pure Go SQLite FTS5 works great", Date: time.Now().Add(time.Second)},
+	}); err != nil {
 		t.Fatalf("SaveMessages: %v", err)
 	}
+	if err := cache.SaveUpdateState("global", UpdateState{PTS: 100, QTS: 5, Date: 1700000000, Seq: 3}); err != nil {
+		t.Fatalf("SaveUpdateState: %v", err)
+	}
+
+	// Test media LRU index & pruning.
+	f1 := filepath.Join(cache.MediaDir(), "old.bin")
+	f2 := filepath.Join(cache.MediaDir(), "new.bin")
+	_ = os.WriteFile(f1, make([]byte, 100), 0o600)
+	_ = os.WriteFile(f2, make([]byte, 100), 0o600)
+	_ = cache.PutMedia("m1", f1, "application/octet-stream", 100)
+	time.Sleep(2 * time.Millisecond)
+	_ = cache.PutMedia("m2", f2, "application/octet-stream", 100)
+	if err := cache.PruneMediaLRU(120); err != nil {
+		t.Fatalf("PruneMediaLRU: %v", err)
+	}
+	if _, ok := cache.LookupMedia("m1"); ok {
+		t.Fatalf("expected oldest media m1 to be evicted by LRU")
+	}
+	if _, ok := cache.LookupMedia("m2"); !ok {
+		t.Fatalf("expected newest media m2 to remain cached")
+	}
+
+	if err := cache.Close(); err != nil {
+		t.Fatalf("cache.Close: %v", err)
+	}
+
+	// Re-open SQLite DB and verify persistence & FTS5 + CJK search.
 	cache2, err := OpenAccountCache(dir)
 	if err != nil {
 		t.Fatalf("re-open AccountCache: %v", err)
 	}
-	if cache2.Draft(peer) != "hello draft" || len(cache2.Messages(peer)) != 1 {
-		t.Fatalf("cached data did not persist cleanly")
+	if cache2.Draft(peer) != "hello draft" || len(cache2.Messages(peer)) != 2 {
+		t.Fatalf("SQLite cached data did not persist cleanly")
+	}
+	if st, ok := cache2.LoadUpdateState("global"); !ok || st.PTS != 100 || st.Seq != 3 {
+		t.Fatalf("UpdateState did not persist: ok=%v st=%+v", ok, st)
+	}
+	if hits := cache2.SearchMessages(peer, "SQLite", 10); len(hits) != 1 || hits[0].ID != 2 {
+		t.Fatalf("expected FTS5 match for 'SQLite', got %+v", hits)
+	}
+	if hits := cache2.SearchMessages(peer, "虚拟列表", 10); len(hits) != 1 || hits[0].ID != 1 {
+		t.Fatalf("expected CJK search match for '虚拟列表', got %+v", hits)
+	}
+	if err := cache2.Close(); err != nil {
+		t.Fatalf("cache2.Close: %v", err)
 	}
 
 	if err := reg2.RemoveAccountDir(acc1.ID); err != nil {

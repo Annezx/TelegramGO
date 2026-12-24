@@ -1,6 +1,8 @@
 package tgview_test
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -201,6 +203,87 @@ func TestRootViewBottomAccountBarPopoverAndWindowControls(t *testing.T) {
 	}
 
 	// Verify no reactive leaks or disposed memos in MyGo Native UI.
+	if disposed := tester.DisposedMemos(); len(disposed) > 0 {
+		t.Fatalf("found disposed memos still referenced: %v", disposed)
+	}
+}
+
+func TestMilestone3RichTextLightboxAndFileDrop(t *testing.T) {
+	reg, err := storage.OpenRegistry(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenRegistry: %v", err)
+	}
+
+	mgr, err := app.NewAccountManager(app.ManagerOptions{
+		Registry:        reg,
+		Factory:         mock.NewFactory(mock.WithSyncDelay(0), mock.WithAutoReply(false)),
+		DisconnectGrace: 0,
+		SeedAccounts:    mock.SeedAccounts(),
+		MockMode:        true,
+	})
+	if err != nil {
+		t.Fatalf("NewAccountManager: %v", err)
+	}
+	defer mgr.Close()
+
+	tester := ui.NewTester(tgview.RootView(mgr), 1120, 720)
+	defer tester.Close()
+
+	mgr.Start()
+
+	// Wait until the auto-prefetched photo preview button appears in the chat list.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tester.Frame()
+		if _, ok := tester.Find("预览图片 telegramgo_preview.png"); ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, ok := tester.Find("预览图片 telegramgo_preview.png"); !ok {
+		t.Fatalf("expected auto-prefetched photo preview button '预览图片 telegramgo_preview.png'")
+	}
+
+	// Verify rich text code block and file card rendered.
+	if !tester.HasText("TelegramGO_Milestone3_Architecture.md") {
+		t.Fatalf("expected document card 'TelegramGO_Milestone3_Architecture.md'")
+	}
+
+	// Open Image Lightbox modal by clicking the photo preview.
+	if err := tester.Click("预览图片 telegramgo_preview.png"); err != nil {
+		t.Fatalf("click photo preview: %v", err)
+	}
+	tester.Frame()
+	if !tester.HasText("图片预览") {
+		t.Fatalf("expected lightbox modal with title '图片预览'")
+	}
+	if err := tester.Click("关闭图片预览"); err != nil {
+		t.Fatalf("close lightbox modal: %v", err)
+	}
+	tester.Frame()
+	if tester.HasText("图片预览") {
+		t.Fatalf("expected lightbox modal to close")
+	}
+
+	// Drop a local file onto the chat pane and verify staged attachment bar appears and clears cleanly.
+	tmpFile := filepath.Join(t.TempDir(), "release_notes.txt")
+	if err := os.WriteFile(tmpFile, []byte("TelegramGO Milestone 3"), 0o600); err != nil {
+		t.Fatalf("write temp file: %v", err)
+	}
+	tester.DropFiles(ui.Point{X: 700, Y: 360}, tmpFile)
+	tester.Frame()
+	if !tester.HasText("release_notes.txt") || !tester.HasText("已添加待发送附件，可输入附带说明后点击发送") {
+		t.Fatalf("expected staged attachment bar after dropping file onto chat pane")
+	}
+
+	if err := tester.Click("移除附件"); err != nil {
+		t.Fatalf("click remove attachment: %v", err)
+	}
+	tester.Frame()
+	if tester.HasText("已添加待发送附件，可输入附带说明后点击发送") {
+		t.Fatalf("expected staged attachment bar to disappear after removing attachment")
+	}
+
 	if disposed := tester.DisposedMemos(); len(disposed) > 0 {
 		t.Fatalf("found disposed memos still referenced: %v", disposed)
 	}

@@ -4,6 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"mime"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -108,6 +114,22 @@ func newMockClient(acc domain.AccountProfile, opts ...Option) *Client {
 	return c
 }
 
+func makeEntity(text, sub string, typ domain.EntityType, extra ...string) domain.TextEntity {
+	off, length, ok := domain.UTF16Offset(text, sub)
+	if !ok {
+		return domain.TextEntity{}
+	}
+	e := domain.TextEntity{Type: typ, Offset: off, Length: length}
+	if len(extra) > 0 {
+		if typ == domain.EntityPre {
+			e.Language = extra[0]
+		} else {
+			e.URL = extra[0]
+		}
+	}
+	return e
+}
+
 func (c *Client) seedData() {
 	now := time.Now()
 	switch c.account.ID {
@@ -126,9 +148,9 @@ func (c *Client) seedData() {
 				IsPinned:          true,
 				PinnedOrder:       1,
 				MemberCount:       12,
-				LastMessageID:     104,
+				LastMessageID:     106,
 				LastMessageSender: "Maya",
-				LastMessageText:   "MyGo Native UI 虚拟列表滚动非常顺滑，内存不到 35MB！",
+				LastMessageText:   "[文件] TelegramGO_Milestone3_Architecture.md",
 				LastMessageAt:     now.Add(-2 * time.Minute),
 				UnreadCount:       3,
 			},
@@ -139,7 +161,7 @@ func (c *Client) seedData() {
 				AvatarColor:     "#10B981",
 				IsOnline:        true,
 				LastMessageID:   203,
-				LastMessageText: "试试 ui.NewSelector 来高亮 Rail 栏当前账号，切换只会重绘两行。",
+				LastMessageText: "试试 ui.RichText 渲染粗体、代码片段和链接，还能点开隐藏剧透。",
 				LastMessageAt:   now.Add(-18 * time.Minute),
 				UnreadCount:     2,
 			},
@@ -151,7 +173,7 @@ func (c *Client) seedData() {
 				IsVerified:      true,
 				MemberCount:     18420,
 				LastMessageID:   302,
-				LastMessageText: "gotd/td updates.Manager 断线差量同步最佳实践发布",
+				LastMessageText: "pure-Go SQLite FTS5 + gotd/td 离线缓存实战指南",
 				LastMessageAt:   now.Add(-2 * time.Hour),
 				UnreadCount:     0,
 			},
@@ -160,29 +182,94 @@ func (c *Client) seedData() {
 				Title:           "Saved Messages",
 				AvatarColor:     "#3B82F6",
 				LastMessageID:   401,
-				LastMessageText: "TODO: 测试 Cmd+1/2 快速切号与 3 秒断连防抖",
+				LastMessageText: "TODO: 测试拖拽图片发送、编辑消息与本地 SQLite FTS5 搜索",
 				LastMessageAt:   now.Add(-6 * time.Hour),
 				UnreadCount:     0,
 			},
 		}
 
+		richMsg := "🚀 Milestone 3 已上线：纯 Go SQLite FTS5、UTF-16 富文本实体（如 go test -race ）、点击链接 https://mygo.run 与 隐藏彩蛋剧透 ！"
+		codeSnippet := "go tool mygo build -platform windows/amd64"
+		codeMsg := "跨平台编译 Windows 客户端只需一行命令：\n" + codeSnippet
+
 		c.messages[p1.String()] = []domain.Message{
-			{ID: 101, Peer: p1, SenderName: "Kenji", Outgoing: false, Date: now.Add(-45 * time.Minute), Text: "我们这次决定直接用纯 Go + MyGo Native UI + gotd/td，零 CGO 交叉编译太香了。", Status: domain.StatusRead},
-			{ID: 102, Peer: p1, SenderName: "Alex Chen", Outgoing: true, Date: now.Add(-30 * time.Minute), Text: "是的！多账号采用最左侧窄 Rail 栏，且只保持当前活跃账号长连接，切号瞬间读本地缓存再补齐差量。", Status: domain.StatusRead},
-			{ID: 103, Peer: p1, SenderName: "Maya", Outgoing: false, Date: now.Add(-10 * time.Minute), Text: "刚刚在 macOS 和 Linux 上跑完 ui.NewTester 无窗口单测，全部零泄漏通过。", Status: domain.StatusRead},
-			{ID: 104, Peer: p1, SenderName: "Maya", Outgoing: false, Date: now.Add(-2 * time.Minute), Text: "MyGo Native UI 虚拟列表滚动非常顺滑，内存不到 35MB！", Status: domain.StatusSent},
+			{
+				ID:         101,
+				Peer:       p1,
+				SenderName: "Kenji",
+				Outgoing:   false,
+				Date:       now.Add(-45 * time.Minute),
+				Text:       richMsg,
+				Entities: []domain.TextEntity{
+					makeEntity(richMsg, "Milestone 3", domain.EntityBold),
+					makeEntity(richMsg, "go test -race", domain.EntityCode),
+					makeEntity(richMsg, "https://mygo.run", domain.EntityURL, "https://mygo.run"),
+					makeEntity(richMsg, "隐藏彩蛋剧透", domain.EntitySpoiler),
+				},
+				Status: domain.StatusRead,
+			},
+			{
+				ID:         102,
+				Peer:       p1,
+				SenderName: "Alex Chen",
+				Outgoing:   true,
+				Date:       now.Add(-30 * time.Minute),
+				Text:       codeMsg,
+				Entities: []domain.TextEntity{
+					makeEntity(codeMsg, codeSnippet, domain.EntityPre, "bash"),
+				},
+				Status: domain.StatusRead,
+			},
+			{
+				ID:         104,
+				Peer:       p1,
+				SenderName: "Maya",
+				Outgoing:   false,
+				Date:       now.Add(-8 * time.Minute),
+				Text:       "这是刚截的 GPU 渲染预览图，点开可进入大图灯箱：",
+				Media: &domain.MediaAttachment{
+					Kind:      domain.MediaPhoto,
+					FileKey:   "mock_photo_ui_preview",
+					FileID:    900104,
+					FileName:  "telegramgo_preview.png",
+					MimeType:  "image/png",
+					SizeBytes: 128400,
+					Width:     640,
+					Height:    380,
+					Caption:   "这是刚截的 GPU 渲染预览图，点开可进入大图灯箱：",
+				},
+				Status: domain.StatusSent,
+			},
+			{
+				ID:         106,
+				Peer:       p1,
+				SenderName: "Maya",
+				Outgoing:   false,
+				Date:       now.Add(-2 * time.Minute),
+				Text:       "附上 Milestone 3 架构说明文档，支持一键下载并用系统程序打开。",
+				Media: &domain.MediaAttachment{
+					Kind:      domain.MediaDocument,
+					FileKey:   "mock_doc_m3_arch",
+					FileID:    900106,
+					FileName:  "TelegramGO_Milestone3_Architecture.md",
+					MimeType:  "text/markdown",
+					SizeBytes: 4820,
+					Caption:   "附上 Milestone 3 架构说明文档，支持一键下载并用系统程序打开。",
+				},
+				Status: domain.StatusSent,
+			},
 		}
 		c.messages[p2.String()] = []domain.Message{
-			{ID: 201, Peer: p2, SenderName: "Alex Chen", Outgoing: true, Date: now.Add(-40 * time.Minute), Text: "MyGo 1.0 的 Signal + Post 模型写 IM 客户端体验特别好。", Status: domain.StatusRead},
-			{ID: 202, Peer: p2, SenderName: "Egoist", Outgoing: false, Date: now.Add(-25 * time.Minute), Text: "记得把后台 goroutine 的事件通过 ctx.Post 派发回主线程，MyGo 会自动合并同一帧的变更。", Status: domain.StatusRead},
-			{ID: 203, Peer: p2, SenderName: "Egoist", Outgoing: false, Date: now.Add(-18 * time.Minute), Text: "试试 ui.NewSelector 来高亮 Rail 栏当前账号，切换只会重绘两行。", Status: domain.StatusSent},
+			{ID: 201, Peer: p2, SenderName: "Alex Chen", Outgoing: true, Date: now.Add(-40 * time.Minute), Text: "MyGo 1.0 的 RichText + DecodeBitmapScaled 写富媒体气泡太顺手了。", Status: domain.StatusRead},
+			{ID: 202, Peer: p2, SenderName: "Egoist", Outgoing: false, Date: now.Add(-25 * time.Minute), Text: "记得对解码后的位图做 LRU 上限控制，切号也能秒回收内存。", Status: domain.StatusRead},
+			{ID: 203, Peer: p2, SenderName: "Egoist", Outgoing: false, Date: now.Add(-18 * time.Minute), Text: "试试 ui.RichText 渲染粗体、代码片段和链接，还能点开隐藏剧透。", Status: domain.StatusSent},
 		}
 		c.messages[p3.String()] = []domain.Message{
-			{ID: 301, Peer: p3, SenderName: "Go & MTProto 技术周刊", Outgoing: false, Date: now.Add(-5 * time.Hour), Text: "本期聚焦：如何使用纯 Go 实现支持多账号隔离与 SOCKS5 代理的 Telegram 桌面端。", Status: domain.StatusRead},
-			{ID: 302, Peer: p3, SenderName: "Go & MTProto 技术周刊", Outgoing: false, Date: now.Add(-2 * time.Hour), Text: "gotd/td updates.Manager 断线差量同步最佳实践发布", Status: domain.StatusRead},
+			{ID: 301, Peer: p3, SenderName: "Go & MTProto 技术周刊", Outgoing: false, Date: now.Add(-5 * time.Hour), Text: "本期聚焦：纯 Go SQLite FTS5 + gotd/td 离线缓存与分片媒体传输。", Status: domain.StatusRead},
+			{ID: 302, Peer: p3, SenderName: "Go & MTProto 技术周刊", Outgoing: false, Date: now.Add(-2 * time.Hour), Text: "pure-Go SQLite FTS5 + gotd/td 离线缓存实战指南", Status: domain.StatusRead},
 		}
 		c.messages[p4.String()] = []domain.Message{
-			{ID: 401, Peer: p4, SenderName: "Alex Chen", Outgoing: true, Date: now.Add(-6 * time.Hour), Text: "TODO: 测试 Cmd+1/2 快速切号与 3 秒断连防抖", Status: domain.StatusRead},
+			{ID: 401, Peer: p4, SenderName: "Alex Chen", Outgoing: true, Date: now.Add(-6 * time.Hour), Text: "TODO: 测试拖拽图片发送、编辑消息与本地 SQLite FTS5 搜索", Status: domain.StatusRead},
 		}
 
 	case "acc_personal":
@@ -438,7 +525,7 @@ func (c *Client) LoadHistory(_ context.Context, peer domain.PeerKey, offsetID in
 	return append([]domain.Message(nil), filtered...), nil
 }
 
-// SendMessage appends a message, updates dialog summary, and optionally emits a demo reply.
+// SendMessage appends a message, updates dialog summary, and optionally emits a demo reply + read receipt.
 func (c *Client) SendMessage(_ context.Context, peer domain.PeerKey, text string, replyToID int64, randomID int64) (*domain.Message, error) {
 	c.mu.Lock()
 	c.nextMsgID++
@@ -455,27 +542,198 @@ func (c *Client) SendMessage(_ context.Context, peer domain.PeerKey, text string
 		RandomID:   randomID,
 	}
 	c.messages[peer.String()] = append(c.messages[peer.String()], msg)
-	for i := range c.dialogs {
-		if c.dialogs[i].Peer == peer {
-			c.dialogs[i].LastMessageID = msg.ID
-			c.dialogs[i].LastMessageSender = c.account.DisplayName()
-			c.dialogs[i].LastMessageText = text
-			c.dialogs[i].LastMessageAt = msg.Date
-			break
-		}
-	}
+	c.refreshDialogSummaryLocked(peer)
 	autoReply := c.autoReply
 	connected := c.connected
 	c.mu.Unlock()
 
 	if autoReply && connected && peer.Type != domain.PeerChannel {
-		go c.simulateReply(peer, text)
+		go c.simulateReply(peer, msg.ID, text)
 	}
 	return &msg, nil
 }
 
-func (c *Client) simulateReply(peer domain.PeerKey, incomingText string) {
-	time.Sleep(700 * time.Millisecond)
+// EditMessage modifies an existing mock message's text and edit timestamp.
+func (c *Client) EditMessage(_ context.Context, peer domain.PeerKey, msgID int64, text string) (*domain.Message, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	msgs := c.messages[peer.String()]
+	for i := range msgs {
+		if msgs[i].ID == msgID {
+			msgs[i].Text = text
+			msgs[i].EditDate = time.Now()
+			c.messages[peer.String()] = msgs
+			c.refreshDialogSummaryLocked(peer)
+			cp := msgs[i]
+			return &cp, nil
+		}
+	}
+	return nil, errors.New("消息不存在")
+}
+
+// DeleteMessages deletes matching messages from the mock peer.
+func (c *Client) DeleteMessages(_ context.Context, peer domain.PeerKey, msgIDs []int64, _ bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	idSet := make(map[int64]bool, len(msgIDs))
+	for _, id := range msgIDs {
+		idSet[id] = true
+	}
+	msgs := c.messages[peer.String()]
+	kept := make([]domain.Message, 0, len(msgs))
+	for _, m := range msgs {
+		if !idSet[m.ID] {
+			kept = append(kept, m)
+		}
+	}
+	c.messages[peer.String()] = kept
+	c.refreshDialogSummaryLocked(peer)
+	return nil
+}
+
+// SendMedia simulates uploading a local image or file in mock mode.
+func (c *Client) SendMedia(_ context.Context, peer domain.PeerKey, filePath string, caption string, replyToID int64, randomID int64, onProgress func(float64)) (*domain.Message, error) {
+	stat, err := os.Stat(filePath)
+	if err != nil {
+		return nil, err
+	}
+	if onProgress != nil {
+		onProgress(0.35)
+		if c.syncDelay > 0 {
+			time.Sleep(c.syncDelay / 2)
+		}
+		onProgress(0.8)
+	}
+
+	ext := strings.ToLower(filepath.Ext(filePath))
+	baseName := filepath.Base(filePath)
+	mimeType := mime.TypeByExtension(ext)
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+	kind := domain.MediaDocument
+	switch ext {
+	case ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp":
+		kind = domain.MediaPhoto
+	}
+
+	c.mu.Lock()
+	c.nextMsgID++
+	msg := domain.Message{
+		ID:         c.nextMsgID,
+		Peer:       peer,
+		SenderID:   c.account.UserID,
+		SenderName: c.account.DisplayName(),
+		Outgoing:   true,
+		Date:       time.Now(),
+		ReplyToID:  replyToID,
+		Text:       caption,
+		Status:     domain.StatusSent,
+		RandomID:   randomID,
+		Media: &domain.MediaAttachment{
+			Kind:      kind,
+			FileKey:   fmt.Sprintf("mock_upload_%d_%s", c.nextMsgID, baseName),
+			FileName:  baseName,
+			MimeType:  mimeType,
+			SizeBytes: stat.Size(),
+			LocalPath: filePath,
+			Caption:   caption,
+			Progress:  1,
+		},
+	}
+	c.messages[peer.String()] = append(c.messages[peer.String()], msg)
+	c.refreshDialogSummaryLocked(peer)
+	c.mu.Unlock()
+
+	if onProgress != nil {
+		onProgress(1)
+	}
+	return &msg, nil
+}
+
+// DownloadMedia generates a real demo PNG image or sample document at destPath for offline preview.
+func (c *Client) DownloadMedia(_ context.Context, media domain.MediaAttachment, destPath string, onProgress func(float64)) (string, error) {
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o700); err != nil {
+		return "", err
+	}
+	if onProgress != nil {
+		onProgress(0.25)
+	}
+	if c.syncDelay > 0 {
+		time.Sleep(c.syncDelay / 2)
+	}
+	if onProgress != nil {
+		onProgress(0.7)
+	}
+
+	if media.Kind == domain.MediaPhoto {
+		if err := writeDemoPNG(destPath, 640, 380); err != nil {
+			return "", err
+		}
+	} else {
+		sample := "# TelegramGO Milestone 3\n\n- Pure-Go SQLite + FTS5 local offline cache\n- UTF-16 rich text entities\n- Media upload/download with LRU cache & drag-and-drop\n"
+		if err := os.WriteFile(destPath, []byte(sample), 0o600); err != nil {
+			return "", err
+		}
+	}
+
+	if onProgress != nil {
+		onProgress(1)
+	}
+	return destPath, nil
+}
+
+func writeDemoPNG(path string, w, h int) error {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		t := float64(y) / float64(h-1)
+		r := uint8(24 + t*22)
+		g := uint8(130 + t*52)
+		b := uint8(215 + t*28)
+		for x := 0; x < w; x++ {
+			// Subtle diagonal highlight stripe for crisp visual card look.
+			if (x+y)%96 < 12 {
+				img.SetRGBA(x, y, color.RGBA{R: r + 14, G: g + 14, B: min(255, b+10), A: 255})
+			} else {
+				img.SetRGBA(x, y, color.RGBA{R: r, G: g, B: b, A: 255})
+			}
+		}
+	}
+	// Draw a crisp white center card emblem.
+	for y := h/2 - 55; y <= h/2+55; y++ {
+		for x := w/2 - 120; x <= w/2+120; x++ {
+			dx := float64(x - w/2)
+			dy := float64(y - h/2)
+			if dx*dx/(120*120)+dy*dy/(55*55) <= 1.0 {
+				img.SetRGBA(x, y, color.RGBA{R: 255, G: 255, B: 255, A: 245})
+			}
+		}
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return png.Encode(f, img)
+}
+
+func (c *Client) simulateReply(peer domain.PeerKey, sentID int64, incomingText string) {
+	time.Sleep(400 * time.Millisecond)
+	c.mu.Lock()
+	if !c.connected {
+		c.mu.Unlock()
+		return
+	}
+	c.mu.Unlock()
+
+	// Emit outbox read receipt first so ✓ upgrades to ✓✓.
+	c.emit(domain.Event{
+		Kind:      domain.EventOutboxRead,
+		Peer:      peer,
+		MaxReadID: sentID,
+	})
+
+	time.Sleep(400 * time.Millisecond)
 	c.mu.Lock()
 	if !c.connected {
 		c.mu.Unlock()
@@ -503,12 +761,9 @@ func (c *Client) simulateReply(peer domain.PeerKey, incomingText string) {
 		Status:     domain.StatusSent,
 	}
 	c.messages[peer.String()] = append(c.messages[peer.String()], reply)
+	c.refreshDialogSummaryLocked(peer)
 	for i := range c.dialogs {
 		if c.dialogs[i].Peer == peer {
-			c.dialogs[i].LastMessageID = reply.ID
-			c.dialogs[i].LastMessageSender = sender
-			c.dialogs[i].LastMessageText = reply.Text
-			c.dialogs[i].LastMessageAt = reply.Date
 			c.dialogs[i].UnreadCount++
 			break
 		}
@@ -520,6 +775,29 @@ func (c *Client) simulateReply(peer domain.PeerKey, incomingText string) {
 		Peer:    peer,
 		Message: &reply,
 	})
+}
+
+func (c *Client) refreshDialogSummaryLocked(peer domain.PeerKey) {
+	msgs := c.messages[peer.String()]
+	for i := range c.dialogs {
+		if c.dialogs[i].Peer == peer {
+			if len(msgs) == 0 {
+				c.dialogs[i].LastMessageText = ""
+				c.dialogs[i].LastMessageID = 0
+				return
+			}
+			last := msgs[len(msgs)-1]
+			c.dialogs[i].LastMessageID = last.ID
+			c.dialogs[i].LastMessageSender = last.SenderName
+			c.dialogs[i].LastMessageAt = last.Date
+			if last.Text != "" {
+				c.dialogs[i].LastMessageText = last.Text
+			} else if last.Media != nil {
+				c.dialogs[i].LastMessageText = "[" + last.Media.FileName + "]"
+			}
+			return
+		}
+	}
 }
 
 // MarkRead clears unread count on the mock dialog.

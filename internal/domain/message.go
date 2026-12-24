@@ -16,6 +16,7 @@ const (
 type EntityType string
 
 const (
+	EntityPlain   EntityType = "plain"
 	EntityBold    EntityType = "bold"
 	EntityItalic  EntityType = "italic"
 	EntityCode    EntityType = "code"
@@ -24,6 +25,7 @@ const (
 	EntityMention EntityType = "mention"
 	EntitySpoiler EntityType = "spoiler"
 	EntityQuote   EntityType = "quote"
+	EntityStrike  EntityType = "strike"
 )
 
 // TextEntity describes a UTF-16 offset/length formatting span inside a message.
@@ -47,15 +49,25 @@ const (
 	MediaSticker  MediaKind = "sticker"
 )
 
-// MediaAttachment stores metadata and local cache state for message media.
+// MediaAttachment stores metadata, MTProto download locators, and local cache state.
 type MediaAttachment struct {
-	Kind      MediaKind `json:"kind"`
-	FileName  string    `json:"file_name,omitempty"`
-	MimeType  string    `json:"mime_type,omitempty"`
-	SizeBytes int64     `json:"size_bytes,omitempty"`
-	LocalPath string    `json:"local_path,omitempty"`
-	Caption   string    `json:"caption,omitempty"`
-	Progress  float64   `json:"progress,omitempty"`
+	Kind          MediaKind `json:"kind"`
+	FileKey       string    `json:"file_key,omitempty"`
+	FileID        int64     `json:"file_id,omitempty"`
+	AccessHash    int64     `json:"access_hash,omitempty"`
+	FileReference []byte    `json:"file_reference,omitempty"`
+	ThumbSize     string    `json:"thumb_size,omitempty"`
+	DCID          int       `json:"dc_id,omitempty"`
+	FileName      string    `json:"file_name,omitempty"`
+	MimeType      string    `json:"mime_type,omitempty"`
+	SizeBytes     int64     `json:"size_bytes,omitempty"`
+	Width         int       `json:"width,omitempty"`
+	Height        int       `json:"height,omitempty"`
+	LocalPath     string    `json:"local_path,omitempty"`
+	Caption       string    `json:"caption,omitempty"`
+	Progress      float64   `json:"progress,omitempty"`
+	Downloading   bool      `json:"-"`
+	Error         string    `json:"-"`
 }
 
 // Message represents a single chat message.
@@ -83,4 +95,9 @@ func (m Message) StableKey() int64 {
 		return m.LocalID
 	}
 	return m.ID
+}
+
+// Edited reports whether the message has been edited after sending.
+func (m Message) Edited() bool {
+	return !m.EditDate.IsZero()
 }

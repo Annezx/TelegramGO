@@ -1,137 +1,579 @@
 package storage
 
 import (
+	"database/sql"
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"time"
+
+	_ "modernc.org/sqlite"
 
 	"github.com/Annezx/TelegramGO/internal/domain"
 )
 
-// AccountCache holds cached dialogs, messages, drafts, and update state for one account
-// so switching accounts renders immediately with zero blank screen before network catch-up.
+// UpdateState persists MTProto pts/qts/date/seq checkpoints for offline gap recovery.
+type UpdateState struct {
+	PTS  int
+	QTS  int
+	Date int
+	Seq  int
+}
+
+// AccountCache is a per-account pure-Go SQLite database (accounts/<id>/cache.db)
+// providing instant zero-blank-screen startup/switching, peer AccessHash caching,
+// FTS5 + CJK full-text message search, update state checkpoints, and media LRU tracking.
 type AccountCache struct {
-	mu       sync.RWMutex
-	filePath string
-	data     accountCacheData
+	mu         sync.Mutex
+	accountDir string
+	mediaDir   string
+	db         *sql.DB
 }
 
-type accountCacheData struct {
-	Dialogs    []domain.Dialog             `json:"dialogs"`
-	Messages   map[string][]domain.Message `json:"messages"`
-	Drafts     map[string]string           `json:"drafts"`
-	LastPeer   domain.PeerKey              `json:"last_peer"`
-	UpdatePTS  int                         `json:"update_pts,omitempty"`
-	UpdateQTS  int                         `json:"update_qts,omitempty"`
-	UpdateDate int                         `json:"update_date,omitempty"`
-	UpdateSeq  int                         `json:"update_seq,omitempty"`
-}
-
-// OpenAccountCache loads or initializes the per-account local cache file.
+// OpenAccountCache initializes or migrates accounts/<id>/cache.db.
 func OpenAccountCache(accountDir string) (*AccountCache, error) {
-	if err := os.MkdirAll(accountDir, 0o700); err != nil {
+	mediaDir := filepath.Join(accountDir, "media")
+	if err := os.MkdirAll(mediaDir, 0o700); err != nil {
 		return nil, err
 	}
-	c := &AccountCache{
-		filePath: filepath.Join(accountDir, "cache.json"),
-		data: accountCacheData{
-			Messages: make(map[string][]domain.Message),
-			Drafts:   make(map[string]string),
-		},
-	}
-	raw, err := os.ReadFile(c.filePath)
+
+	dbPath := filepath.Join(accountDir, "cache.db")
+	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return c, nil
-		}
 		return nil, err
 	}
-	if err := json.Unmarshal(raw, &c.data); err != nil {
+	// Single connection eliminates SQLITE_BUSY contention inside an embedded desktop client.
+	db.SetMaxOpenConns(1)
+
+	c := &AccountCache{
+		accountDir: accountDir,
+		mediaDir:   mediaDir,
+		db:         db,
+	}
+	if err := c.migrate(); err != nil {
+		_ = db.Close()
 		return nil, err
-	}
-	if c.data.Messages == nil {
-		c.data.Messages = make(map[string][]domain.Message)
-	}
-	if c.data.Drafts == nil {
-		c.data.Drafts = make(map[string]string)
 	}
 	return c, nil
 }
 
-// Dialogs returns a copy of cached dialogs.
-func (c *AccountCache) Dialogs() []domain.Dialog {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return append([]domain.Dialog(nil), c.data.Dialogs...)
+// MediaDir returns the per-account isolated disk directory for downloaded media files.
+func (c *AccountCache) MediaDir() string {
+	return c.mediaDir
 }
 
-// SaveDialogs replaces cached dialogs and persists them.
+// Close flushes WAL and closes the SQLite handle cleanly (required before deleting account dir on Windows).
+func (c *AccountCache) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.db == nil {
+		return nil
+	}
+	err := c.db.Close()
+	c.db = nil
+	return err
+}
+
+func (c *AccountCache) migrate() error {
+	stmts := []string{
+		`PRAGMA journal_mode=WAL;`,
+		`PRAGMA synchronous=NORMAL;`,
+		`PRAGMA busy_timeout=5000;`,
+		`CREATE TABLE IF NOT EXISTS peers (
+			peer_key TEXT PRIMARY KEY,
+			peer_type TEXT NOT NULL,
+			peer_id INTEGER NOT NULL,
+			access_hash INTEGER NOT NULL DEFAULT 0,
+			title TEXT NOT NULL DEFAULT '',
+			username TEXT NOT NULL DEFAULT '',
+			avatar_path TEXT NOT NULL DEFAULT '',
+			updated_at INTEGER NOT NULL DEFAULT 0
+		);`,
+		`CREATE TABLE IF NOT EXISTS dialogs (
+			peer_key TEXT PRIMARY KEY,
+			payload_json TEXT NOT NULL,
+			is_pinned INTEGER NOT NULL DEFAULT 0,
+			pinned_order INTEGER NOT NULL DEFAULT 0,
+			last_msg_ns INTEGER NOT NULL DEFAULT 0
+		);`,
+		`CREATE TABLE IF NOT EXISTS messages (
+			peer_key TEXT NOT NULL,
+			stable_key INTEGER NOT NULL,
+			msg_id INTEGER NOT NULL,
+			sender_name TEXT NOT NULL DEFAULT '',
+			text TEXT NOT NULL DEFAULT '',
+			date_ns INTEGER NOT NULL DEFAULT 0,
+			payload_json TEXT NOT NULL,
+			PRIMARY KEY (peer_key, stable_key)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_messages_peer_date ON messages(peer_key, date_ns, msg_id);`,
+		`CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+			peer_key UNINDEXED,
+			stable_key UNINDEXED,
+			sender_name,
+			text
+		);`,
+		`CREATE TABLE IF NOT EXISTS drafts (
+			peer_key TEXT PRIMARY KEY,
+			text TEXT NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS update_state (
+			key TEXT PRIMARY KEY,
+			pts INTEGER NOT NULL DEFAULT 0,
+			qts INTEGER NOT NULL DEFAULT 0,
+			date INTEGER NOT NULL DEFAULT 0,
+			seq INTEGER NOT NULL DEFAULT 0
+		);`,
+		`CREATE TABLE IF NOT EXISTS media_files (
+			file_key TEXT PRIMARY KEY,
+			local_path TEXT NOT NULL,
+			mime_type TEXT NOT NULL DEFAULT '',
+			size_bytes INTEGER NOT NULL DEFAULT 0,
+			last_accessed_at INTEGER NOT NULL DEFAULT 0
+		);`,
+		`CREATE TABLE IF NOT EXISTS account_meta (
+			key TEXT PRIMARY KEY,
+			value TEXT NOT NULL
+		);`,
+	}
+	for _, stmt := range stmts {
+		if _, err := c.db.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Dialogs returns cached dialogs sorted by pinned order then most recent message timestamp.
+func (c *AccountCache) Dialogs() []domain.Dialog {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.db == nil {
+		return nil
+	}
+	rows, err := c.db.Query(`SELECT payload_json FROM dialogs ORDER BY is_pinned DESC, pinned_order ASC, last_msg_ns DESC`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	var out []domain.Dialog
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			continue
+		}
+		var d domain.Dialog
+		if err := json.Unmarshal([]byte(raw), &d); err == nil {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// SaveDialogs atomically replaces cached dialogs and updates peer AccessHash records.
 func (c *AccountCache) SaveDialogs(dialogs []domain.Dialog) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.data.Dialogs = append([]domain.Dialog(nil), dialogs...)
-	return c.saveLocked()
+	if c.db == nil {
+		return nil
+	}
+	tx, err := c.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(`DELETE FROM dialogs`); err != nil {
+		return err
+	}
+	now := time.Now().Unix()
+	for _, d := range dialogs {
+		raw, err := json.Marshal(d)
+		if err != nil {
+			continue
+		}
+		pinned := 0
+		if d.IsPinned {
+			pinned = 1
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO dialogs(peer_key, payload_json, is_pinned, pinned_order, last_msg_ns) VALUES (?, ?, ?, ?, ?)`,
+			d.Peer.String(), string(raw), pinned, d.PinnedOrder, d.LastMessageAt.UnixNano(),
+		); err != nil {
+			return err
+		}
+		if !d.Peer.IsZero() {
+			_, _ = tx.Exec(
+				`INSERT INTO peers(peer_key, peer_type, peer_id, access_hash, title, username, updated_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?)
+				 ON CONFLICT(peer_key) DO UPDATE SET
+				   access_hash = CASE WHEN excluded.access_hash != 0 THEN excluded.access_hash ELSE peers.access_hash END,
+				   title = CASE WHEN excluded.title != '' THEN excluded.title ELSE peers.title END,
+				   username = CASE WHEN excluded.username != '' THEN excluded.username ELSE peers.username END,
+				   updated_at = excluded.updated_at`,
+				d.Peer.String(), string(d.Peer.Type), d.Peer.ID, d.AccessHash, d.Title, d.Username, now,
+			)
+		}
+	}
+	return tx.Commit()
 }
 
-// Messages returns cached messages for a peer.
+// Messages returns cached messages for a peer ordered chronologically.
 func (c *AccountCache) Messages(peer domain.PeerKey) []domain.Message {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return append([]domain.Message(nil), c.data.Messages[peer.String()]...)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.db == nil || peer.IsZero() {
+		return nil
+	}
+	rows, err := c.db.Query(
+		`SELECT payload_json FROM messages WHERE peer_key = ? ORDER BY date_ns ASC, msg_id ASC, stable_key ASC`,
+		peer.String(),
+	)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	var out []domain.Message
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			continue
+		}
+		var m domain.Message
+		if err := json.Unmarshal([]byte(raw), &m); err == nil {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
-// SaveMessages replaces cached messages for a peer and persists them.
+// SaveMessages atomically replaces cached messages for one peer and refreshes its FTS5 index.
 func (c *AccountCache) SaveMessages(peer domain.PeerKey, msgs []domain.Message) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.data.Messages[peer.String()] = append([]domain.Message(nil), msgs...)
-	return c.saveLocked()
+	if c.db == nil || peer.IsZero() {
+		return nil
+	}
+	tx, err := c.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	pk := peer.String()
+	if _, err := tx.Exec(`DELETE FROM messages WHERE peer_key = ?`, pk); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM messages_fts WHERE peer_key = ?`, pk); err != nil {
+		return err
+	}
+	for _, m := range msgs {
+		raw, err := json.Marshal(m)
+		if err != nil {
+			continue
+		}
+		sk := m.StableKey()
+		if _, err := tx.Exec(
+			`INSERT OR REPLACE INTO messages(peer_key, stable_key, msg_id, sender_name, text, date_ns, payload_json)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			pk, sk, m.ID, m.SenderName, m.Text, m.Date.UnixNano(), string(raw),
+		); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO messages_fts(peer_key, stable_key, sender_name, text) VALUES (?, ?, ?, ?)`,
+			pk, sk, m.SenderName, m.Text,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// SearchMessages searches cached messages inside a peer (or across all peers if peer.IsZero())
+// using SQLite FTS5 combined with substring matching for seamless CJK support.
+func (c *AccountCache) SearchMessages(peer domain.PeerKey, query string, limit int) []domain.Message {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.db == nil {
+		return nil
+	}
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return nil
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+
+	likePattern := "%" + q + "%"
+	ftsQuery := buildFTSQuery(q)
+
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if !peer.IsZero() {
+		pk := peer.String()
+		if ftsQuery != "" {
+			rows, err = c.db.Query(
+				`SELECT m.payload_json FROM messages m
+				 WHERE m.peer_key = ? AND (
+				   m.stable_key IN (SELECT stable_key FROM messages_fts WHERE peer_key = ? AND messages_fts MATCH ?)
+				   OR m.text LIKE ? OR m.sender_name LIKE ?
+				 )
+				 ORDER BY m.date_ns ASC, m.msg_id ASC
+				 LIMIT ?`,
+				pk, pk, ftsQuery, likePattern, likePattern, limit,
+			)
+		} else {
+			rows, err = c.db.Query(
+				`SELECT payload_json FROM messages
+				 WHERE peer_key = ? AND (text LIKE ? OR sender_name LIKE ?)
+				 ORDER BY date_ns ASC, msg_id ASC
+				 LIMIT ?`,
+				pk, likePattern, likePattern, limit,
+			)
+		}
+	} else {
+		if ftsQuery != "" {
+			rows, err = c.db.Query(
+				`SELECT m.payload_json FROM messages m
+				 WHERE (
+				   EXISTS (SELECT 1 FROM messages_fts f WHERE f.peer_key = m.peer_key AND f.stable_key = m.stable_key AND messages_fts MATCH ?)
+				   OR m.text LIKE ? OR m.sender_name LIKE ?
+				 )
+				 ORDER BY m.date_ns DESC
+				 LIMIT ?`,
+				ftsQuery, likePattern, likePattern, limit,
+			)
+		} else {
+			rows, err = c.db.Query(
+				`SELECT payload_json FROM messages
+				 WHERE text LIKE ? OR sender_name LIKE ?
+				 ORDER BY date_ns DESC
+				 LIMIT ?`,
+				likePattern, likePattern, limit,
+			)
+		}
+	}
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	var out []domain.Message
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			continue
+		}
+		var m domain.Message
+		if err := json.Unmarshal([]byte(raw), &m); err == nil {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func buildFTSQuery(q string) string {
+	fields := strings.Fields(q)
+	if len(fields) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(fields))
+	for _, f := range fields {
+		clean := strings.ReplaceAll(f, `"`, "")
+		if clean == "" {
+			continue
+		}
+		parts = append(parts, `"`+clean+`"*`)
+	}
+	return strings.Join(parts, " ")
 }
 
 // Draft returns the saved draft text for a peer.
 func (c *AccountCache) Draft(peer domain.PeerKey) string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.data.Drafts[peer.String()]
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.db == nil || peer.IsZero() {
+		return ""
+	}
+	var text string
+	_ = c.db.QueryRow(`SELECT text FROM drafts WHERE peer_key = ?`, peer.String()).Scan(&text)
+	return text
 }
 
 // SaveDraft persists draft text for a peer.
 func (c *AccountCache) SaveDraft(peer domain.PeerKey, text string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if text == "" {
-		delete(c.data.Drafts, peer.String())
-	} else {
-		c.data.Drafts[peer.String()] = text
+	if c.db == nil || peer.IsZero() {
+		return nil
 	}
-	return c.saveLocked()
+	if text == "" {
+		_, err := c.db.Exec(`DELETE FROM drafts WHERE peer_key = ?`, peer.String())
+		return err
+	}
+	_, err := c.db.Exec(
+		`INSERT INTO drafts(peer_key, text) VALUES (?, ?) ON CONFLICT(peer_key) DO UPDATE SET text = excluded.text`,
+		peer.String(), text,
+	)
+	return err
 }
 
 // LastPeer returns the last opened peer in this account.
 func (c *AccountCache) LastPeer() domain.PeerKey {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.data.LastPeer
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.db == nil {
+		return domain.PeerKey{}
+	}
+	var raw string
+	if err := c.db.QueryRow(`SELECT value FROM account_meta WHERE key = 'last_peer'`).Scan(&raw); err != nil || raw == "" {
+		return domain.PeerKey{}
+	}
+	var pk domain.PeerKey
+	_ = json.Unmarshal([]byte(raw), &pk)
+	return pk
 }
 
 // SaveLastPeer records the last opened peer for restoring context on account switch.
 func (c *AccountCache) SaveLastPeer(peer domain.PeerKey) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.data.LastPeer = peer
-	return c.saveLocked()
-}
-
-func (c *AccountCache) saveLocked() error {
-	raw, err := json.MarshalIndent(c.data, "", "  ")
+	if c.db == nil {
+		return nil
+	}
+	raw, err := json.Marshal(peer)
 	if err != nil {
 		return err
 	}
-	tmp := c.filePath + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	_, err = c.db.Exec(
+		`INSERT INTO account_meta(key, value) VALUES ('last_peer', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		string(raw),
+	)
+	return err
+}
+
+// PeerAccessHash returns a cached AccessHash for a peer (0 if unknown).
+func (c *AccountCache) PeerAccessHash(peer domain.PeerKey) int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.db == nil || peer.IsZero() {
+		return 0
+	}
+	var hash int64
+	_ = c.db.QueryRow(`SELECT access_hash FROM peers WHERE peer_key = ?`, peer.String()).Scan(&hash)
+	return hash
+}
+
+// SaveUpdateState persists an MTProto update checkpoint (key = "global" or "channel:<id>").
+func (c *AccountCache) SaveUpdateState(key string, st UpdateState) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.db == nil || key == "" {
+		return nil
+	}
+	_, err := c.db.Exec(
+		`INSERT INTO update_state(key, pts, qts, date, seq) VALUES (?, ?, ?, ?, ?)
+		 ON CONFLICT(key) DO UPDATE SET pts=excluded.pts, qts=excluded.qts, date=excluded.date, seq=excluded.seq`,
+		key, st.PTS, st.QTS, st.Date, st.Seq,
+	)
+	return err
+}
+
+// LoadUpdateState loads a stored MTProto update checkpoint.
+func (c *AccountCache) LoadUpdateState(key string) (UpdateState, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.db == nil || key == "" {
+		return UpdateState{}, false
+	}
+	var st UpdateState
+	err := c.db.QueryRow(`SELECT pts, qts, date, seq FROM update_state WHERE key = ?`, key).
+		Scan(&st.PTS, &st.QTS, &st.Date, &st.Seq)
+	if err != nil {
+		return UpdateState{}, false
+	}
+	return st, true
+}
+
+// LookupMedia returns the local file path if the media file exists on disk and refreshes its LRU timestamp.
+func (c *AccountCache) LookupMedia(fileKey string) (string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.db == nil || fileKey == "" {
+		return "", false
+	}
+	var localPath string
+	if err := c.db.QueryRow(`SELECT local_path FROM media_files WHERE file_key = ?`, fileKey).Scan(&localPath); err != nil || localPath == "" {
+		return "", false
+	}
+	if _, err := os.Stat(localPath); err != nil {
+		_, _ = c.db.Exec(`DELETE FROM media_files WHERE file_key = ?`, fileKey)
+		return "", false
+	}
+	_, _ = c.db.Exec(`UPDATE media_files SET last_accessed_at = ? WHERE file_key = ?`, time.Now().UnixNano(), fileKey)
+	return localPath, true
+}
+
+// PutMedia records a downloaded media file in the SQLite LRU index.
+func (c *AccountCache) PutMedia(fileKey, localPath, mimeType string, sizeBytes int64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.db == nil || fileKey == "" || localPath == "" {
+		return nil
+	}
+	_, err := c.db.Exec(
+		`INSERT INTO media_files(file_key, local_path, mime_type, size_bytes, last_accessed_at)
+		 VALUES (?, ?, ?, ?, ?)
+		 ON CONFLICT(file_key) DO UPDATE SET
+		   local_path = excluded.local_path,
+		   mime_type = excluded.mime_type,
+		   size_bytes = excluded.size_bytes,
+		   last_accessed_at = excluded.last_accessed_at`,
+		fileKey, localPath, mimeType, sizeBytes, time.Now().UnixNano(),
+	)
+	return err
+}
+
+// PruneMediaLRU removes least-recently-used cached files from disk when total bytes exceed maxBytes.
+func (c *AccountCache) PruneMediaLRU(maxBytes int64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.db == nil || maxBytes <= 0 {
+		return nil
+	}
+	rows, err := c.db.Query(`SELECT file_key, local_path, size_bytes FROM media_files ORDER BY last_accessed_at DESC`)
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, c.filePath)
+	type entry struct {
+		key  string
+		path string
+		size int64
+	}
+	var all []entry
+	for rows.Next() {
+		var e entry
+		if err := rows.Scan(&e.key, &e.path, &e.size); err == nil {
+			all = append(all, e)
+		}
+	}
+	rows.Close()
+
+	var total int64
+	for _, e := range all {
+		total += e.size
+		if total > maxBytes {
+			_ = os.Remove(e.path)
+			_, _ = c.db.Exec(`DELETE FROM media_files WHERE file_key = ?`, e.key)
+		}
+	}
+	return nil
 }

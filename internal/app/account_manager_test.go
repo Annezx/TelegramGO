@@ -1,6 +1,11 @@
 package app_test
 
 import (
+	"image"
+	"image/color"
+	"image/png"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -166,4 +171,168 @@ func TestAddAccountPhoneOTPAnd2FAFlow(t *testing.T) {
 			mgr.AccountConnection(active) == domain.ConnConnected &&
 			len(mgr.State.Dialogs.Peek()) > 0
 	}, "3rd account added, connected, and dialogs synced")
+}
+
+func writeTestPNG(t *testing.T, dir, name string) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	img := image.NewRGBA(image.Rect(0, 0, 32, 24))
+	for y := 0; y < 24; y++ {
+		for x := 0; x < 32; x++ {
+			img.Set(x, y, color.RGBA{R: 42, G: 171, B: 238, A: 255})
+		}
+	}
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatalf("create test png: %v", err)
+	}
+	if err := png.Encode(f, img); err != nil {
+		f.Close()
+		t.Fatalf("encode test png: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close test png: %v", err)
+	}
+	return p
+}
+
+func TestMilestone3EditDeleteMediaAndFTSSearch(t *testing.T) {
+	reg, err := storage.OpenRegistry(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenRegistry: %v", err)
+	}
+	disp := newQueueDispatcher()
+
+	mgr, err := app.NewAccountManager(app.ManagerOptions{
+		Registry:        reg,
+		Factory:         mock.NewFactory(mock.WithSyncDelay(5*time.Millisecond), mock.WithAutoReply(false)),
+		Dispatcher:      disp,
+		DisconnectGrace: 10 * time.Millisecond,
+		SeedAccounts:    mock.SeedAccounts(),
+		MockMode:        true,
+	})
+	if err != nil {
+		t.Fatalf("NewAccountManager: %v", err)
+	}
+	defer mgr.Close()
+
+	mgr.Start()
+
+	// Wait for acc_work sync and seeded history (including auto-prefetched photo).
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		msgs := mgr.State.Messages.Peek()
+		for _, m := range msgs {
+			if m.ID == 104 && m.Media != nil && m.Media.LocalPath != "" {
+				return true
+			}
+		}
+		return false
+	}, "seeded history synced and demo photo auto-prefetched")
+
+	peer := mgr.State.ActivePeer.Peek()
+
+	// 1. SQLite FTS5 + CJK substring search.
+	ftsHits := mgr.SearchCachedMessages(peer, "SQLite")
+	if len(ftsHits) == 0 {
+		t.Fatalf("expected SQLite FTS5 search hit for 'SQLite'")
+	}
+	cjkHits := mgr.SearchCachedMessages(peer, "隐藏彩蛋剧透")
+	if len(cjkHits) == 0 {
+		t.Fatalf("expected SQLite CJK search hit for '隐藏彩蛋剧透'")
+	}
+
+	// 2. Edit an outgoing message (ID 102) and verify Edited() + SQLite update.
+	var targetEdit domain.Message
+	for _, m := range mgr.State.Messages.Peek() {
+		if m.ID == 102 {
+			targetEdit = m
+			break
+		}
+	}
+	if targetEdit.ID == 0 {
+		t.Fatalf("expected outgoing seed message 102")
+	}
+	mgr.StartEdit(targetEdit)
+	disp.Drain()
+	mgr.State.Draft.Set("编辑后的 Milestone 3 测试消息")
+	mgr.SendDraft()
+
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		for _, m := range mgr.State.Messages.Peek() {
+			if m.ID == 102 && m.Text == "编辑后的 Milestone 3 测试消息" && m.Edited() {
+				return true
+			}
+		}
+		return false
+	}, "message 102 edited and marked Edited()")
+
+	if editedHits := mgr.SearchCachedMessages(peer, "编辑后的"); len(editedHits) == 0 {
+		t.Fatalf("expected edited message to be indexed in SQLite cache")
+	}
+
+	// 3. Delete message 102 and verify removal from UI state and SQLite.
+	mgr.DeleteMessage(targetEdit)
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		for _, m := range mgr.State.Messages.Peek() {
+			if m.ID == 102 {
+				return false
+			}
+		}
+		return true
+	}, "message 102 deleted from message list")
+
+	if afterDel := mgr.SearchCachedMessages(peer, "编辑后的"); len(afterDel) != 0 {
+		t.Fatalf("expected deleted message 102 removed from SQLite FTS, got %d hits", len(afterDel))
+	}
+
+	// 4. Download seeded document (ID 106) and verify local cached file exists.
+	var docMsg domain.Message
+	for _, m := range mgr.State.Messages.Peek() {
+		if m.ID == 106 {
+			docMsg = m
+			break
+		}
+	}
+	if docMsg.ID == 0 || docMsg.Media == nil {
+		t.Fatalf("expected seeded document message 106")
+	}
+	mgr.DownloadMessageMedia(docMsg)
+	var downloadedPath string
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		for _, m := range mgr.State.Messages.Peek() {
+			if m.ID == 106 && m.Media != nil && m.Media.LocalPath != "" && !m.Media.Downloading {
+				downloadedPath = m.Media.LocalPath
+				return true
+			}
+		}
+		return false
+	}, "document 106 downloaded to local media cache")
+
+	if info, err := os.Stat(downloadedPath); err != nil || info.Size() == 0 {
+		t.Fatalf("expected non-empty downloaded document at %s, err=%v", downloadedPath, err)
+	}
+
+	// 5. Attach a local PNG and upload via SendDraft.
+	tmpPNG := writeTestPNG(t, t.TempDir(), "upload_test.png")
+	mgr.AttachFile(tmpPNG)
+	disp.Drain()
+	if mgr.State.PendingFileName.Peek() != "upload_test.png" || !mgr.State.PendingFileIsImg.Peek() {
+		t.Fatalf("expected staged image attachment, got name=%q isImg=%v",
+			mgr.State.PendingFileName.Peek(), mgr.State.PendingFileIsImg.Peek())
+	}
+	mgr.State.Draft.Set("附件测试说明")
+	mgr.SendDraft()
+
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		for _, m := range mgr.State.Messages.Peek() {
+			if m.Text == "附件测试说明" &&
+				(m.Status == domain.StatusSent || m.Status == domain.StatusRead) &&
+				m.Media != nil &&
+				m.Media.Kind == domain.MediaPhoto &&
+				m.Media.LocalPath != "" {
+				return true
+			}
+		}
+		return false
+	}, "uploaded photo attachment confirmed")
 }

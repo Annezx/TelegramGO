@@ -45,21 +45,30 @@ type RootState struct {
 	ActiveAccountID *ui.Signal[domain.AccountID]
 
 	// Active account view signals (hydrated immediately from local cache on switch).
-	Connection   *ui.Signal[domain.ConnectionState]
-	StatusBanner *ui.Signal[string]
-	Dialogs      *ui.Signal[[]domain.Dialog]
-	ActivePeer   *ui.Signal[domain.PeerKey]
-	Messages     *ui.Signal[[]domain.Message]
-	SearchQuery  *ui.Signal[string]
-	FolderIndex  *ui.Signal[int]
-	Draft        *ui.Signal[string]
-	ReplyToID    *ui.Signal[int64]
-	ReplyPreview *ui.Signal[string]
+	Connection       *ui.Signal[domain.ConnectionState]
+	StatusBanner     *ui.Signal[string]
+	Dialogs          *ui.Signal[[]domain.Dialog]
+	ActivePeer       *ui.Signal[domain.PeerKey]
+	Messages         *ui.Signal[[]domain.Message]
+	SearchQuery      *ui.Signal[string]
+	FolderIndex      *ui.Signal[int]
+	Draft            *ui.Signal[string]
+	ReplyToID        *ui.Signal[int64]
+	ReplyPreview     *ui.Signal[string]
+	EditingMsgID     *ui.Signal[int64]
+	EditingPreview   *ui.Signal[string]
+	PendingFilePath  *ui.Signal[string]
+	PendingFileName  *ui.Signal[string]
+	PendingFileIsImg *ui.Signal[bool]
+	DragFileOver     *ui.Signal[bool]
 
 	// Overlays & workspace chrome.
 	ShowInfoDrawer  *ui.Signal[bool]
 	ShowChatSearch  *ui.Signal[bool]
 	ChatSearchQuery *ui.Signal[string]
+	LightboxOpen    *ui.Signal[bool]
+	LightboxPath    *ui.Signal[string]
+	LightboxCaption *ui.Signal[string]
 	ShowSettings    *ui.Signal[bool]
 	ShowAddAccount  *ui.Signal[bool]
 	DarkMode        *ui.Signal[bool]
@@ -95,20 +104,29 @@ func NewRootState() *RootState {
 		Accounts:        ui.NewSignalFunc([]domain.AccountProfile(nil), nil),
 		ActiveAccountID: ui.NewSignal(domain.AccountID("")),
 
-		Connection:   ui.NewSignal(domain.ConnDisconnected),
-		StatusBanner: ui.NewSignal(""),
-		Dialogs:      ui.NewSignalFunc([]domain.Dialog(nil), nil),
-		ActivePeer:   ui.NewSignal(domain.PeerKey{}),
-		Messages:     ui.NewSignalFunc([]domain.Message(nil), nil),
-		SearchQuery:  ui.NewSignal(""),
-		FolderIndex:  ui.NewSignal(0),
-		Draft:        ui.NewSignal(""),
-		ReplyToID:    ui.NewSignal(int64(0)),
-		ReplyPreview: ui.NewSignal(""),
+		Connection:       ui.NewSignal(domain.ConnDisconnected),
+		StatusBanner:     ui.NewSignal(""),
+		Dialogs:          ui.NewSignalFunc([]domain.Dialog(nil), nil),
+		ActivePeer:       ui.NewSignal(domain.PeerKey{}),
+		Messages:         ui.NewSignalFunc([]domain.Message(nil), nil),
+		SearchQuery:      ui.NewSignal(""),
+		FolderIndex:      ui.NewSignal(0),
+		Draft:            ui.NewSignal(""),
+		ReplyToID:        ui.NewSignal(int64(0)),
+		ReplyPreview:     ui.NewSignal(""),
+		EditingMsgID:     ui.NewSignal(int64(0)),
+		EditingPreview:   ui.NewSignal(""),
+		PendingFilePath:  ui.NewSignal(""),
+		PendingFileName:  ui.NewSignal(""),
+		PendingFileIsImg: ui.NewSignal(false),
+		DragFileOver:     ui.NewSignal(false),
 
 		ShowInfoDrawer:  ui.NewSignal(false),
 		ShowChatSearch:  ui.NewSignal(false),
 		ChatSearchQuery: ui.NewSignal(""),
+		LightboxOpen:    ui.NewSignal(false),
+		LightboxPath:    ui.NewSignal(""),
+		LightboxCaption: ui.NewSignal(""),
 		ShowSettings:    ui.NewSignal(false),
 		ShowAddAccount:  ui.NewSignal(false),
 		DarkMode:        ui.NewSignal(false),

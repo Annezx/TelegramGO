@@ -41,6 +41,18 @@ type Backend interface {
 	// SendMessage sends a text message and returns the server-confirmed message.
 	SendMessage(ctx context.Context, peer domain.PeerKey, text string, replyToID int64, randomID int64) (*domain.Message, error)
 
+	// EditMessage edits an existing outgoing message's text.
+	EditMessage(ctx context.Context, peer domain.PeerKey, msgID int64, text string) (*domain.Message, error)
+
+	// DeleteMessages deletes one or more messages in a peer.
+	DeleteMessages(ctx context.Context, peer domain.PeerKey, msgIDs []int64, revoke bool) error
+
+	// SendMedia uploads a local image or file and sends it as a media message with optional caption.
+	SendMedia(ctx context.Context, peer domain.PeerKey, filePath string, caption string, replyToID int64, randomID int64, onProgress func(float64)) (*domain.Message, error)
+
+	// DownloadMedia downloads a message media attachment to destPath, reporting progress in [0, 1].
+	DownloadMedia(ctx context.Context, media domain.MediaAttachment, destPath string, onProgress func(float64)) (string, error)
+
 	// MarkRead marks messages up to maxID as read in the given peer.
 	MarkRead(ctx context.Context, peer domain.PeerKey, maxID int64) error
 }
@@ -51,6 +63,7 @@ type Config struct {
 	GlobalProxy  domain.ProxyConfig
 	Credentials  domain.APICredentials
 	SessionStore storage.SessionStore
+	Cache        *storage.AccountCache
 }
 
 // EffectiveProxy resolves the proxy configuration for this account.

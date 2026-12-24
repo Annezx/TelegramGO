@@ -69,8 +69,9 @@ func RootView(mgr *app.AccountManager) func() {
 			})
 		})
 
-		// Global modals: Add Account & Settings.
+		// Global modals: Add Account, Settings & Image Lightbox.
 		addAccountDialog(mgr)
 		settingsDialog(mgr)
+		imageLightboxDialog(mgr)
 	}
 }

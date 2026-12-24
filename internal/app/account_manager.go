@@ -53,6 +53,7 @@ type AccountManager struct {
 	activeID    domain.AccountID
 	pendingAuth *pendingAuthSession
 	windowCtrl  WindowController
+	bitmaps     *storage.BitmapCache
 	nextLocalID atomic.Int64
 	rootCtx     context.Context
 	rootCancel  context.CancelFunc
@@ -95,6 +96,7 @@ func NewAccountManager(opts ManagerOptions) (*AccountManager, error) {
 		mockMode:        opts.MockMode,
 		State:           NewRootState(),
 		runtimes:        make(map[domain.AccountID]*AccountRuntime),
+		bitmaps:         storage.NewBitmapCache(48),
 		rootCtx:         ctx,
 		rootCancel:      cancel,
 	}
@@ -236,6 +238,17 @@ func (m *AccountManager) Close() {
 	}
 	m.mu.Unlock()
 	m.wg.Wait()
+
+	m.mu.Lock()
+	for _, rt := range m.runtimes {
+		if rt.Cache != nil {
+			_ = rt.Cache.Close()
+		}
+	}
+	m.mu.Unlock()
+	if m.bitmaps != nil {
+		m.bitmaps.Clear()
+	}
 }
 
 func (m *AccountManager) goRun(fn func()) {
@@ -305,6 +318,10 @@ func (m *AccountManager) SwitchAccount(targetID domain.AccountID) {
 		m.refreshAccountListAsync()
 	}
 
+	if prev != nil && m.bitmaps != nil {
+		m.bitmaps.Clear()
+	}
+
 	// Step 1: Hydrate target account immediately on the UI thread (zero blank screen).
 	m.post(func() {
 		m.State.ActiveAccountID.Set(targetID)
@@ -320,6 +337,12 @@ func (m *AccountManager) SwitchAccount(targetID domain.AccountID) {
 		m.State.Draft.Set(savedDraft)
 		m.State.ReplyToID.Set(0)
 		m.State.ReplyPreview.Set("")
+		m.State.EditingMsgID.Set(0)
+		m.State.EditingPreview.Set("")
+		m.State.PendingFilePath.Set("")
+		m.State.PendingFileName.Set("")
+		m.State.PendingFileIsImg.Set(false)
+		m.State.LightboxOpen.Set(false)
 		m.State.SearchQuery.Set("")
 		m.State.ShowChatSearch.Set(false)
 		m.State.ChatSearchQuery.Set("")
@@ -395,6 +418,7 @@ func (m *AccountManager) connectRuntime(id domain.AccountID) {
 			GlobalProxy:  cfg.GlobalProxy,
 			Credentials:  cfg.Credentials,
 			SessionStore: rt.Session,
+			Cache:        rt.Cache,
 		})
 		if err != nil {
 			m.mu.Unlock()
@@ -529,6 +553,97 @@ func (m *AccountManager) handleBackendEvent(ev domain.Event) {
 			})
 		}
 
+	case domain.EventMessageEdited:
+		if ev.Message == nil {
+			m.mu.Unlock()
+			return
+		}
+		edited := *ev.Message
+		msgs := rt.Cache.Messages(edited.Peer)
+		for i := range msgs {
+			if msgs[i].ID == edited.ID {
+				msgs[i].Text = edited.Text
+				msgs[i].Entities = edited.Entities
+				msgs[i].EditDate = edited.EditDate
+				break
+			}
+		}
+		_ = rt.Cache.SaveMessages(edited.Peer, msgs)
+		dialogs := m.syncDialogTopLocked(rt, edited.Peer, msgs)
+		m.mu.Unlock()
+
+		if isActive {
+			m.post(func() {
+				if dialogs != nil {
+					m.State.Dialogs.Set(dialogs)
+				}
+				if m.State.ActivePeer.Peek() == edited.Peer {
+					m.State.Messages.Set(msgs)
+				}
+			})
+		}
+
+	case domain.EventMessagesDeleted:
+		targetPeer := ev.Peer
+		if targetPeer.IsZero() {
+			targetPeer = rt.Cache.LastPeer()
+		}
+		if targetPeer.IsZero() || len(ev.MessageIDs) == 0 {
+			m.mu.Unlock()
+			return
+		}
+		delSet := make(map[int64]bool, len(ev.MessageIDs))
+		for _, mid := range ev.MessageIDs {
+			delSet[mid] = true
+		}
+		msgs := rt.Cache.Messages(targetPeer)
+		kept := make([]domain.Message, 0, len(msgs))
+		for _, item := range msgs {
+			if !delSet[item.ID] {
+				kept = append(kept, item)
+			}
+		}
+		_ = rt.Cache.SaveMessages(targetPeer, kept)
+		dialogs := m.syncDialogTopLocked(rt, targetPeer, kept)
+		m.mu.Unlock()
+
+		if isActive {
+			m.post(func() {
+				if dialogs != nil {
+					m.State.Dialogs.Set(dialogs)
+				}
+				if m.State.ActivePeer.Peek() == targetPeer {
+					m.State.Messages.Set(kept)
+				}
+			})
+		}
+
+	case domain.EventOutboxRead:
+		if ev.Peer.IsZero() || ev.MaxReadID <= 0 {
+			m.mu.Unlock()
+			return
+		}
+		msgs := rt.Cache.Messages(ev.Peer)
+		changed := false
+		for i := range msgs {
+			if msgs[i].Outgoing && msgs[i].ID > 0 && msgs[i].ID <= ev.MaxReadID && msgs[i].Status != domain.StatusRead {
+				msgs[i].Status = domain.StatusRead
+				changed = true
+			}
+		}
+		if changed {
+			_ = rt.Cache.SaveMessages(ev.Peer, msgs)
+		}
+		m.mu.Unlock()
+
+		if changed && isActive {
+			m.post(func() {
+				if m.State.ActivePeer.Peek() == ev.Peer {
+					m.State.Messages.Set(msgs)
+				}
+			})
+		}
+
 	case domain.EventProfileUpdated:
 		if ev.Profile != nil {
 			rt.Profile.FirstName = ev.Profile.FirstName
@@ -636,7 +751,7 @@ func (m *AccountManager) loadHistoryAsync(id domain.AccountID, peer domain.PeerK
 	b := rt.Backend
 	m.mu.Unlock()
 
-	go func() {
+	m.goRun(func() {
 		ctx, cancel := context.WithTimeout(m.rootCtx, 15*time.Second)
 		defer cancel()
 		msgs, err := b.LoadHistory(ctx, peer, 0, 50)
@@ -649,6 +764,15 @@ func (m *AccountManager) loadHistoryAsync(id domain.AccountID, peer domain.PeerK
 			m.mu.Unlock()
 			return
 		}
+		// Hydrate any already-downloaded media paths from SQLite LRU cache.
+		for i := range msgs {
+			if msgs[i].Media != nil && msgs[i].Media.LocalPath == "" && msgs[i].Media.FileKey != "" {
+				if cachedPath, found := rt.Cache.LookupMedia(msgs[i].Media.FileKey); found {
+					msgs[i].Media.LocalPath = cachedPath
+					msgs[i].Media.Progress = 1
+				}
+			}
+		}
 		_ = rt.Cache.SaveMessages(peer, msgs)
 		stillActive := m.activeID == id
 		m.mu.Unlock()
@@ -659,17 +783,35 @@ func (m *AccountManager) loadHistoryAsync(id domain.AccountID, peer domain.PeerK
 					m.State.Messages.Set(msgs)
 				}
 			})
+			m.autoPrefetchPhotos(id, peer, msgs)
 		}
-	}()
+	})
 }
 
-// SendDraft performs optimistic sending for the current draft in the active peer.
+// SendDraft commits a pending edit, uploads a staged attachment, or sends an optimistic text message.
 func (m *AccountManager) SendDraft() {
 	text := strings.TrimSpace(m.State.Draft.Peek())
 	peer := m.State.ActivePeer.Peek()
+	if peer.IsZero() {
+		return
+	}
+
+	if editID := m.State.EditingMsgID.Peek(); editID > 0 {
+		if text == "" {
+			return
+		}
+		m.commitEdit(peer, editID, text)
+		return
+	}
+
 	replyTo := m.State.ReplyToID.Peek()
 	replyPreview := m.State.ReplyPreview.Peek()
-	if text == "" || peer.IsZero() {
+	if pendingFile := m.State.PendingFilePath.Peek(); pendingFile != "" {
+		m.sendPendingFile(peer, pendingFile, text, replyTo, replyPreview)
+		return
+	}
+
+	if text == "" {
 		return
 	}
 
@@ -1089,6 +1231,7 @@ func (m *AccountManager) LogoutAccount(id domain.AccountID) {
 		rt.Cancel()
 	}
 	b := rt.Backend
+	cache := rt.Cache
 	delete(m.runtimes, id)
 
 	var nextActive domain.AccountID
@@ -1114,6 +1257,10 @@ func (m *AccountManager) LogoutAccount(id domain.AccountID) {
 		m.activeID = nextActive
 	}
 	m.mu.Unlock()
+
+	if cache != nil {
+		_ = cache.Close()
+	}
 
 	if b != nil {
 		go func() {

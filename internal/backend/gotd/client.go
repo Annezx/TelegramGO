@@ -7,10 +7,12 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -21,6 +23,8 @@ import (
 	"github.com/gotd/td/telegram/auth"
 	"github.com/gotd/td/telegram/auth/qrlogin"
 	"github.com/gotd/td/telegram/dcs"
+	"github.com/gotd/td/telegram/downloader"
+	"github.com/gotd/td/telegram/uploader"
 	"github.com/gotd/td/tg"
 	xproxy "golang.org/x/net/proxy"
 
@@ -74,7 +78,7 @@ func NewClient(cfg backend.Config) (*Client, error) {
 		Device: telegram.DeviceConfig{
 			DeviceModel:    "TelegramGO Desktop",
 			SystemVersion:  "Pure Go / MyGo",
-			AppVersion:     "0.1.0",
+			AppVersion:     "0.2.0",
 			SystemLangCode: "zh",
 			LangCode:       "zh",
 		},
@@ -124,6 +128,17 @@ func (c *Client) Connect(ctx context.Context, onEvent func(domain.Event)) error 
 				c.selfID = status.User.ID
 				c.mu.Unlock()
 				c.emit(domain.Event{Kind: domain.EventProfileUpdated, Profile: &profile})
+			}
+			// Persist latest MTProto update state checkpoint into SQLite for offline gap recovery.
+			if c.cfg.Cache != nil {
+				if st, serr := c.api.UpdatesGetState(ctx); serr == nil {
+					_ = c.cfg.Cache.SaveUpdateState("global", storage.UpdateState{
+						PTS:  st.Pts,
+						QTS:  st.Qts,
+						Date: st.Date,
+						Seq:  st.Seq,
+					})
+				}
 			}
 			if dialogs, derr := c.LoadDialogs(ctx, 50); derr == nil {
 				c.emit(domain.Event{Kind: domain.EventDialogsSynced, Dialogs: dialogs})
@@ -405,10 +420,7 @@ func (c *Client) LoadDialogs(ctx context.Context, limit int) ([]domain.Dialog, e
 			item.Title = peer.String()
 		}
 		if top, ok := msgByID[dlg.TopMessage]; ok {
-			item.LastMessageText = top.Message
-			if item.LastMessageText == "" && top.Media != nil {
-				item.LastMessageText = "[媒体消息]"
-			}
+			item.LastMessageText = summarizeMessage(top)
 			item.LastMessageAt = time.Unix(int64(top.Date), 0)
 		}
 		out = append(out, item)
@@ -511,6 +523,232 @@ func (c *Client) SendMessage(ctx context.Context, peer domain.PeerKey, text stri
 	}, nil
 }
 
+// EditMessage edits an existing message's text via MTProto messages.editMessage.
+func (c *Client) EditMessage(ctx context.Context, peer domain.PeerKey, msgID int64, text string) (*domain.Message, error) {
+	api, err := c.waitReady(ctx)
+	if err != nil {
+		return nil, err
+	}
+	inputPeer, err := c.toInputPeer(peer)
+	if err != nil {
+		return nil, err
+	}
+	req := &tg.MessagesEditMessageRequest{
+		Peer: inputPeer,
+		ID:   int(msgID),
+	}
+	req.SetMessage(text)
+	if _, err := api.MessagesEditMessage(ctx, req); err != nil {
+		return nil, err
+	}
+	return &domain.Message{
+		ID:       msgID,
+		Peer:     peer,
+		Outgoing: true,
+		EditDate: time.Now(),
+		Text:     text,
+		Status:   domain.StatusSent,
+	}, nil
+}
+
+// DeleteMessages deletes one or more messages in a chat or channel.
+func (c *Client) DeleteMessages(ctx context.Context, peer domain.PeerKey, msgIDs []int64, revoke bool) error {
+	api, err := c.waitReady(ctx)
+	if err != nil {
+		return err
+	}
+	ids := make([]int, 0, len(msgIDs))
+	for _, id := range msgIDs {
+		if id > 0 {
+			ids = append(ids, int(id))
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	if peer.Type == domain.PeerChannel {
+		hash := c.resolveAccessHash(peer)
+		_, err = api.ChannelsDeleteMessages(ctx, &tg.ChannelsDeleteMessagesRequest{
+			Channel: &tg.InputChannel{ChannelID: peer.ID, AccessHash: hash},
+			ID:      ids,
+		})
+		return err
+	}
+	_, err = api.MessagesDeleteMessages(ctx, &tg.MessagesDeleteMessagesRequest{
+		Revoke: revoke,
+		ID:     ids,
+	})
+	return err
+}
+
+type uploadProgressAdapter struct {
+	fn func(float64)
+}
+
+func (p uploadProgressAdapter) Chunk(_ context.Context, st uploader.ProgressState) error {
+	if p.fn != nil && st.Total > 0 {
+		p.fn(float64(st.Uploaded) / float64(st.Total))
+	}
+	return nil
+}
+
+// SendMedia uploads a local image or document using gotd's chunked uploader and sends it via messages.sendMedia.
+func (c *Client) SendMedia(ctx context.Context, peer domain.PeerKey, filePath string, caption string, replyToID int64, randomID int64, onProgress func(float64)) (*domain.Message, error) {
+	api, err := c.waitReady(ctx)
+	if err != nil {
+		return nil, err
+	}
+	inputPeer, err := c.toInputPeer(peer)
+	if err != nil {
+		return nil, err
+	}
+	stat, err := os.Stat(filePath)
+	if err != nil {
+		return nil, err
+	}
+	if randomID == 0 {
+		randomID = time.Now().UnixNano()
+	}
+
+	u := uploader.NewUploader(api).WithProgress(uploadProgressAdapter{fn: onProgress})
+	uploaded, err := u.FromPath(ctx, filePath)
+	if err != nil {
+		return nil, err
+	}
+
+	ext := strings.ToLower(filepath.Ext(filePath))
+	baseName := filepath.Base(filePath)
+	mimeType := mime.TypeByExtension(ext)
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+
+	var (
+		mediaReq  tg.InputMediaClass
+		mediaKind domain.MediaKind
+	)
+	if isImageExt(ext) {
+		mediaKind = domain.MediaPhoto
+		mediaReq = &tg.InputMediaUploadedPhoto{File: uploaded}
+	} else {
+		mediaKind = domain.MediaDocument
+		mediaReq = &tg.InputMediaUploadedDocument{
+			File:     uploaded,
+			MimeType: mimeType,
+			Attributes: []tg.DocumentAttributeClass{
+				&tg.DocumentAttributeFilename{FileName: baseName},
+			},
+		}
+	}
+
+	req := &tg.MessagesSendMediaRequest{
+		Peer:     inputPeer,
+		Media:    mediaReq,
+		Message:  caption,
+		RandomID: randomID,
+	}
+	if replyToID > 0 {
+		req.ReplyTo = &tg.InputReplyToMessage{ReplyToMsgID: int(replyToID)}
+	}
+	updates, err := api.MessagesSendMedia(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if onProgress != nil {
+		onProgress(1)
+	}
+	msgID := extractSentMessageID(updates)
+	return &domain.Message{
+		ID:         msgID,
+		Peer:       peer,
+		SenderID:   c.selfID,
+		SenderName: c.cfg.Account.DisplayName(),
+		Outgoing:   true,
+		Date:       time.Now(),
+		ReplyToID:  replyToID,
+		Text:       caption,
+		Status:     domain.StatusSent,
+		RandomID:   randomID,
+		Media: &domain.MediaAttachment{
+			Kind:      mediaKind,
+			FileKey:   fmt.Sprintf("local_%d_%s", msgID, baseName),
+			FileName:  baseName,
+			MimeType:  mimeType,
+			SizeBytes: stat.Size(),
+			LocalPath: filePath,
+			Caption:   caption,
+			Progress:  1,
+		},
+	}, nil
+}
+
+// DownloadMedia streams a photo or document from Telegram to destPath using gotd's downloader.
+func (c *Client) DownloadMedia(ctx context.Context, media domain.MediaAttachment, destPath string, onProgress func(float64)) (string, error) {
+	api, err := c.waitReady(ctx)
+	if err != nil {
+		return "", err
+	}
+	var loc tg.InputFileLocationClass
+	switch media.Kind {
+	case domain.MediaPhoto:
+		if media.FileID == 0 {
+			return "", errors.New("缺少照片定位信息")
+		}
+		loc = &tg.InputPhotoFileLocation{
+			ID:            media.FileID,
+			AccessHash:    media.AccessHash,
+			FileReference: media.FileReference,
+			ThumbSize:     media.ThumbSize,
+		}
+	default:
+		if media.FileID == 0 {
+			return "", errors.New("缺少文件定位信息")
+		}
+		loc = &tg.InputDocumentFileLocation{
+			ID:            media.FileID,
+			AccessHash:    media.AccessHash,
+			FileReference: media.FileReference,
+		}
+	}
+
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o700); err != nil {
+		return "", err
+	}
+	tmpPath := destPath + ".part"
+
+	builder := downloader.NewDownloader().Download(api, loc)
+	if media.SizeBytes > 0 {
+		builder = builder.WithSize(media.SizeBytes)
+	}
+	if onProgress != nil {
+		builder = builder.WithProgress(func(done, total int64) {
+			denom := total
+			if denom <= 0 {
+				denom = media.SizeBytes
+			}
+			if denom > 0 {
+				p := float64(done) / float64(denom)
+				if p > 1 {
+					p = 1
+				}
+				onProgress(p)
+			}
+		})
+	}
+	if _, err := builder.ToPath(ctx, tmpPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if onProgress != nil {
+		onProgress(1)
+	}
+	return destPath, nil
+}
+
 // MarkRead notifies Telegram that messages up to maxID have been read.
 func (c *Client) MarkRead(ctx context.Context, peer domain.PeerKey, maxID int64) error {
 	api, err := c.waitReady(ctx)
@@ -518,9 +756,7 @@ func (c *Client) MarkRead(ctx context.Context, peer domain.PeerKey, maxID int64)
 		return err
 	}
 	if peer.Type == domain.PeerChannel {
-		c.mu.RLock()
-		hash := c.accessHashes[peer]
-		c.mu.RUnlock()
+		hash := c.resolveAccessHash(peer)
 		_, err = api.ChannelsReadHistory(ctx, &tg.ChannelsReadHistoryRequest{
 			Channel: &tg.InputChannel{ChannelID: peer.ID, AccessHash: hash},
 			MaxID:   int(maxID),
@@ -544,11 +780,7 @@ func (c *Client) registerUpdateHandlers() {
 			peer := tgPeerToKey(msg.PeerID)
 			if !peer.IsZero() {
 				converted := c.convertMessage(peer, msg, nil)
-				c.emit(domain.Event{
-					Kind:    domain.EventNewMessage,
-					Peer:    peer,
-					Message: &converted,
-				})
+				c.emit(domain.Event{Kind: domain.EventNewMessage, Peer: peer, Message: &converted})
 			}
 		}
 		return nil
@@ -558,22 +790,69 @@ func (c *Client) registerUpdateHandlers() {
 			peer := tgPeerToKey(msg.PeerID)
 			if !peer.IsZero() {
 				converted := c.convertMessage(peer, msg, nil)
-				c.emit(domain.Event{
-					Kind:    domain.EventNewMessage,
-					Peer:    peer,
-					Message: &converted,
-				})
+				c.emit(domain.Event{Kind: domain.EventNewMessage, Peer: peer, Message: &converted})
 			}
 		}
+		return nil
+	})
+	c.dispatcher.OnEditMessage(func(_ context.Context, _ tg.Entities, u *tg.UpdateEditMessage) error {
+		if msg, ok := u.Message.(*tg.Message); ok {
+			peer := tgPeerToKey(msg.PeerID)
+			if !peer.IsZero() {
+				converted := c.convertMessage(peer, msg, nil)
+				c.emit(domain.Event{Kind: domain.EventMessageEdited, Peer: peer, Message: &converted})
+			}
+		}
+		return nil
+	})
+	c.dispatcher.OnEditChannelMessage(func(_ context.Context, _ tg.Entities, u *tg.UpdateEditChannelMessage) error {
+		if msg, ok := u.Message.(*tg.Message); ok {
+			peer := tgPeerToKey(msg.PeerID)
+			if !peer.IsZero() {
+				converted := c.convertMessage(peer, msg, nil)
+				c.emit(domain.Event{Kind: domain.EventMessageEdited, Peer: peer, Message: &converted})
+			}
+		}
+		return nil
+	})
+	c.dispatcher.OnDeleteMessages(func(_ context.Context, _ tg.Entities, u *tg.UpdateDeleteMessages) error {
+		ids := make([]int64, len(u.Messages))
+		for i, id := range u.Messages {
+			ids[i] = int64(id)
+		}
+		c.emit(domain.Event{Kind: domain.EventMessagesDeleted, MessageIDs: ids})
+		return nil
+	})
+	c.dispatcher.OnDeleteChannelMessages(func(_ context.Context, _ tg.Entities, u *tg.UpdateDeleteChannelMessages) error {
+		ids := make([]int64, len(u.Messages))
+		for i, id := range u.Messages {
+			ids[i] = int64(id)
+		}
+		c.emit(domain.Event{
+			Kind:       domain.EventMessagesDeleted,
+			Peer:       domain.PeerKey{Type: domain.PeerChannel, ID: u.ChannelID},
+			MessageIDs: ids,
+		})
+		return nil
+	})
+	c.dispatcher.OnReadHistoryOutbox(func(_ context.Context, _ tg.Entities, u *tg.UpdateReadHistoryOutbox) error {
+		peer := tgPeerToKey(u.Peer)
+		if !peer.IsZero() {
+			c.emit(domain.Event{Kind: domain.EventOutboxRead, Peer: peer, MaxReadID: int64(u.MaxID)})
+		}
+		return nil
+	})
+	c.dispatcher.OnReadChannelOutbox(func(_ context.Context, _ tg.Entities, u *tg.UpdateReadChannelOutbox) error {
+		c.emit(domain.Event{
+			Kind:      domain.EventOutboxRead,
+			Peer:      domain.PeerKey{Type: domain.PeerChannel, ID: u.ChannelID},
+			MaxReadID: int64(u.MaxID),
+		})
 		return nil
 	})
 }
 
 func (c *Client) convertMessage(peer domain.PeerKey, msg *tg.Message, names map[int64]string) domain.Message {
-	text := msg.Message
-	if text == "" && msg.Media != nil {
-		text = "[媒体消息]"
-	}
 	senderName := ""
 	var senderID int64
 	if msg.FromID != nil {
@@ -596,6 +875,21 @@ func (c *Client) convertMessage(peer domain.PeerKey, msg *tg.Message, names map[
 	if r, ok := msg.ReplyTo.(*tg.MessageReplyHeader); ok {
 		replyID = int64(r.ReplyToMsgID)
 	}
+	var editDate time.Time
+	if msg.EditDate > 0 {
+		editDate = time.Unix(int64(msg.EditDate), 0)
+	}
+	media := convertMedia(msg.Media, msg.Message)
+	if media != nil && c.cfg.Cache != nil && media.FileKey != "" {
+		if localPath, ok := c.cfg.Cache.LookupMedia(media.FileKey); ok {
+			media.LocalPath = localPath
+			media.Progress = 1
+		}
+	}
+	text := msg.Message
+	if text == "" && media == nil && msg.Media != nil {
+		text = "[媒体消息]"
+	}
 	return domain.Message{
 		ID:         int64(msg.ID),
 		Peer:       peer,
@@ -603,9 +897,165 @@ func (c *Client) convertMessage(peer domain.PeerKey, msg *tg.Message, names map[
 		SenderName: senderName,
 		Outgoing:   msg.Out,
 		Date:       time.Unix(int64(msg.Date), 0),
+		EditDate:   editDate,
 		ReplyToID:  replyID,
 		Text:       text,
+		Entities:   convertEntities(msg.Entities),
+		Media:      media,
 		Status:     domain.StatusSent,
+	}
+}
+
+func convertEntities(raw []tg.MessageEntityClass) []domain.TextEntity {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]domain.TextEntity, 0, len(raw))
+	for _, e := range raw {
+		switch v := e.(type) {
+		case *tg.MessageEntityBold:
+			out = append(out, domain.TextEntity{Type: domain.EntityBold, Offset: v.Offset, Length: v.Length})
+		case *tg.MessageEntityItalic:
+			out = append(out, domain.TextEntity{Type: domain.EntityItalic, Offset: v.Offset, Length: v.Length})
+		case *tg.MessageEntityStrike:
+			out = append(out, domain.TextEntity{Type: domain.EntityStrike, Offset: v.Offset, Length: v.Length})
+		case *tg.MessageEntityCode:
+			out = append(out, domain.TextEntity{Type: domain.EntityCode, Offset: v.Offset, Length: v.Length})
+		case *tg.MessageEntityPre:
+			out = append(out, domain.TextEntity{Type: domain.EntityPre, Offset: v.Offset, Length: v.Length, Language: v.Language})
+		case *tg.MessageEntityURL:
+			out = append(out, domain.TextEntity{Type: domain.EntityURL, Offset: v.Offset, Length: v.Length})
+		case *tg.MessageEntityTextURL:
+			out = append(out, domain.TextEntity{Type: domain.EntityURL, Offset: v.Offset, Length: v.Length, URL: v.URL})
+		case *tg.MessageEntityMention:
+			out = append(out, domain.TextEntity{Type: domain.EntityMention, Offset: v.Offset, Length: v.Length})
+		case *tg.MessageEntitySpoiler:
+			out = append(out, domain.TextEntity{Type: domain.EntitySpoiler, Offset: v.Offset, Length: v.Length})
+		case *tg.MessageEntityBlockquote:
+			out = append(out, domain.TextEntity{Type: domain.EntityQuote, Offset: v.Offset, Length: v.Length})
+		}
+	}
+	return out
+}
+
+func convertMedia(m tg.MessageMediaClass, caption string) *domain.MediaAttachment {
+	if m == nil {
+		return nil
+	}
+	switch v := m.(type) {
+	case *tg.MessageMediaPhoto:
+		photo, ok := v.Photo.(*tg.Photo)
+		if !ok {
+			return nil
+		}
+		var (
+			bestType string
+			bestW    int
+			bestH    int
+			bestSize int64
+		)
+		for _, sz := range photo.Sizes {
+			switch s := sz.(type) {
+			case *tg.PhotoSize:
+				if s.W*s.H >= bestW*bestH {
+					bestType, bestW, bestH, bestSize = s.Type, s.W, s.H, int64(s.Size)
+				}
+			case *tg.PhotoSizeProgressive:
+				if s.W*s.H >= bestW*bestH {
+					bestType, bestW, bestH = s.Type, s.W, s.H
+					if len(s.Sizes) > 0 {
+						bestSize = int64(s.Sizes[len(s.Sizes)-1])
+					}
+				}
+			}
+		}
+		return &domain.MediaAttachment{
+			Kind:          domain.MediaPhoto,
+			FileKey:       fmt.Sprintf("photo_%d_%s", photo.ID, bestType),
+			FileID:        photo.ID,
+			AccessHash:    photo.AccessHash,
+			FileReference: append([]byte(nil), photo.FileReference...),
+			ThumbSize:     bestType,
+			DCID:          photo.DCID,
+			FileName:      fmt.Sprintf("photo_%d.jpg", photo.ID),
+			MimeType:      "image/jpeg",
+			SizeBytes:     bestSize,
+			Width:         bestW,
+			Height:        bestH,
+			Caption:       caption,
+		}
+
+	case *tg.MessageMediaDocument:
+		doc, ok := v.Document.(*tg.Document)
+		if !ok {
+			return nil
+		}
+		kind := domain.MediaDocument
+		fileName := fmt.Sprintf("file_%d", doc.ID)
+		var width, height int
+		for _, attr := range doc.Attributes {
+			switch a := attr.(type) {
+			case *tg.DocumentAttributeFilename:
+				if a.FileName != "" {
+					fileName = a.FileName
+				}
+			case *tg.DocumentAttributeImageSize:
+				width, height = a.W, a.H
+			case *tg.DocumentAttributeVideo:
+				kind = domain.MediaVideo
+				width, height = a.W, a.H
+			case *tg.DocumentAttributeAudio:
+				if a.Voice {
+					kind = domain.MediaVoice
+				}
+			case *tg.DocumentAttributeSticker:
+				kind = domain.MediaSticker
+			}
+		}
+		if kind == domain.MediaDocument && strings.HasPrefix(doc.MimeType, "image/") {
+			kind = domain.MediaPhoto
+		}
+		return &domain.MediaAttachment{
+			Kind:          kind,
+			FileKey:       fmt.Sprintf("doc_%d", doc.ID),
+			FileID:        doc.ID,
+			AccessHash:    doc.AccessHash,
+			FileReference: append([]byte(nil), doc.FileReference...),
+			DCID:          doc.DCID,
+			FileName:      fileName,
+			MimeType:      doc.MimeType,
+			SizeBytes:     doc.Size,
+			Width:         width,
+			Height:        height,
+			Caption:       caption,
+		}
+	}
+	return nil
+}
+
+func summarizeMessage(msg *tg.Message) string {
+	if msg.Message != "" {
+		return msg.Message
+	}
+	switch msg.Media.(type) {
+	case *tg.MessageMediaPhoto:
+		return "[图片]"
+	case *tg.MessageMediaDocument:
+		return "[文件]"
+	default:
+		if msg.Media != nil {
+			return "[媒体消息]"
+		}
+		return ""
+	}
+}
+
+func isImageExt(ext string) bool {
+	switch ext {
+	case ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -620,10 +1070,18 @@ func (c *Client) rememberPeer(key domain.PeerKey, accessHash int64, title string
 	}
 }
 
-func (c *Client) toInputPeer(peer domain.PeerKey) (tg.InputPeerClass, error) {
+func (c *Client) resolveAccessHash(peer domain.PeerKey) int64 {
 	c.mu.RLock()
 	hash := c.accessHashes[peer]
 	c.mu.RUnlock()
+	if hash == 0 && c.cfg.Cache != nil {
+		hash = c.cfg.Cache.PeerAccessHash(peer)
+	}
+	return hash
+}
+
+func (c *Client) toInputPeer(peer domain.PeerKey) (tg.InputPeerClass, error) {
+	hash := c.resolveAccessHash(peer)
 	switch peer.Type {
 	case domain.PeerUser:
 		return &tg.InputPeerUser{UserID: peer.ID, AccessHash: hash}, nil
