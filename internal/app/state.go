@@ -45,35 +45,45 @@ type RootState struct {
 	ActiveAccountID *ui.Signal[domain.AccountID]
 
 	// Active account view signals (hydrated immediately from local cache on switch).
-	Connection       *ui.Signal[domain.ConnectionState]
-	StatusBanner     *ui.Signal[string]
-	Dialogs          *ui.Signal[[]domain.Dialog]
-	ActivePeer       *ui.Signal[domain.PeerKey]
-	Messages         *ui.Signal[[]domain.Message]
-	SearchQuery      *ui.Signal[string]
-	FolderIndex      *ui.Signal[int]
-	Draft            *ui.Signal[string]
-	ReplyToID        *ui.Signal[int64]
-	ReplyPreview     *ui.Signal[string]
-	EditingMsgID     *ui.Signal[int64]
-	EditingPreview   *ui.Signal[string]
-	PendingFilePath  *ui.Signal[string]
-	PendingFileName  *ui.Signal[string]
-	PendingFileIsImg *ui.Signal[bool]
-	DragFileOver     *ui.Signal[bool]
+	Connection         *ui.Signal[domain.ConnectionState]
+	StatusBanner       *ui.Signal[string]
+	Dialogs            *ui.Signal[[]domain.Dialog]
+	ActivePeer         *ui.Signal[domain.PeerKey]
+	Messages           *ui.Signal[[]domain.Message]
+	SearchQuery        *ui.Signal[string]
+	FolderIndex        *ui.Signal[int]
+	Draft              *ui.Signal[string]
+	ReplyToID          *ui.Signal[int64]
+	ReplyPreview       *ui.Signal[string]
+	EditingMsgID       *ui.Signal[int64]
+	EditingPreview     *ui.Signal[string]
+	PendingFilePath    *ui.Signal[string]
+	PendingFileName    *ui.Signal[string]
+	PendingFileIsImg   *ui.Signal[bool]
+	PendingFileIsVideo *ui.Signal[bool]
+	PendingFileThumb   *ui.Signal[string]
+	DragFileOver       *ui.Signal[bool]
 
 	// Overlays & workspace chrome.
-	ShowInfoDrawer  *ui.Signal[bool]
-	ShowChatSearch  *ui.Signal[bool]
-	ChatSearchQuery *ui.Signal[string]
-	LightboxOpen    *ui.Signal[bool]
-	LightboxPath    *ui.Signal[string]
-	LightboxCaption *ui.Signal[string]
-	ShowSettings    *ui.Signal[bool]
-	ShowAddAccount  *ui.Signal[bool]
-	DarkMode        *ui.Signal[bool]
-	SplitSize       *ui.Signal[float32]
-	WindowMaximized *ui.Signal[bool]
+	ShowInfoDrawer      *ui.Signal[bool]
+	ShowChatSearch      *ui.Signal[bool]
+	ChatSearchQuery     *ui.Signal[string]
+	LightboxOpen        *ui.Signal[bool]
+	LightboxKind        *ui.Signal[domain.MediaKind]
+	LightboxPath        *ui.Signal[string]
+	LightboxThumbPath   *ui.Signal[string]
+	LightboxTitle       *ui.Signal[string]
+	LightboxCaption     *ui.Signal[string]
+	LightboxMsgKey      *ui.Signal[int64]
+	LightboxDownloading *ui.Signal[bool]
+	LightboxProgress    *ui.Signal[float64]
+	LightboxError       *ui.Signal[string]
+	LightboxDuration    *ui.Signal[float64]
+	ShowSettings        *ui.Signal[bool]
+	ShowAddAccount      *ui.Signal[bool]
+	DarkMode            *ui.Signal[bool]
+	SplitSize           *ui.Signal[float32]
+	WindowMaximized     *ui.Signal[bool]
 
 	// Auth modal / first-login state.
 	AuthStep         *ui.Signal[domain.AuthStep]
@@ -104,34 +114,44 @@ func NewRootState() *RootState {
 		Accounts:        ui.NewSignalFunc([]domain.AccountProfile(nil), nil),
 		ActiveAccountID: ui.NewSignal(domain.AccountID("")),
 
-		Connection:       ui.NewSignal(domain.ConnDisconnected),
-		StatusBanner:     ui.NewSignal(""),
-		Dialogs:          ui.NewSignalFunc([]domain.Dialog(nil), nil),
-		ActivePeer:       ui.NewSignal(domain.PeerKey{}),
-		Messages:         ui.NewSignalFunc([]domain.Message(nil), nil),
-		SearchQuery:      ui.NewSignal(""),
-		FolderIndex:      ui.NewSignal(0),
-		Draft:            ui.NewSignal(""),
-		ReplyToID:        ui.NewSignal(int64(0)),
-		ReplyPreview:     ui.NewSignal(""),
-		EditingMsgID:     ui.NewSignal(int64(0)),
-		EditingPreview:   ui.NewSignal(""),
-		PendingFilePath:  ui.NewSignal(""),
-		PendingFileName:  ui.NewSignal(""),
-		PendingFileIsImg: ui.NewSignal(false),
-		DragFileOver:     ui.NewSignal(false),
+		Connection:         ui.NewSignal(domain.ConnDisconnected),
+		StatusBanner:       ui.NewSignal(""),
+		Dialogs:            ui.NewSignalFunc([]domain.Dialog(nil), nil),
+		ActivePeer:         ui.NewSignal(domain.PeerKey{}),
+		Messages:           ui.NewSignalFunc([]domain.Message(nil), nil),
+		SearchQuery:        ui.NewSignal(""),
+		FolderIndex:        ui.NewSignal(0),
+		Draft:              ui.NewSignal(""),
+		ReplyToID:          ui.NewSignal(int64(0)),
+		ReplyPreview:       ui.NewSignal(""),
+		EditingMsgID:       ui.NewSignal(int64(0)),
+		EditingPreview:     ui.NewSignal(""),
+		PendingFilePath:    ui.NewSignal(""),
+		PendingFileName:    ui.NewSignal(""),
+		PendingFileIsImg:   ui.NewSignal(false),
+		PendingFileIsVideo: ui.NewSignal(false),
+		PendingFileThumb:   ui.NewSignal(""),
+		DragFileOver:       ui.NewSignal(false),
 
-		ShowInfoDrawer:  ui.NewSignal(false),
-		ShowChatSearch:  ui.NewSignal(false),
-		ChatSearchQuery: ui.NewSignal(""),
-		LightboxOpen:    ui.NewSignal(false),
-		LightboxPath:    ui.NewSignal(""),
-		LightboxCaption: ui.NewSignal(""),
-		ShowSettings:    ui.NewSignal(false),
-		ShowAddAccount:  ui.NewSignal(false),
-		DarkMode:        ui.NewSignal(false),
-		SplitSize:       ui.NewSignal(float32(310)),
-		WindowMaximized: ui.NewSignal(false),
+		ShowInfoDrawer:      ui.NewSignal(false),
+		ShowChatSearch:      ui.NewSignal(false),
+		ChatSearchQuery:     ui.NewSignal(""),
+		LightboxOpen:        ui.NewSignal(false),
+		LightboxKind:        ui.NewSignal(domain.MediaPhoto),
+		LightboxPath:        ui.NewSignal(""),
+		LightboxThumbPath:   ui.NewSignal(""),
+		LightboxTitle:       ui.NewSignal(""),
+		LightboxCaption:     ui.NewSignal(""),
+		LightboxMsgKey:      ui.NewSignal(int64(0)),
+		LightboxDownloading: ui.NewSignal(false),
+		LightboxProgress:    ui.NewSignal(0.0),
+		LightboxError:       ui.NewSignal(""),
+		LightboxDuration:    ui.NewSignal(0.0),
+		ShowSettings:        ui.NewSignal(false),
+		ShowAddAccount:      ui.NewSignal(false),
+		DarkMode:            ui.NewSignal(false),
+		SplitSize:           ui.NewSignal(float32(310)),
+		WindowMaximized:     ui.NewSignal(false),
 
 		AuthStep:         ui.NewSignal(domain.AuthStepPhone),
 		AuthPhone:        ui.NewSignal(""),

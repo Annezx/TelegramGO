@@ -336,3 +336,83 @@ func TestMilestone3EditDeleteMediaAndFTSSearch(t *testing.T) {
 		return false
 	}, "uploaded photo attachment confirmed")
 }
+
+func TestImageAndVideoPreviewPrefetchLightboxAndGallery(t *testing.T) {
+	reg, err := storage.OpenRegistry(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenRegistry: %v", err)
+	}
+	disp := newQueueDispatcher()
+
+	mgr, err := app.NewAccountManager(app.ManagerOptions{
+		Registry:        reg,
+		Factory:         mock.NewFactory(mock.WithSyncDelay(5*time.Millisecond), mock.WithAutoReply(false)),
+		Dispatcher:      disp,
+		DisconnectGrace: 10 * time.Millisecond,
+		SeedAccounts:    mock.SeedAccounts(),
+		MockMode:        true,
+	})
+	if err != nil {
+		t.Fatalf("NewAccountManager: %v", err)
+	}
+	defer mgr.Close()
+
+	mgr.Start()
+
+	// Wait for both photo (104) full image and video (105) poster thumbnail to auto-prefetch.
+	var videoMsg domain.Message
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		var photoReady, videoThumbReady bool
+		for _, m := range mgr.State.Messages.Peek() {
+			if m.ID == 104 && m.Media != nil && m.Media.LocalPath != "" {
+				photoReady = true
+			}
+			if m.ID == 105 && m.Media != nil && m.Media.ThumbLocalPath != "" {
+				videoThumbReady = true
+				videoMsg = m
+			}
+		}
+		return photoReady && videoThumbReady
+	}, "photo image and video poster thumbnail auto-prefetched")
+
+	if info, err := os.Stat(videoMsg.Media.ThumbLocalPath); err != nil || info.Size() == 0 {
+		t.Fatalf("expected non-empty video poster thumbnail at %s, err=%v", videoMsg.Media.ThumbLocalPath, err)
+	}
+
+	// Open video lightbox before video file is cached: should auto-download and populate LightboxPath.
+	mgr.OpenMediaLightbox(videoMsg)
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		return mgr.State.LightboxOpen.Peek() &&
+			mgr.State.LightboxKind.Peek() == domain.MediaVideo &&
+			!mgr.State.LightboxDownloading.Peek() &&
+			mgr.State.LightboxPath.Peek() != ""
+	}, "video lightbox auto-downloaded video file")
+
+	videoPath := mgr.State.LightboxPath.Peek()
+	if info, err := os.Stat(videoPath); err != nil || info.Size() == 0 {
+		t.Fatalf("expected downloaded video file at %s, err=%v", videoPath, err)
+	}
+
+	// Navigate previous in gallery -> switches to photo 104.
+	mgr.NavigateLightbox(-1)
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		return mgr.State.LightboxKind.Peek() == domain.MediaPhoto &&
+			mgr.State.LightboxMsgKey.Peek() == 104
+	}, "navigate lightbox to previous photo")
+
+	// Navigate next -> switches back to video 105.
+	mgr.NavigateLightbox(1)
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		return mgr.State.LightboxKind.Peek() == domain.MediaVideo &&
+			mgr.State.LightboxMsgKey.Peek() == 105
+	}, "navigate lightbox back to video")
+
+	mgr.CloseLightbox()
+	disp.Drain()
+
+	// Stage the downloaded animated GIF video in composer and verify async first-frame thumbnail extraction.
+	mgr.AttachFile(videoPath)
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		return mgr.State.PendingFileIsVideo.Peek() && mgr.State.PendingFileThumb.Peek() != ""
+	}, "staged video thumbnail extracted asynchronously")
+}

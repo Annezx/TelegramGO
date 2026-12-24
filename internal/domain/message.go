@@ -51,23 +51,38 @@ const (
 
 // MediaAttachment stores metadata, MTProto download locators, and local cache state.
 type MediaAttachment struct {
-	Kind          MediaKind `json:"kind"`
-	FileKey       string    `json:"file_key,omitempty"`
-	FileID        int64     `json:"file_id,omitempty"`
-	AccessHash    int64     `json:"access_hash,omitempty"`
-	FileReference []byte    `json:"file_reference,omitempty"`
-	ThumbSize     string    `json:"thumb_size,omitempty"`
-	DCID          int       `json:"dc_id,omitempty"`
-	FileName      string    `json:"file_name,omitempty"`
-	MimeType      string    `json:"mime_type,omitempty"`
-	SizeBytes     int64     `json:"size_bytes,omitempty"`
-	Width         int       `json:"width,omitempty"`
-	Height        int       `json:"height,omitempty"`
-	LocalPath     string    `json:"local_path,omitempty"`
-	Caption       string    `json:"caption,omitempty"`
-	Progress      float64   `json:"progress,omitempty"`
-	Downloading   bool      `json:"-"`
-	Error         string    `json:"-"`
+	Kind           MediaKind `json:"kind"`
+	IsDocument     bool      `json:"is_document,omitempty"`
+	Animated       bool      `json:"animated,omitempty"`
+	FileKey        string    `json:"file_key,omitempty"`
+	FileID         int64     `json:"file_id,omitempty"`
+	AccessHash     int64     `json:"access_hash,omitempty"`
+	FileReference  []byte    `json:"file_reference,omitempty"`
+	ThumbSize      string    `json:"thumb_size,omitempty"`
+	ThumbFileKey   string    `json:"thumb_file_key,omitempty"`
+	ThumbLocalPath string    `json:"thumb_local_path,omitempty"`
+	DCID           int       `json:"dc_id,omitempty"`
+	FileName       string    `json:"file_name,omitempty"`
+	MimeType       string    `json:"mime_type,omitempty"`
+	SizeBytes      int64     `json:"size_bytes,omitempty"`
+	Width          int       `json:"width,omitempty"`
+	Height         int       `json:"height,omitempty"`
+	Duration       float64   `json:"duration,omitempty"`
+	LocalPath      string    `json:"local_path,omitempty"`
+	Caption        string    `json:"caption,omitempty"`
+	Progress       float64   `json:"progress,omitempty"`
+	Downloading    bool      `json:"-"`
+	Error          string    `json:"-"`
+}
+
+// IsPreviewableImage reports whether the attachment can be rendered as an image preview.
+func (a MediaAttachment) IsPreviewableImage() bool {
+	return a.Kind == MediaPhoto
+}
+
+// IsPreviewableVideo reports whether the attachment can be rendered as a video/animated preview.
+func (a MediaAttachment) IsPreviewableVideo() bool {
+	return a.Kind == MediaVideo
 }
 
 // Message represents a single chat message.

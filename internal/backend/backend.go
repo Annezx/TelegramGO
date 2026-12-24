@@ -53,6 +53,9 @@ type Backend interface {
 	// DownloadMedia downloads a message media attachment to destPath, reporting progress in [0, 1].
 	DownloadMedia(ctx context.Context, media domain.MediaAttachment, destPath string, onProgress func(float64)) (string, error)
 
+	// DownloadThumbnail downloads a lightweight preview thumbnail (e.g., video poster frame) to destPath.
+	DownloadThumbnail(ctx context.Context, media domain.MediaAttachment, destPath string) (string, error)
+
 	// MarkRead marks messages up to maxID as read in the given peer.
 	MarkRead(ctx context.Context, peer domain.PeerKey, maxID int64) error
 }

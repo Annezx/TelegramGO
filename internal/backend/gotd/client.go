@@ -624,14 +624,41 @@ func (c *Client) SendMedia(ctx context.Context, peer domain.PeerKey, filePath st
 	}
 
 	var (
-		mediaReq  tg.InputMediaClass
-		mediaKind domain.MediaKind
+		mediaReq   tg.InputMediaClass
+		mediaKind  domain.MediaKind
+		isDoc      bool
+		isAnimated bool
 	)
-	if isImageExt(ext) {
+	switch {
+	case isStaticImageExt(ext):
 		mediaKind = domain.MediaPhoto
 		mediaReq = &tg.InputMediaUploadedPhoto{File: uploaded}
-	} else {
+	case ext == ".gif":
+		mediaKind = domain.MediaVideo
+		isDoc = true
+		isAnimated = true
+		mediaReq = &tg.InputMediaUploadedDocument{
+			File:     uploaded,
+			MimeType: "image/gif",
+			Attributes: []tg.DocumentAttributeClass{
+				&tg.DocumentAttributeFilename{FileName: baseName},
+				&tg.DocumentAttributeAnimated{},
+			},
+		}
+	case isVideoExt(ext):
+		mediaKind = domain.MediaVideo
+		isDoc = true
+		mediaReq = &tg.InputMediaUploadedDocument{
+			File:     uploaded,
+			MimeType: mimeType,
+			Attributes: []tg.DocumentAttributeClass{
+				&tg.DocumentAttributeFilename{FileName: baseName},
+				&tg.DocumentAttributeVideo{SupportsStreaming: true},
+			},
+		}
+	default:
 		mediaKind = domain.MediaDocument
+		isDoc = true
 		mediaReq = &tg.InputMediaUploadedDocument{
 			File:     uploaded,
 			MimeType: mimeType,
@@ -670,27 +697,28 @@ func (c *Client) SendMedia(ctx context.Context, peer domain.PeerKey, filePath st
 		Status:     domain.StatusSent,
 		RandomID:   randomID,
 		Media: &domain.MediaAttachment{
-			Kind:      mediaKind,
-			FileKey:   fmt.Sprintf("local_%d_%s", msgID, baseName),
-			FileName:  baseName,
-			MimeType:  mimeType,
-			SizeBytes: stat.Size(),
-			LocalPath: filePath,
-			Caption:   caption,
-			Progress:  1,
+			Kind:       mediaKind,
+			IsDocument: isDoc,
+			Animated:   isAnimated,
+			FileKey:    fmt.Sprintf("local_%d_%s", msgID, baseName),
+			FileName:   baseName,
+			MimeType:   mimeType,
+			SizeBytes:  stat.Size(),
+			LocalPath:  filePath,
+			Caption:    caption,
+			Progress:   1,
 		},
 	}, nil
 }
 
-// DownloadMedia streams a photo or document from Telegram to destPath using gotd's downloader.
+// DownloadMedia streams a photo, video, or document from Telegram to destPath using gotd's downloader.
 func (c *Client) DownloadMedia(ctx context.Context, media domain.MediaAttachment, destPath string, onProgress func(float64)) (string, error) {
 	api, err := c.waitReady(ctx)
 	if err != nil {
 		return "", err
 	}
 	var loc tg.InputFileLocationClass
-	switch media.Kind {
-	case domain.MediaPhoto:
+	if media.Kind == domain.MediaPhoto && !media.IsDocument {
 		if media.FileID == 0 {
 			return "", errors.New("缺少照片定位信息")
 		}
@@ -700,7 +728,7 @@ func (c *Client) DownloadMedia(ctx context.Context, media domain.MediaAttachment
 			FileReference: media.FileReference,
 			ThumbSize:     media.ThumbSize,
 		}
-	default:
+	} else {
 		if media.FileID == 0 {
 			return "", errors.New("缺少文件定位信息")
 		}
@@ -745,6 +773,47 @@ func (c *Client) DownloadMedia(ctx context.Context, media domain.MediaAttachment
 	}
 	if onProgress != nil {
 		onProgress(1)
+	}
+	return destPath, nil
+}
+
+// DownloadThumbnail downloads a lightweight preview frame (e.g., video poster thumbnail) from Telegram.
+func (c *Client) DownloadThumbnail(ctx context.Context, media domain.MediaAttachment, destPath string) (string, error) {
+	if media.ThumbSize == "" || media.FileID == 0 {
+		return "", errors.New("缺少缩略图定位信息")
+	}
+	api, err := c.waitReady(ctx)
+	if err != nil {
+		return "", err
+	}
+	var loc tg.InputFileLocationClass
+	if media.IsDocument || media.Kind != domain.MediaPhoto {
+		loc = &tg.InputDocumentFileLocation{
+			ID:            media.FileID,
+			AccessHash:    media.AccessHash,
+			FileReference: media.FileReference,
+			ThumbSize:     media.ThumbSize,
+		}
+	} else {
+		loc = &tg.InputPhotoFileLocation{
+			ID:            media.FileID,
+			AccessHash:    media.AccessHash,
+			FileReference: media.FileReference,
+			ThumbSize:     media.ThumbSize,
+		}
+	}
+
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o700); err != nil {
+		return "", err
+	}
+	tmpPath := destPath + ".part"
+	if _, err := downloader.NewDownloader().Download(api, loc).ToPath(ctx, tmpPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
 	}
 	return destPath, nil
 }
@@ -879,11 +948,24 @@ func (c *Client) convertMessage(peer domain.PeerKey, msg *tg.Message, names map[
 	if msg.EditDate > 0 {
 		editDate = time.Unix(int64(msg.EditDate), 0)
 	}
-	media := convertMedia(msg.Media, msg.Message)
-	if media != nil && c.cfg.Cache != nil && media.FileKey != "" {
-		if localPath, ok := c.cfg.Cache.LookupMedia(media.FileKey); ok {
-			media.LocalPath = localPath
-			media.Progress = 1
+	media, inlineThumb := convertMedia(msg.Media, msg.Message)
+	if media != nil && c.cfg.Cache != nil {
+		if media.FileKey != "" {
+			if localPath, ok := c.cfg.Cache.LookupMedia(media.FileKey); ok {
+				media.LocalPath = localPath
+				media.Progress = 1
+			}
+		}
+		if media.ThumbFileKey != "" {
+			if thumbPath, ok := c.cfg.Cache.LookupMedia(media.ThumbFileKey); ok {
+				media.ThumbLocalPath = thumbPath
+			} else if len(inlineThumb) > 0 {
+				thumbDest := filepath.Join(c.cfg.Cache.MediaDir(), media.ThumbFileKey+".jpg")
+				if err := os.WriteFile(thumbDest, inlineThumb, 0o600); err == nil {
+					_ = c.cfg.Cache.PutMedia(media.ThumbFileKey, thumbDest, "image/jpeg", int64(len(inlineThumb)))
+					media.ThumbLocalPath = thumbDest
+				}
+			}
 		}
 	}
 	text := msg.Message
@@ -938,21 +1020,22 @@ func convertEntities(raw []tg.MessageEntityClass) []domain.TextEntity {
 	return out
 }
 
-func convertMedia(m tg.MessageMediaClass, caption string) *domain.MediaAttachment {
+func convertMedia(m tg.MessageMediaClass, caption string) (*domain.MediaAttachment, []byte) {
 	if m == nil {
-		return nil
+		return nil, nil
 	}
 	switch v := m.(type) {
 	case *tg.MessageMediaPhoto:
 		photo, ok := v.Photo.(*tg.Photo)
 		if !ok {
-			return nil
+			return nil, nil
 		}
 		var (
-			bestType string
-			bestW    int
-			bestH    int
-			bestSize int64
+			bestType    string
+			bestW       int
+			bestH       int
+			bestSize    int64
+			inlineThumb []byte
 		)
 		for _, sz := range photo.Sizes {
 			switch s := sz.(type) {
@@ -967,6 +1050,10 @@ func convertMedia(m tg.MessageMediaClass, caption string) *domain.MediaAttachmen
 						bestSize = int64(s.Sizes[len(s.Sizes)-1])
 					}
 				}
+			case *tg.PhotoCachedSize:
+				if len(s.Bytes) > len(inlineThumb) {
+					inlineThumb = append([]byte(nil), s.Bytes...)
+				}
 			}
 		}
 		return &domain.MediaAttachment{
@@ -976,6 +1063,7 @@ func convertMedia(m tg.MessageMediaClass, caption string) *domain.MediaAttachmen
 			AccessHash:    photo.AccessHash,
 			FileReference: append([]byte(nil), photo.FileReference...),
 			ThumbSize:     bestType,
+			ThumbFileKey:  fmt.Sprintf("photo_thumb_%d", photo.ID),
 			DCID:          photo.DCID,
 			FileName:      fmt.Sprintf("photo_%d.jpg", photo.ID),
 			MimeType:      "image/jpeg",
@@ -983,16 +1071,20 @@ func convertMedia(m tg.MessageMediaClass, caption string) *domain.MediaAttachmen
 			Width:         bestW,
 			Height:        bestH,
 			Caption:       caption,
-		}
+		}, inlineThumb
 
 	case *tg.MessageMediaDocument:
 		doc, ok := v.Document.(*tg.Document)
 		if !ok {
-			return nil
+			return nil, nil
 		}
 		kind := domain.MediaDocument
 		fileName := fmt.Sprintf("file_%d", doc.ID)
-		var width, height int
+		var (
+			width, height int
+			duration      float64
+			animated      bool
+		)
 		for _, attr := range doc.Attributes {
 			switch a := attr.(type) {
 			case *tg.DocumentAttributeFilename:
@@ -1004,55 +1096,124 @@ func convertMedia(m tg.MessageMediaClass, caption string) *domain.MediaAttachmen
 			case *tg.DocumentAttributeVideo:
 				kind = domain.MediaVideo
 				width, height = a.W, a.H
+				duration = a.Duration
+			case *tg.DocumentAttributeAnimated:
+				animated = true
 			case *tg.DocumentAttributeAudio:
 				if a.Voice {
 					kind = domain.MediaVoice
 				}
+				duration = float64(a.Duration)
 			case *tg.DocumentAttributeSticker:
 				kind = domain.MediaSticker
 			}
 		}
-		if kind == domain.MediaDocument && strings.HasPrefix(doc.MimeType, "image/") {
-			kind = domain.MediaPhoto
+		if kind == domain.MediaDocument {
+			switch {
+			case strings.HasPrefix(doc.MimeType, "video/") || animated:
+				kind = domain.MediaVideo
+			case strings.HasPrefix(doc.MimeType, "image/"):
+				kind = domain.MediaPhoto
+			}
 		}
+		if fileName == fmt.Sprintf("file_%d", doc.ID) {
+			if exts, err := mime.ExtensionsByType(doc.MimeType); err == nil && len(exts) > 0 {
+				fileName += exts[0]
+			} else if kind == domain.MediaVideo {
+				fileName += ".mp4"
+			}
+		}
+
+		// Pick best downloadable poster thumbnail (or inline PhotoCachedSize) for video/document previews.
+		var (
+			thumbType   string
+			thumbArea   int
+			inlineThumb []byte
+		)
+		for _, sz := range doc.Thumbs {
+			switch s := sz.(type) {
+			case *tg.PhotoSize:
+				if s.W*s.H >= thumbArea {
+					thumbType, thumbArea = s.Type, s.W*s.H
+				}
+			case *tg.PhotoSizeProgressive:
+				if s.W*s.H >= thumbArea {
+					thumbType, thumbArea = s.Type, s.W*s.H
+				}
+			case *tg.PhotoCachedSize:
+				if len(s.Bytes) > len(inlineThumb) {
+					inlineThumb = append([]byte(nil), s.Bytes...)
+				}
+			}
+		}
+		thumbFileKey := ""
+		if thumbType != "" {
+			thumbFileKey = fmt.Sprintf("doc_thumb_%d_%s", doc.ID, thumbType)
+		} else if len(inlineThumb) > 0 {
+			thumbFileKey = fmt.Sprintf("doc_thumb_%d_cached", doc.ID)
+		}
+
 		return &domain.MediaAttachment{
 			Kind:          kind,
+			IsDocument:    true,
+			Animated:      animated,
 			FileKey:       fmt.Sprintf("doc_%d", doc.ID),
 			FileID:        doc.ID,
 			AccessHash:    doc.AccessHash,
 			FileReference: append([]byte(nil), doc.FileReference...),
+			ThumbSize:     thumbType,
+			ThumbFileKey:  thumbFileKey,
 			DCID:          doc.DCID,
 			FileName:      fileName,
 			MimeType:      doc.MimeType,
 			SizeBytes:     doc.Size,
 			Width:         width,
 			Height:        height,
+			Duration:      duration,
 			Caption:       caption,
-		}
+		}, inlineThumb
 	}
-	return nil
+	return nil, nil
 }
 
 func summarizeMessage(msg *tg.Message) string {
 	if msg.Message != "" {
 		return msg.Message
 	}
-	switch msg.Media.(type) {
-	case *tg.MessageMediaPhoto:
-		return "[图片]"
-	case *tg.MessageMediaDocument:
-		return "[文件]"
-	default:
-		if msg.Media != nil {
-			return "[媒体消息]"
+	if media, _ := convertMedia(msg.Media, ""); media != nil {
+		switch {
+		case media.Kind == domain.MediaPhoto:
+			return "[图片]"
+		case media.Kind == domain.MediaVideo && media.Animated:
+			return "[GIF]"
+		case media.Kind == domain.MediaVideo:
+			return "[视频]"
+		case media.Kind == domain.MediaVoice:
+			return "[语音]"
+		case media.Kind == domain.MediaSticker:
+			return "[贴纸]"
+		default:
+			return "[文件] " + media.FileName
 		}
-		return ""
+	}
+	if msg.Media != nil {
+		return "[媒体消息]"
+	}
+	return ""
+}
+
+func isStaticImageExt(ext string) bool {
+	switch ext {
+	case ".png", ".jpg", ".jpeg", ".webp", ".bmp":
+		return true
+	default:
+		return false
 	}
 }
 
-func isImageExt(ext string) bool {
+func isVideoExt(ext string) bool {
 	switch ext {
-	case ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp":
+	case ".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi":
 		return true
 	default:
 		return false

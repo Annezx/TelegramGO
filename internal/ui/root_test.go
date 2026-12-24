@@ -409,3 +409,171 @@ func TestPillComposerAndEmojiPicker(t *testing.T) {
 		t.Fatalf("found disposed memos still referenced: %v", disposed)
 	}
 }
+
+func TestMessageImageAndVideoPreviewLightbox(t *testing.T) {
+	reg, err := storage.OpenRegistry(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenRegistry: %v", err)
+	}
+
+	mgr, err := app.NewAccountManager(app.ManagerOptions{
+		Registry:        reg,
+		Factory:         mock.NewFactory(mock.WithSyncDelay(0), mock.WithAutoReply(false)),
+		DisconnectGrace: 0,
+		SeedAccounts:    mock.SeedAccounts(),
+		MockMode:        true,
+	})
+	if err != nil {
+		t.Fatalf("NewAccountManager: %v", err)
+	}
+	defer mgr.Close()
+
+	tester := ui.NewTester(tgview.RootView(mgr), 1120, 720)
+	defer tester.Close()
+
+	mgr.Start()
+
+	// Wait for both photo preview card and video preview card to render.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tester.Frame()
+		_, hasPhoto := tester.Find("预览图片 telegramgo_preview.png")
+		_, hasVideo := tester.Find("预览视频 telegramgo_gpu_demo.gif")
+		if hasPhoto && hasVideo {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, ok := tester.Find("预览图片 telegramgo_preview.png"); !ok {
+		t.Fatalf("expected photo preview card in chat")
+	}
+	if _, ok := tester.Find("预览视频 telegramgo_gpu_demo.gif"); !ok {
+		t.Fatalf("expected video preview card in chat")
+	}
+
+	// Open photo lightbox and verify zoom controls & gallery badge (1 / 2).
+	if err := tester.Click("预览图片 telegramgo_preview.png"); err != nil {
+		t.Fatalf("click photo preview card: %v", err)
+	}
+	tester.Frame()
+	if !tester.HasText("图片预览") || !tester.HasText("1 / 2") {
+		t.Fatalf("expected photo lightbox header with '图片预览' and '1 / 2'")
+	}
+	if err := tester.Click("放大图片"); err != nil {
+		t.Fatalf("click zoom in: %v", err)
+	}
+	tester.Frame()
+	if !tester.HasText("125%") {
+		t.Fatalf("expected image zoom level to update to 125%%")
+	}
+	if err := tester.Click("重置图片缩放"); err != nil {
+		t.Fatalf("click reset zoom: %v", err)
+	}
+	tester.Frame()
+	if !tester.HasText("100%") {
+		t.Fatalf("expected image zoom level to reset to 100%%")
+	}
+
+	// Navigate to next media item -> Video Preview lightbox with native ui.Video player.
+	if err := tester.Click("下一项媒体"); err != nil {
+		t.Fatalf("click next media in lightbox: %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tester.Frame()
+		if _, ok := tester.Find("视频播放器画面"); ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !tester.HasText("视频预览") || !tester.HasText("2 / 2") {
+		t.Fatalf("expected video lightbox header with '视频预览' and '2 / 2'")
+	}
+	if _, ok := tester.Find("视频播放器画面"); !ok {
+		t.Fatalf("expected native ui.Video canvas '视频播放器画面'")
+	}
+	if _, ok := tester.Find("视频进度条"); !ok {
+		t.Fatalf("expected video seek slider '视频进度条'")
+	}
+
+	// Exercise play/pause, mute, loop, and playback speed controls.
+	if err := tester.Click("播放暂停视频"); err != nil {
+		t.Fatalf("click video play/pause: %v", err)
+	}
+	if err := tester.Click("视频静音"); err != nil {
+		t.Fatalf("click video mute: %v", err)
+	}
+	if err := tester.Click("循环播放"); err != nil {
+		t.Fatalf("click video loop: %v", err)
+	}
+	if err := tester.Click("播放倍速"); err != nil {
+		t.Fatalf("click video speed: %v", err)
+	}
+	tester.Frame()
+	if !tester.HasText("1.5x") {
+		t.Fatalf("expected playback rate to advance to 1.5x")
+	}
+
+	// Close video lightbox cleanly and reopen directly via the chat bubble video card.
+	if err := tester.Click("关闭视频预览"); err != nil {
+		t.Fatalf("close video lightbox: %v", err)
+	}
+	tester.Frame()
+	if tester.HasExactText("视频预览") {
+		t.Fatalf("expected video lightbox header to disappear")
+	}
+	if _, stillOpen := tester.Find("视频播放器画面"); stillOpen {
+		t.Fatalf("expected video player canvas to unmount on close")
+	}
+
+	if err := tester.Click("预览视频 telegramgo_gpu_demo.gif"); err != nil {
+		t.Fatalf("click video preview card directly: %v", err)
+	}
+	tester.Frame()
+	if !tester.HasExactText("视频预览") {
+		t.Fatalf("expected video lightbox to open directly from chat video card")
+	}
+	if _, ok := tester.Find("视频播放器画面"); !ok {
+		t.Fatalf("expected video player canvas to mount when reopened")
+	}
+	if err := tester.Click("关闭视频预览"); err != nil {
+		t.Fatalf("close video lightbox second time: %v", err)
+	}
+	tester.Frame()
+
+	// Stage the cached photo file in composer and verify clickable thumbnail preview before sending.
+	var cachedPhotoPath string
+	for _, m := range mgr.State.Messages.Peek() {
+		if m.ID == 104 && m.Media != nil {
+			cachedPhotoPath = m.Media.LocalPath
+			break
+		}
+	}
+	if cachedPhotoPath == "" {
+		t.Fatalf("expected cached photo path for staged attachment preview test")
+	}
+	mgr.AttachFile(cachedPhotoPath)
+	tester.Frame()
+	if !tester.HasText("已添加待发送图片，点击缩略图可先预览") {
+		t.Fatalf("expected staged image preview caption in composer bar")
+	}
+	if err := tester.Click("预览待发送附件"); err != nil {
+		t.Fatalf("click staged thumbnail preview: %v", err)
+	}
+	tester.Frame()
+	if !tester.HasText("图片预览") {
+		t.Fatalf("expected lightbox preview when clicking staged composer thumbnail")
+	}
+	if err := tester.Click("关闭图片预览"); err != nil {
+		t.Fatalf("close staged preview lightbox: %v", err)
+	}
+	tester.Frame()
+	if err := tester.Click("移除附件"); err != nil {
+		t.Fatalf("remove staged attachment: %v", err)
+	}
+	tester.Frame()
+
+	if disposed := tester.DisposedMemos(); len(disposed) > 0 {
+		t.Fatalf("found disposed memos still referenced: %v", disposed)
+	}
+}

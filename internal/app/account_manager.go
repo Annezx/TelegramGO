@@ -342,7 +342,10 @@ func (m *AccountManager) SwitchAccount(targetID domain.AccountID) {
 		m.State.PendingFilePath.Set("")
 		m.State.PendingFileName.Set("")
 		m.State.PendingFileIsImg.Set(false)
+		m.State.PendingFileIsVideo.Set(false)
+		m.State.PendingFileThumb.Set("")
 		m.State.LightboxOpen.Set(false)
+		m.State.LightboxMsgKey.Set(0)
 		m.State.SearchQuery.Set("")
 		m.State.ShowChatSearch.Set(false)
 		m.State.ChatSearchQuery.Set("")
@@ -525,7 +528,11 @@ func (m *AccountManager) handleBackendEvent(ev domain.Event) {
 			if dialogs[i].Peer == msg.Peer {
 				dialogs[i].LastMessageID = msg.ID
 				dialogs[i].LastMessageSender = msg.SenderName
-				dialogs[i].LastMessageText = msg.Text
+				if msg.Text != "" {
+					dialogs[i].LastMessageText = msg.Text
+				} else if msg.Media != nil {
+					dialogs[i].LastMessageText = mediaSummaryLabel(*msg.Media)
+				}
 				dialogs[i].LastMessageAt = msg.Date
 				if !msg.Outgoing && (!isActive || rt.Cache.LastPeer() != msg.Peer) {
 					dialogs[i].UnreadCount++
@@ -551,6 +558,9 @@ func (m *AccountManager) handleBackendEvent(ev domain.Event) {
 					m.State.Messages.Set(msgs)
 				}
 			})
+			if msg.Media != nil {
+				m.autoPrefetchMedia(ev.AccountID, msg.Peer, []domain.Message{msg})
+			}
 		}
 
 	case domain.EventMessageEdited:
@@ -764,12 +774,20 @@ func (m *AccountManager) loadHistoryAsync(id domain.AccountID, peer domain.PeerK
 			m.mu.Unlock()
 			return
 		}
-		// Hydrate any already-downloaded media paths from SQLite LRU cache.
+		// Hydrate any already-downloaded media & poster thumbnail paths from SQLite LRU cache.
 		for i := range msgs {
-			if msgs[i].Media != nil && msgs[i].Media.LocalPath == "" && msgs[i].Media.FileKey != "" {
+			if msgs[i].Media == nil {
+				continue
+			}
+			if msgs[i].Media.LocalPath == "" && msgs[i].Media.FileKey != "" {
 				if cachedPath, found := rt.Cache.LookupMedia(msgs[i].Media.FileKey); found {
 					msgs[i].Media.LocalPath = cachedPath
 					msgs[i].Media.Progress = 1
+				}
+			}
+			if msgs[i].Media.ThumbLocalPath == "" && msgs[i].Media.ThumbFileKey != "" {
+				if cachedThumb, found := rt.Cache.LookupMedia(msgs[i].Media.ThumbFileKey); found {
+					msgs[i].Media.ThumbLocalPath = cachedThumb
 				}
 			}
 		}
@@ -783,7 +801,7 @@ func (m *AccountManager) loadHistoryAsync(id domain.AccountID, peer domain.PeerK
 					m.State.Messages.Set(msgs)
 				}
 			})
-			m.autoPrefetchPhotos(id, peer, msgs)
+			m.autoPrefetchMedia(id, peer, msgs)
 		}
 	})
 }

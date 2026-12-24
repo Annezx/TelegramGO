@@ -342,12 +342,73 @@ func chatPane(mgr *app.AccountManager) {
 								s.Align(s.Center),
 								s.Gap(10),
 							)).Children(func() {
-								ui.Icon(func() *ui.SVG {
-									if mgr.State.PendingFileIsImg.Get() {
-										return svgPhoto
+								type stagedKey struct {
+									path    string
+									thumb   string
+									isImg   bool
+									isVideo bool
+								}
+								ui.DynamicOn(func() stagedKey {
+									return stagedKey{
+										path:    mgr.State.PendingFilePath.Get(),
+										thumb:   mgr.State.PendingFileThumb.Get(),
+										isImg:   mgr.State.PendingFileIsImg.Get(),
+										isVideo: mgr.State.PendingFileIsVideo.Get(),
 									}
-									return svgFileDoc
-								}).Style(s.Of(s.Size(18, 18), s.TextColor(colorBrand)))
+								}, func(st stagedKey) {
+									thumbPath, isImg, isVideo := st.thumb, st.isImg, st.isVideo
+									if isImg || isVideo {
+										var bmp *ui.Bitmap
+										if thumbPath != "" {
+											bmp, _ = mgr.LoadBitmap(thumbPath, 160)
+										}
+										w, h := float32(44), float32(44)
+										if isVideo {
+											w, h = 58, 42
+										}
+										ui.ButtonBase().
+											Label("预览待发送附件").
+											Tooltip("点击预览待发送媒体").
+											Style(s.Of(
+												s.Width(w),
+												s.Height(h),
+												s.NoShrink(true),
+												s.Radius(8),
+												s.Overflow(s.Clip),
+												s.Background(colorMediaStageBg),
+												s.Align(s.Center),
+												s.Justify(s.Center),
+											)).
+											OnClick(func() {
+												mgr.OpenLightbox(mgr.State.PendingFilePath.Peek(), mgr.State.Draft.Peek())
+											}).
+											Children(func() {
+												ui.Box().Style(s.Of(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center))).Children(func() {
+													if bmp != nil {
+														ui.Image(bmp).Fit(ui.Cover).Style(s.Of(s.Width(s.Fill), s.Height(s.Fill)))
+													} else if isVideo {
+														ui.Icon(svgVideoFilm).Style(s.Of(s.Size(20, 20), s.TextColor(s.Hex("#E2E8F0"))))
+													} else {
+														ui.Icon(svgPhoto).Style(s.Of(s.Size(20, 20), s.TextColor(colorBrand)))
+													}
+													if isVideo {
+														ui.Box().Style(s.Of(
+															s.Position(s.Absolute),
+															s.Size(22, 22),
+															s.Radius(11),
+															s.Background(colorMediaPlayCircle),
+															s.Align(s.Center),
+															s.Justify(s.Center),
+														)).Children(func() {
+															ui.Icon(svgPlayTriangle).Style(s.Of(s.Size(11, 11), s.TextColor(s.Hex("#FFFFFF"))))
+														})
+													}
+												})
+											})
+										return
+									}
+									ui.Icon(svgFileDoc).Style(s.Of(s.Size(20, 20), s.TextColor(colorBrand)))
+								})
 								ui.Column().Style(s.Of(s.Grow(1), s.MinWidth(0), s.Gap(1))).Children(func() {
 									ui.Text(mgr.State.PendingFileName).Style(s.Of(
 										s.FontSize(12),
@@ -355,7 +416,15 @@ func chatPane(mgr *app.AccountManager) {
 										s.SingleLine(true),
 										s.Ellipsis("…"),
 									))
-									ui.Text("已添加待发送附件，可输入附带说明后点击发送").Style(s.Of(
+									ui.Text(func() string {
+										if mgr.State.PendingFileIsVideo.Get() {
+											return "已添加待发送视频，点击缩略图可先预览"
+										}
+										if mgr.State.PendingFileIsImg.Get() {
+											return "已添加待发送图片，点击缩略图可先预览"
+										}
+										return "已添加待发送附件，可输入附带说明后点击发送"
+									}).Style(s.Of(
 										s.FontSize(11),
 										s.TextColor(s.Palette.TextMuted),
 									))
@@ -571,6 +640,16 @@ func messageBubbleRow(mgr *app.AccountManager, m domain.Message) {
 					menu.Item("复制文本").OnClick(func() {
 						c.WriteClipboard(m.Text)
 						c.Toast("已复制消息")
+					})
+				}
+				if m.Media != nil && m.Media.IsPreviewableImage() {
+					menu.Item("预览图片").OnClick(func() {
+						mgr.OpenMediaLightbox(m)
+					})
+				}
+				if m.Media != nil && m.Media.IsPreviewableVideo() {
+					menu.Item("播放视频预览").OnClick(func() {
+						mgr.OpenMediaLightbox(m)
 					})
 				}
 				if m.Media != nil && m.Media.LocalPath == "" {

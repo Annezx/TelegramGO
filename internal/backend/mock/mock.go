@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/gif"
 	"image/png"
+	"math"
 	"mime"
 	"os"
 	"path/filepath"
@@ -237,6 +239,30 @@ func (c *Client) seedData() {
 					Width:     640,
 					Height:    380,
 					Caption:   "这是刚截的 GPU 渲染预览图，点开可进入大图灯箱：",
+				},
+				Status: domain.StatusSent,
+			},
+			{
+				ID:         105,
+				Peer:       p1,
+				SenderName: "Kenji",
+				Outgoing:   false,
+				Date:       now.Add(-5 * time.Minute),
+				Text:       "录了一段 GPU 原生视频预览演示，点击可直接打开视频播放器：",
+				Media: &domain.MediaAttachment{
+					Kind:         domain.MediaVideo,
+					IsDocument:   true,
+					FileKey:      "mock_video_gpu_demo",
+					FileID:       900105,
+					ThumbSize:    "m",
+					ThumbFileKey: "mock_video_thumb_105",
+					FileName:     "telegramgo_gpu_demo.gif",
+					MimeType:     "image/gif",
+					SizeBytes:    186400,
+					Width:        480,
+					Height:       270,
+					Duration:     2.4,
+					Caption:      "录了一段 GPU 原生视频预览演示，点击可直接打开视频播放器：",
 				},
 				Status: domain.StatusSent,
 			},
@@ -612,9 +638,17 @@ func (c *Client) SendMedia(_ context.Context, peer domain.PeerKey, filePath stri
 		mimeType = "application/octet-stream"
 	}
 	kind := domain.MediaDocument
+	isDoc := true
+	animated := false
 	switch ext {
-	case ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp":
+	case ".png", ".jpg", ".jpeg", ".webp", ".bmp":
 		kind = domain.MediaPhoto
+		isDoc = false
+	case ".gif":
+		kind = domain.MediaVideo
+		animated = true
+	case ".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi":
+		kind = domain.MediaVideo
 	}
 
 	c.mu.Lock()
@@ -631,14 +665,16 @@ func (c *Client) SendMedia(_ context.Context, peer domain.PeerKey, filePath stri
 		Status:     domain.StatusSent,
 		RandomID:   randomID,
 		Media: &domain.MediaAttachment{
-			Kind:      kind,
-			FileKey:   fmt.Sprintf("mock_upload_%d_%s", c.nextMsgID, baseName),
-			FileName:  baseName,
-			MimeType:  mimeType,
-			SizeBytes: stat.Size(),
-			LocalPath: filePath,
-			Caption:   caption,
-			Progress:  1,
+			Kind:       kind,
+			IsDocument: isDoc,
+			Animated:   animated,
+			FileKey:    fmt.Sprintf("mock_upload_%d_%s", c.nextMsgID, baseName),
+			FileName:   baseName,
+			MimeType:   mimeType,
+			SizeBytes:  stat.Size(),
+			LocalPath:  filePath,
+			Caption:    caption,
+			Progress:   1,
 		},
 	}
 	c.messages[peer.String()] = append(c.messages[peer.String()], msg)
@@ -651,7 +687,7 @@ func (c *Client) SendMedia(_ context.Context, peer domain.PeerKey, filePath stri
 	return &msg, nil
 }
 
-// DownloadMedia generates a real demo PNG image or sample document at destPath for offline preview.
+// DownloadMedia generates a real demo PNG image, animated video clip, or sample document at destPath for offline preview.
 func (c *Client) DownloadMedia(_ context.Context, media domain.MediaAttachment, destPath string, onProgress func(float64)) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o700); err != nil {
 		return "", err
@@ -666,11 +702,16 @@ func (c *Client) DownloadMedia(_ context.Context, media domain.MediaAttachment, 
 		onProgress(0.7)
 	}
 
-	if media.Kind == domain.MediaPhoto {
+	switch media.Kind {
+	case domain.MediaPhoto:
 		if err := writeDemoPNG(destPath, 640, 380); err != nil {
 			return "", err
 		}
-	} else {
+	case domain.MediaVideo:
+		if err := writeDemoAnimatedGIF(destPath, 320, 180, 24); err != nil {
+			return "", err
+		}
+	default:
 		sample := "# TelegramGO Milestone 3\n\n- Pure-Go SQLite + FTS5 local offline cache\n- UTF-16 rich text entities\n- Media upload/download with LRU cache & drag-and-drop\n"
 		if err := os.WriteFile(destPath, []byte(sample), 0o600); err != nil {
 			return "", err
@@ -679,6 +720,23 @@ func (c *Client) DownloadMedia(_ context.Context, media domain.MediaAttachment, 
 
 	if onProgress != nil {
 		onProgress(1)
+	}
+	return destPath, nil
+}
+
+// DownloadThumbnail generates a crisp 16:9 poster preview frame for mock video/photo attachments.
+func (c *Client) DownloadThumbnail(_ context.Context, media domain.MediaAttachment, destPath string) (string, error) {
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o700); err != nil {
+		return "", err
+	}
+	if media.Kind == domain.MediaVideo {
+		if err := writeDemoVideoPosterPNG(destPath, 480, 270); err != nil {
+			return "", err
+		}
+		return destPath, nil
+	}
+	if err := writeDemoPNG(destPath, 480, 300); err != nil {
+		return "", err
 	}
 	return destPath, nil
 }
@@ -715,6 +773,93 @@ func writeDemoPNG(path string, w, h int) error {
 	}
 	defer f.Close()
 	return png.Encode(f, img)
+}
+
+func writeDemoVideoPosterPNG(path string, w, h int) error {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		ty := float64(y) / float64(h-1)
+		for x := 0; x < w; x++ {
+			tx := float64(x) / float64(w-1)
+			// Cinema midnight gradient with cyan/indigo studio glow.
+			r := uint8(14 + tx*26 + ty*18)
+			g := uint8(24 + tx*54 + (1-ty)*28)
+			b := uint8(48 + tx*95 + ty*42)
+			// Glowing wave ribbon across the center.
+			waveY := float64(h)*0.52 + math.Sin(tx*math.Pi*3.0)*float64(h)*0.14
+			dist := math.Abs(float64(y) - waveY)
+			if dist < 24 {
+				glow := 1.0 - dist/24.0
+				r = uint8(min(255, int(r)+int(glow*40)))
+				g = uint8(min(255, int(g)+int(glow*135)))
+				b = uint8(min(255, int(b)+int(glow*180)))
+			}
+			img.SetRGBA(x, y, color.RGBA{R: r, G: g, B: b, A: 255})
+		}
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return png.Encode(f, img)
+}
+
+func writeDemoAnimatedGIF(path string, w, h, frames int) error {
+	pal := color.Palette{
+		color.RGBA{R: 13, G: 22, B: 38, A: 255},    // 0: deep night
+		color.RGBA{R: 20, G: 36, B: 62, A: 255},    // 1: slate navy
+		color.RGBA{R: 30, G: 58, B: 96, A: 255},    // 2: ocean mid
+		color.RGBA{R: 42, G: 171, B: 238, A: 255},  // 3: telegram cyan
+		color.RGBA{R: 99, G: 102, B: 241, A: 255},  // 4: indigo glow
+		color.RGBA{R: 165, G: 243, B: 252, A: 255}, // 5: bright highlight
+		color.RGBA{R: 255, G: 255, B: 255, A: 255}, // 6: crisp white
+	}
+	anim := &gif.GIF{
+		Image: make([]*image.Paletted, frames),
+		Delay: make([]int, frames),
+	}
+	for fi := 0; fi < frames; fi++ {
+		phase := float64(fi) / float64(frames) * 2 * math.Pi
+		frame := image.NewPaletted(image.Rect(0, 0, w, h), pal)
+		orbX := float64(w) * (0.2 + 0.6*(0.5+0.5*math.Sin(phase)))
+		orbY := float64(h) * (0.5 + 0.18*math.Cos(phase*2))
+		for y := 0; y < h; y++ {
+			bgIdx := uint8(0)
+			if y > h/3 && y < 2*h/3 {
+				bgIdx = 1
+			}
+			for x := 0; x < w; x++ {
+				idx := bgIdx
+				tx := float64(x) / float64(w)
+				waveY := float64(h)*0.52 + math.Sin(tx*math.Pi*3+phase)*float64(h)*0.16
+				if math.Abs(float64(y)-waveY) < 6 {
+					idx = 3
+				} else if math.Abs(float64(y)-waveY) < 14 {
+					idx = 2
+				}
+				dx := float64(x) - orbX
+				dy := float64(y) - orbY
+				d2 := dx*dx + dy*dy
+				if d2 < 12*12 {
+					idx = 6
+				} else if d2 < 24*24 {
+					idx = 5
+				} else if d2 < 38*38 {
+					idx = 4
+				}
+				frame.SetColorIndex(x, y, idx)
+			}
+		}
+		anim.Image[fi] = frame
+		anim.Delay[fi] = 10 // 100ms per frame -> 2.4s smooth loop
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return gif.EncodeAll(f, anim)
 }
 
 func (c *Client) simulateReply(peer domain.PeerKey, sentID int64, incomingText string) {
