@@ -69,6 +69,7 @@ type MediaAttachment struct {
 	Width          int       `json:"width,omitempty"`
 	Height         int       `json:"height,omitempty"`
 	Duration       float64   `json:"duration,omitempty"`
+	Waveform       []byte    `json:"waveform,omitempty"`
 	LocalPath      string    `json:"local_path,omitempty"`
 	Caption        string    `json:"caption,omitempty"`
 	Progress       float64   `json:"progress,omitempty"`
@@ -84,6 +85,11 @@ func (a MediaAttachment) IsPreviewableImage() bool {
 // IsPreviewableVideo reports whether the attachment can be rendered as a video/animated preview.
 func (a MediaAttachment) IsPreviewableVideo() bool {
 	return a.Kind == MediaVideo
+}
+
+// IsVoice reports whether the attachment is a voice message with playable audio.
+func (a MediaAttachment) IsVoice() bool {
+	return a.Kind == MediaVoice
 }
 
 // Message represents a single chat message.

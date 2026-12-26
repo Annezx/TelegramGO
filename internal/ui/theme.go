@@ -14,9 +14,10 @@ var (
 	colorBrandHover = s.LightDark(s.Hex("#0066D6"), s.Hex("#3399FF"))
 
 	// Frosted glass washes & translucent surfaces.
-	colorSidebarVibrantBg  = s.LightDark(s.RGBA(255, 255, 255, 0.50), s.RGBA(20, 26, 36, 0.54))
+	colorSidebarVibrantBg  = s.LightDark(s.RGBA(252, 253, 255, 0.64), s.RGBA(20, 26, 36, 0.64))
 	colorSidebarFallbackBg = s.LightDark(s.RGBA(248, 250, 254, 0.74), s.RGBA(22, 29, 40, 0.78))
 	colorSidebarBg         = s.LightDark(s.RGBA(250, 252, 255, 0.88), s.RGBA(24, 31, 43, 0.90))
+	colorSidebarDivider    = s.LightDark(s.RGBA(15, 23, 42, 0.05), s.RGBA(255, 255, 255, 0.055))
 	colorChatBg            = s.LightDark(s.Hex("#E3ECF0"), s.Hex("#0D1522"))
 
 	// Frosted structural bar tints (drawn over glass.Blur).
@@ -24,7 +25,7 @@ var (
 	colorSubBarBg         = s.LightDark(s.RGBA(252, 254, 255, 0.72), s.RGBA(24, 33, 46, 0.74))
 	colorComposerBarBg    = s.LightDark(s.RGBA(255, 255, 255, 0.58), s.RGBA(20, 28, 40, 0.60))
 	colorInfoDrawerBg     = s.LightDark(s.RGBA(252, 254, 255, 0.74), s.RGBA(20, 28, 40, 0.76))
-	colorGlassHairline    = s.LightDark(s.RGBA(15, 23, 42, 0.08), s.RGBA(255, 255, 255, 0.10))
+	colorGlassHairline    = s.LightDark(s.RGBA(15, 23, 42, 0.075), s.RGBA(255, 255, 255, 0.09))
 	colorGlassSpecularTop = s.LightDark(s.RGBA(255, 255, 255, 0.72), s.RGBA(255, 255, 255, 0.12))
 
 	// Translucent macOS Telegram chat bubbles.
@@ -69,6 +70,13 @@ var (
 		Style:   glass.Regular,
 		Clarity: 0.12,
 	}
+	// glassMatPopoverVibrant compensates for premultiplied alpha over OS-vibrant sidebars so the
+	// Account Switcher popover matches the exact creamy Liquid Glass appearance of the Bot Command Menu.
+	glassMatPopoverVibrant = glass.Glass{
+		Style:   glass.Regular,
+		Tint:    s.LightDark(s.RGBA(250, 252, 255, 0.58), s.RGBA(24, 33, 46, 0.50)),
+		Clarity: 0.12,
+	}
 	glassMatPill = glass.Glass{
 		Style:   glass.Regular,
 		Clarity: 0.22,
@@ -82,6 +90,12 @@ var (
 		Style:       glass.Regular,
 		Tint:        s.LightDark(s.RGBA(0, 122, 255, 0.86), s.RGBA(10, 132, 255, 0.88)),
 		Interactive: true,
+	}
+	glassMatDangerBtn = glass.Glass{
+		Style:       glass.Regular,
+		Tint:        s.LightDark(s.RGBA(255, 59, 48, 0.16), s.RGBA(255, 69, 58, 0.26)),
+		Interactive: true,
+		Clarity:     0.20,
 	}
 	glassMatInlineBtn = glass.Glass{
 		Style:       glass.Regular,
@@ -320,7 +334,7 @@ var (
 	styleSidebar = s.Of(
 		s.Width(s.Fill),
 		s.Height(s.Fill),
-		s.BorderColor(colorGlassHairline),
+		s.BorderColor(colorSidebarDivider),
 		s.BorderWidth(s.Pad(0, 1, 0, 0)),
 	)
 	styleChatPane = s.Of(

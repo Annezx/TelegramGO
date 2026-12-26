@@ -44,9 +44,9 @@ func accountBottomBar(mgr *app.AccountManager) {
 		return domain.AccountProfile{FirstName: "TelegramGO"}
 	})
 
-	var barAnchor ui.Element
+	vibrant := ui.Current().Vibrancy()
+	var switchAnchor ui.Element
 	bar := ui.Row().
-		Ref(&barAnchor).
 		Style(s.Of(
 			s.Width(s.Fill),
 			s.Height(bottomBarHeight),
@@ -62,6 +62,7 @@ func accountBottomBar(mgr *app.AccountManager) {
 		Children(func() {
 			// Main clickable active-account summary button (toggles upward popover).
 			ui.ButtonBase().
+				Ref(&switchAnchor).
 				Label("切换账号").
 				Tooltip("点击展开账号列表").
 				Style(s.Of(
@@ -161,57 +162,60 @@ func accountBottomBar(mgr *app.AccountManager) {
 				})
 		})
 
-	// Upward Apple Liquid Glass Popover anchored above the bottom account bar.
-	ui.Popover(barAnchor, popoverOpen, func(panel ui.Element) {
+	// Upward Apple Liquid Glass Popover matching the exact translucency, padding, and silhouette of the Bot Command Menu.
+	ui.Popover(switchAnchor, popoverOpen, func(panel ui.Element) {
 		panel.
-			Material(glassMatPopover).
+			MaterialFunc(func() ui.Material {
+				if vibrant.Get() {
+					return glassMatPopoverVibrant
+				}
+				return glassMatPopover
+			}).
 			Style(s.Of(
-				s.MinWidth(264),
+				s.Width(292),
 				s.Radius(16),
 				s.BorderColor(colorPopoverBorder),
 				s.BorderWidth(1),
 				shadowFloatingPanel,
-				s.Padding(8),
-				s.Gap(4),
+				s.Padding(10),
+				s.Gap(6),
 			))
 
 		accountPopoverContent(mgr, popoverOpen)
 	}, ui.Placement{
 		Side:       ui.SideTop,
 		Align:      s.Start,
-		Offset:     8,
-		EdgeMargin: 8,
-		MatchWidth: true,
+		Offset:     10,
+		EdgeMargin: 10,
 	})
 }
 
 func accountPopoverContent(mgr *app.AccountManager, popoverOpen *ui.Signal[bool]) {
 	isSelected := ui.NewSelector(mgr.State.ActiveAccountID)
 
-	// Header row: "账号列表" + "N 个账号".
+	// Header row: "账号列表" + "N 个账号" (matching Bot Command Menu typography).
 	ui.Row().Style(s.Of(
 		s.Width(s.Fill),
-		s.Padding(4, 10, 8, 10),
+		s.Padding(2, 6, 4, 6),
 		s.Align(s.Center),
 		s.Justify(s.SpaceBetween),
 	)).Children(func() {
 		ui.Text("账号列表").Style(s.Of(
-			s.FontSize(12),
-			s.FontWeight(s.Medium),
-			s.TextColor(s.Palette.TextMuted),
+			s.FontSize(13),
+			s.FontWeight(s.Bold),
 		))
 		ui.Text(func() string {
 			return fmt.Sprintf("%d 个账号", len(mgr.State.Accounts.Get()))
 		}).Style(s.Of(
-			s.FontSize(12),
-			s.TextColor(s.Palette.TextMuted),
+			s.FontSize(11),
+			s.TextColor(colorBrand),
 		))
 	})
 
-	ui.Divider()
+	ui.Box().Style(s.Of(s.Width(s.Fill), s.Height(1), s.Background(colorGlassHairline)))
 
 	// Account rows.
-	ui.Column().Style(s.Of(s.Width(s.Fill), s.PaddingY(4), s.Gap(2))).Children(func() {
+	ui.Column().Style(s.Of(s.Width(s.Fill), s.PaddingY(2), s.Gap(2))).Children(func() {
 		ui.Dynamic(func() {
 			accounts := mgr.State.Accounts.Get()
 			for idx, acc := range accounts {
@@ -220,7 +224,7 @@ func accountPopoverContent(mgr *app.AccountManager, popoverOpen *ui.Signal[bool]
 		})
 	})
 
-	ui.Divider()
+	ui.Box().Style(s.Of(s.Width(s.Fill), s.Height(1), s.Background(colorGlassHairline)))
 
 	// Bottom "添加账号…" action row.
 	ui.ButtonBase().

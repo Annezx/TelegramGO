@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math"
 	"mime"
 	"net"
 	"net/http"
@@ -733,6 +734,92 @@ func (c *Client) SendMedia(ctx context.Context, peer domain.PeerKey, filePath st
 	}, nil
 }
 
+// SendVoice uploads an Ogg Opus voice note with Telegram's DocumentAttributeAudio{Voice: true, Waveform}.
+func (c *Client) SendVoice(ctx context.Context, peer domain.PeerKey, filePath string, durationSec float64, waveform []byte, replyToID int64, randomID int64, onProgress func(float64)) (*domain.Message, error) {
+	api, err := c.waitReady(ctx)
+	if err != nil {
+		return nil, err
+	}
+	inputPeer, err := c.toInputPeer(peer)
+	if err != nil {
+		return nil, err
+	}
+	stat, err := os.Stat(filePath)
+	if err != nil {
+		return nil, err
+	}
+	if randomID == 0 {
+		randomID = time.Now().UnixNano()
+	}
+
+	u := uploader.NewUploader(api).WithProgress(uploadProgressAdapter{fn: onProgress})
+	uploaded, err := u.FromPath(ctx, filePath)
+	if err != nil {
+		return nil, err
+	}
+
+	baseName := filepath.Base(filePath)
+	durInt := int(math.Round(durationSec))
+	if durInt < 1 {
+		durInt = 1
+	}
+	audioAttr := &tg.DocumentAttributeAudio{
+		Voice:    true,
+		Duration: durInt,
+	}
+	if len(waveform) > 0 {
+		audioAttr.SetWaveform(waveform)
+	}
+	audioAttr.SetFlags()
+
+	req := &tg.MessagesSendMediaRequest{
+		Peer: inputPeer,
+		Media: &tg.InputMediaUploadedDocument{
+			File:     uploaded,
+			MimeType: "audio/ogg",
+			Attributes: []tg.DocumentAttributeClass{
+				audioAttr,
+				&tg.DocumentAttributeFilename{FileName: baseName},
+			},
+		},
+		RandomID: randomID,
+	}
+	if replyToID > 0 {
+		req.ReplyTo = &tg.InputReplyToMessage{ReplyToMsgID: int(replyToID)}
+	}
+	updates, err := api.MessagesSendMedia(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if onProgress != nil {
+		onProgress(1)
+	}
+	msgID := extractSentMessageID(updates)
+	return &domain.Message{
+		ID:         msgID,
+		Peer:       peer,
+		SenderID:   c.selfID,
+		SenderName: c.cfg.Account.DisplayName(),
+		Outgoing:   true,
+		Date:       time.Now(),
+		ReplyToID:  replyToID,
+		Status:     domain.StatusSent,
+		RandomID:   randomID,
+		Media: &domain.MediaAttachment{
+			Kind:       domain.MediaVoice,
+			IsDocument: true,
+			FileKey:    fmt.Sprintf("voice_%d_%s", msgID, baseName),
+			FileName:   baseName,
+			MimeType:   "audio/ogg",
+			SizeBytes:  stat.Size(),
+			Duration:   durationSec,
+			Waveform:   append([]byte(nil), waveform...),
+			LocalPath:  filePath,
+			Progress:   1,
+		},
+	}, nil
+}
+
 // DownloadMedia streams a photo, video, or document from Telegram to destPath using gotd's FileDC downloader.
 func (c *Client) DownloadMedia(ctx context.Context, media domain.MediaAttachment, destPath string, onProgress func(float64)) (string, error) {
 	var loc tg.InputFileLocationClass
@@ -1138,6 +1225,7 @@ func convertMedia(m tg.MessageMediaClass, caption string) (*domain.MediaAttachme
 			width, height int
 			duration      float64
 			animated      bool
+			waveform      []byte
 		)
 		for _, attr := range doc.Attributes {
 			switch a := attr.(type) {
@@ -1158,6 +1246,9 @@ func convertMedia(m tg.MessageMediaClass, caption string) (*domain.MediaAttachme
 					kind = domain.MediaVoice
 				}
 				duration = float64(a.Duration)
+				if wf, ok := a.GetWaveform(); ok && len(wf) > 0 {
+					waveform = append([]byte(nil), wf...)
+				}
 			case *tg.DocumentAttributeSticker:
 				kind = domain.MediaSticker
 			}
@@ -1171,7 +1262,9 @@ func convertMedia(m tg.MessageMediaClass, caption string) (*domain.MediaAttachme
 			}
 		}
 		if fileName == fmt.Sprintf("file_%d", doc.ID) {
-			if exts, err := mime.ExtensionsByType(doc.MimeType); err == nil && len(exts) > 0 {
+			if kind == domain.MediaVoice {
+				fileName += ".ogg"
+			} else if exts, err := mime.ExtensionsByType(doc.MimeType); err == nil && len(exts) > 0 {
 				fileName += exts[0]
 			} else if kind == domain.MediaVideo {
 				fileName += ".mp4"
@@ -1224,6 +1317,7 @@ func convertMedia(m tg.MessageMediaClass, caption string) (*domain.MediaAttachme
 			Width:         width,
 			Height:        height,
 			Duration:      duration,
+			Waveform:      waveform,
 			Caption:       caption,
 		}, inlineThumb
 	}

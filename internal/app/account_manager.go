@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/egoist/mygo/plugins/audiocapture"
+
 	"github.com/Annezx/TelegramGO/internal/backend"
 	"github.com/Annezx/TelegramGO/internal/domain"
 	"github.com/Annezx/TelegramGO/internal/storage"
@@ -34,6 +36,7 @@ type ManagerOptions struct {
 	DisconnectGrace time.Duration
 	SeedAccounts    []domain.AccountProfile
 	MockMode        bool
+	AudioBackend    audiocapture.Backend
 }
 
 // AccountManager coordinates multi-account lifecycle under Active-Only Keep-Alive:
@@ -46,6 +49,7 @@ type AccountManager struct {
 	dispatcher      Dispatcher
 	disconnectGrace time.Duration
 	mockMode        bool
+	audioBackend    audiocapture.Backend
 
 	State *RootState
 
@@ -57,6 +61,9 @@ type AccountManager struct {
 	avatarInFlight map[string]bool
 	pendingTGLink  string
 	nextLocalID    atomic.Int64
+	voiceMu        sync.Mutex
+	voicePlay      *voicePlaybackSession
+	voiceRec       *voiceRecordSession
 	rootCtx        context.Context
 	rootCancel     context.CancelFunc
 	closed         bool
@@ -96,6 +103,7 @@ func NewAccountManager(opts ManagerOptions) (*AccountManager, error) {
 		dispatcher:      disp,
 		disconnectGrace: grace,
 		mockMode:        opts.MockMode,
+		audioBackend:    opts.AudioBackend,
 		State:           NewRootState(),
 		runtimes:        make(map[domain.AccountID]*AccountRuntime),
 		bitmaps:         storage.NewBitmapCache(128),
@@ -240,6 +248,8 @@ func (m *AccountManager) Close() {
 		}
 	}
 	m.mu.Unlock()
+	m.CancelVoiceRecording()
+	m.StopVoicePlayback()
 	m.wg.Wait()
 
 	m.mu.Lock()
@@ -273,6 +283,8 @@ func (m *AccountManager) goRun(fn func()) {
 // 2. Schedules a debounced disconnect for the previously active account.
 // 3. Connects the target account and performs incremental dialog/message sync.
 func (m *AccountManager) SwitchAccount(targetID domain.AccountID) {
+	m.CancelVoiceRecording()
+	m.StopVoicePlayback()
 	m.mu.Lock()
 	target, ok := m.runtimes[targetID]
 	if !ok {

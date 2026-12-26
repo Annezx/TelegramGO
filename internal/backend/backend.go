@@ -50,6 +50,9 @@ type Backend interface {
 	// SendMedia uploads a local image or file and sends it as a media message with optional caption.
 	SendMedia(ctx context.Context, peer domain.PeerKey, filePath string, caption string, replyToID int64, randomID int64, onProgress func(float64)) (*domain.Message, error)
 
+	// SendVoice uploads an Ogg Opus voice recording with duration and 5-bit waveform metadata.
+	SendVoice(ctx context.Context, peer domain.PeerKey, filePath string, durationSec float64, waveform []byte, replyToID int64, randomID int64, onProgress func(float64)) (*domain.Message, error)
+
 	// DownloadMedia downloads a message media attachment to destPath, reporting progress in [0, 1].
 	DownloadMedia(ctx context.Context, media domain.MediaAttachment, destPath string, onProgress func(float64)) (string, error)
 

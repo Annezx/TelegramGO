@@ -9,10 +9,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/plugins/audiocapture"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/Annezx/TelegramGO/internal/app"
 	"github.com/Annezx/TelegramGO/internal/backend/mock"
+	"github.com/Annezx/TelegramGO/internal/domain"
 	"github.com/Annezx/TelegramGO/internal/storage"
 	tgview "github.com/Annezx/TelegramGO/internal/ui"
 )
@@ -971,6 +973,210 @@ func TestAppleLiquidGlassLightAndDarkRendering(t *testing.T) {
 	if lightLuma <= darkLuma+200 {
 		t.Fatalf("expected clear luminance shift between light (%+v) and dark (%+v) glass themes", lightC, darkC)
 	}
+
+	if disposed := tester.DisposedMemos(); len(disposed) > 0 {
+		t.Fatalf("found disposed memos still referenced: %v", disposed)
+	}
+}
+
+func TestVoiceMessageUIAndAccountPopoverGlass(t *testing.T) {
+	reg, err := storage.OpenRegistry(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenRegistry: %v", err)
+	}
+	tone := audiocapture.NewToneBackend(440, 0.35, audiocapture.Format{SampleRate: 24000, Channels: 1}, 0, true)
+
+	mgr, err := app.NewAccountManager(app.ManagerOptions{
+		Registry:        reg,
+		Factory:         mock.NewFactory(mock.WithSyncDelay(0), mock.WithAutoReply(false)),
+		DisconnectGrace: 0,
+		SeedAccounts:    mock.SeedAccounts(),
+		MockMode:        true,
+		AudioBackend:    tone,
+	})
+	if err != nil {
+		t.Fatalf("NewAccountManager: %v", err)
+	}
+	defer mgr.Close()
+
+	tester := ui.NewTester(tgview.RootView(mgr), 1120, 720)
+	defer tester.Close()
+
+	mgr.Start()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tester.Frame()
+		if tester.HasText("TelegramGO 核心开发组") && tester.HasText("Egoist") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	snapDir := os.Getenv("TELEGRAMGO_SNAPSHOT_DIR")
+	saveSnap := func(name string, img image.Image) {
+		if snapDir == "" {
+			return
+		}
+		_ = os.MkdirAll(snapDir, 0o755)
+		f, err := os.Create(filepath.Join(snapDir, name))
+		if err != nil {
+			t.Fatalf("create snapshot %s: %v", name, err)
+		}
+		defer f.Close()
+		if err := png.Encode(f, img); err != nil {
+			t.Fatalf("encode snapshot %s: %v", name, err)
+		}
+	}
+
+	// 1. Open Account Switcher popover (matching Bot Menu Liquid Glass) & capture light snapshot.
+	if err := tester.Click("切换账号"); err != nil {
+		t.Fatalf("open account switcher popover: %v", err)
+	}
+	tester.Frame()
+	if !tester.HasText("账号列表") || !tester.HasText("Lin Personal") {
+		t.Fatalf("expected account popover entries to render")
+	}
+	saveSnap("light_account_popover.png", tester.Image())
+
+	// Close account switcher popover before interacting with dialogs.
+	if err := tester.Click("切换账号"); err != nil {
+		t.Fatalf("close account switcher popover: %v", err)
+	}
+	tester.Frame()
+
+	// 2. Open Egoist dialog and interact with the seeded voice message bubble.
+	if err := tester.Click("Egoist"); err != nil {
+		t.Fatalf("click Egoist dialog: %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tester.Frame()
+		_, hasPlay := tester.Find("播放语音 voice_egoist.ogg")
+		_, hasWave := tester.Find("语音波形 voice_egoist.ogg")
+		if hasPlay && hasWave {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, ok := tester.Find("播放语音 voice_egoist.ogg"); !ok {
+		t.Fatalf("expected voice message play button '播放语音 voice_egoist.ogg'")
+	}
+
+	// Click Play -> auto-download & start playback -> speed pill appears.
+	if err := tester.Click("播放语音 voice_egoist.ogg"); err != nil {
+		t.Fatalf("click voice play button: %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tester.Frame()
+		if mgr.State.PlayingVoiceActive.Peek() {
+			if _, ok := tester.Find("语音倍速"); ok {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !mgr.State.PlayingVoiceActive.Peek() {
+		t.Fatalf("expected voice playback to become active after clicking play")
+	}
+
+	// Click speed toggle pill -> 1.5x.
+	if err := tester.Click("语音倍速"); err != nil {
+		t.Fatalf("click voice speed pill: %v", err)
+	}
+	tester.Frame()
+	if !tester.HasText("1.5x") {
+		t.Fatalf("expected speed pill to update to 1.5x")
+	}
+
+	// Click center of waveform -> seeks to ~50%.
+	if err := tester.Click("语音波形 voice_egoist.ogg"); err != nil {
+		t.Fatalf("click voice waveform to seek: %v", err)
+	}
+	deadline = time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		tester.Frame()
+		if mgr.State.PlayingVoicePos.Peek() >= 1.0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if pos := mgr.State.PlayingVoicePos.Peek(); pos < 1.0 {
+		t.Fatalf("expected waveform click seek to advance position >= 1.0s, got %.2fs", pos)
+	}
+	saveSnap("light_voice_bubble.png", tester.Image())
+
+	// 3. Click right circular Microphone button to enter live Liquid Glass recording bar.
+	if err := tester.Click("语音消息"); err != nil {
+		t.Fatalf("click microphone button: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tester.Frame()
+		_, hasCapsule := tester.Find("语音录制胶囊")
+		_, hasCancel := tester.Find("取消录音")
+		_, hasSend := tester.Find("发送语音")
+		if hasCapsule && hasCancel && hasSend && mgr.State.RecordingDuration.Peek() >= 0.30 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !mgr.State.RecordingVoice.Peek() {
+		t.Fatalf("expected RecordingVoice to be true after clicking mic")
+	}
+
+	// Bottom bar alignment invariant must still hold strictly during live recording!
+	barRect, ok := tester.Find("账号切换栏")
+	if !ok {
+		t.Fatalf("expected '账号切换栏' during recording")
+	}
+	composerRect, ok := tester.Find("消息输入栏")
+	if !ok {
+		t.Fatalf("expected '消息输入栏' during recording")
+	}
+	if barRect.Y != composerRect.Y || barRect.H != composerRect.H {
+		t.Fatalf("expected bottom bars to remain strictly aligned during recording: left=%+v right=%+v", barRect, composerRect)
+	}
+	saveSnap("light_voice_recording.png", tester.Image())
+
+	// 4. Click Send Voice -> encodes Ogg Opus and appends outgoing voice message bubble.
+	if err := tester.Click("发送语音"); err != nil {
+		t.Fatalf("click send voice button: %v", err)
+	}
+	deadline = time.Now().Add(4 * time.Second)
+	var sentFound bool
+	for time.Now().Before(deadline) {
+		tester.Frame()
+		if !mgr.State.RecordingVoice.Peek() {
+			for _, m := range mgr.State.Messages.Peek() {
+				if m.Outgoing && m.Status == domain.StatusSent && m.Media != nil && m.Media.Kind == domain.MediaVoice {
+					sentFound = true
+					break
+				}
+			}
+			if sentFound {
+				if _, ok := tester.Find("消息输入框"); ok {
+					break
+				}
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !sentFound {
+		t.Fatalf("expected recorded outgoing voice message to appear as StatusSent")
+	}
+	tester.Frame()
+	saveSnap("light_voice_sent.png", tester.Image())
+
+	// 5. Switch to Dark Mode and open Account Popover over voice conversation to visually verify both.
+	tester.SetDark(true)
+	tester.Frame()
+	if err := tester.Click("切换账号"); err != nil {
+		t.Fatalf("open dark mode account switcher popover: %v", err)
+	}
+	tester.Frame()
+	saveSnap("dark_voice_and_account_popover.png", tester.Image())
 
 	if disposed := tester.DisposedMemos(); len(disposed) > 0 {
 		t.Fatalf("found disposed memos still referenced: %v", disposed)

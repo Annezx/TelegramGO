@@ -51,12 +51,13 @@ func RootView(mgr *app.AccountManager) func() {
 			}).
 			Children(func() {
 				ui.Show(hasAccounts, func() {
-					// Resizable SplitView: frosted translucent sidebar (with bottom account bar) + atmospheric chat pane.
+					// Resizable SplitView: frosted translucent sidebar + atmospheric chat pane with seamless hairline join.
 					ui.Split(mgr.State.SplitSize, func() {
 						dialogSidebar(mgr)
 					}, func() {
 						chatPane(mgr)
 					}).
+						Gap(0).
 						Limits(ui.SplitLimits{FirstMin: 260, FirstMax: 440, SecondMin: 360}).
 						Style(s.Of(s.Grow(1), s.Height(s.Fill)))
 				}, func() {

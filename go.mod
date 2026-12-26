@@ -39,6 +39,8 @@ require (
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/segmentio/asm v1.2.1 // indirect
 	github.com/shopspring/decimal v1.4.0 // indirect
+	github.com/tphakala/go-opus v1.6.0 // indirect
+	github.com/tphakala/simd v1.19.0 // indirect
 	github.com/ulikunitz/xz v0.5.15 // indirect
 	github.com/yuin/goldmark v1.8.5 // indirect
 	go.digitalxero.dev/rpm v0.3.4 // indirect

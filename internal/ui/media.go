@@ -52,6 +52,8 @@ func mediaBubbleContent(mgr *app.AccountManager, msg domain.Message) {
 		renderPhotoBubble(mgr, msg)
 	case domain.MediaVideo:
 		renderVideoBubble(mgr, msg)
+	case domain.MediaVoice:
+		renderVoiceBubble(mgr, msg)
 	default:
 		renderDocumentBubble(mgr, msg)
 	}

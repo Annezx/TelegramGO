@@ -109,6 +109,16 @@ type RootState struct {
 	AuthLoading      *ui.Signal[bool]
 	AuthError        *ui.Signal[string]
 
+	// Voice message playback & live microphone recording state.
+	PlayingVoiceKey    *ui.Signal[int64]
+	PlayingVoiceActive *ui.Signal[bool]
+	PlayingVoicePos    *ui.Signal[float64]
+	PlayingVoiceDur    *ui.Signal[float64]
+	PlayingVoiceSpeed  *ui.Signal[float64]
+	RecordingVoice     *ui.Signal[bool]
+	RecordingDuration  *ui.Signal[float64]
+	RecordingLevels    *ui.Signal[[]float32]
+
 	// Settings form signals.
 	APIIDInput      *ui.Signal[string]
 	APIHashInput    *ui.Signal[string]
@@ -187,6 +197,15 @@ func NewRootState() *RootState {
 		AuthQRURL:        ui.NewSignal(""),
 		AuthLoading:      ui.NewSignal(false),
 		AuthError:        ui.NewSignal(""),
+
+		PlayingVoiceKey:    ui.NewSignal(int64(0)),
+		PlayingVoiceActive: ui.NewSignal(false),
+		PlayingVoicePos:    ui.NewSignal(0.0),
+		PlayingVoiceDur:    ui.NewSignal(0.0),
+		PlayingVoiceSpeed:  ui.NewSignal(1.0),
+		RecordingVoice:     ui.NewSignal(false),
+		RecordingDuration:  ui.NewSignal(0.0),
+		RecordingLevels:    ui.NewSignalFunc([]float32(nil), nil),
 
 		APIIDInput:      ui.NewSignal(""),
 		APIHashInput:    ui.NewSignal(""),

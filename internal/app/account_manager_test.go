@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/plugins/audiocapture"
+
 	"github.com/Annezx/TelegramGO/internal/app"
 	"github.com/Annezx/TelegramGO/internal/backend/mock"
 	"github.com/Annezx/TelegramGO/internal/domain"
@@ -632,4 +634,149 @@ func TestBotMenuCallbacksAndTGShortLinks(t *testing.T) {
 		}
 		return false
 	}, "resolved unknown t.me/go_native_ui username")
+}
+
+func TestVoiceMessageRecordingPlaybackAndSeek(t *testing.T) {
+	reg, err := storage.OpenRegistry(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenRegistry: %v", err)
+	}
+	disp := newQueueDispatcher()
+	tone := audiocapture.NewToneBackend(440, 0.35, audiocapture.Format{SampleRate: 24000, Channels: 1}, 0, true)
+
+	mgr, err := app.NewAccountManager(app.ManagerOptions{
+		Registry:        reg,
+		Factory:         mock.NewFactory(mock.WithSyncDelay(0), mock.WithAutoReply(false)),
+		Dispatcher:      disp,
+		DisconnectGrace: 0,
+		SeedAccounts:    mock.SeedAccounts(),
+		MockMode:        true,
+		AudioBackend:    tone,
+	})
+	if err != nil {
+		t.Fatalf("NewAccountManager: %v", err)
+	}
+	defer mgr.Close()
+
+	mgr.Start()
+
+	// Find Egoist dialog which holds the seeded voice message (ID 204).
+	var egoistPeer domain.PeerKey
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		for _, d := range mgr.State.Dialogs.Peek() {
+			if d.Title == "Egoist" {
+				egoistPeer = d.Peer
+				return true
+			}
+		}
+		return false
+	}, "Egoist dialog loaded")
+
+	mgr.SelectPeer(egoistPeer)
+	var voiceMsg domain.Message
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		for _, m := range mgr.State.Messages.Peek() {
+			if m.Media != nil && m.Media.Kind == domain.MediaVoice {
+				voiceMsg = m
+				return true
+			}
+		}
+		return false
+	}, "seeded voice message loaded")
+
+	if len(voiceMsg.Media.Waveform) == 0 {
+		t.Fatalf("expected seeded voice message to carry 5-bit packed waveform bytes")
+	}
+
+	// 1. TogglePlayVoice auto-downloads the Ogg Opus clip and starts playback.
+	mgr.TogglePlayVoice(voiceMsg)
+	waitUntil(t, disp, 3*time.Second, func() bool {
+		return mgr.State.PlayingVoiceKey.Peek() == voiceMsg.StableKey() &&
+			mgr.State.PlayingVoiceActive.Peek() &&
+			mgr.State.PlayingVoiceDur.Peek() > 2.0
+	}, "voice message downloaded and playing")
+
+	// 2. Cycle playback speed 1x -> 1.5x -> 2x -> 1x.
+	mgr.CycleVoiceSpeed()
+	disp.Drain()
+	if got := mgr.State.PlayingVoiceSpeed.Peek(); got != 1.5 {
+		t.Fatalf("expected speed 1.5x, got %v", got)
+	}
+	mgr.CycleVoiceSpeed()
+	disp.Drain()
+	if got := mgr.State.PlayingVoiceSpeed.Peek(); got != 2.0 {
+		t.Fatalf("expected speed 2.0x, got %v", got)
+	}
+	mgr.CycleVoiceSpeed()
+	disp.Drain()
+	if got := mgr.State.PlayingVoiceSpeed.Peek(); got != 1.0 {
+		t.Fatalf("expected speed 1.0x, got %v", got)
+	}
+
+	// 3. Seek to 50% of waveform and confirm position jumps.
+	mgr.SeekVoice(voiceMsg, 0.5)
+	waitUntil(t, disp, 1*time.Second, func() bool {
+		return mgr.State.PlayingVoicePos.Peek() >= 1.2
+	}, "voice seek updated playback position")
+
+	// 4. Pause playback cleanly.
+	mgr.TogglePlayVoice(voiceMsg)
+	waitUntil(t, disp, 1*time.Second, func() bool {
+		return !mgr.State.PlayingVoiceActive.Peek()
+	}, "voice playback paused")
+
+	// 5. Start live microphone recording (must stop active playback and stream levels).
+	initialCount := len(mgr.State.Messages.Peek())
+	mgr.StartVoiceRecording()
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		return mgr.State.RecordingVoice.Peek() &&
+			mgr.State.PlayingVoiceKey.Peek() == 0 &&
+			mgr.State.RecordingDuration.Peek() >= 0.25 &&
+			len(mgr.State.RecordingLevels.Peek()) == 28
+	}, "live voice recording captured frames and rolling waveform levels")
+
+	// 6. Finish recording, encode Ogg Opus + 5-bit waveform, and upload voice message.
+	mgr.FinishAndSendVoiceRecording()
+	var sentVoice domain.Message
+	waitUntil(t, disp, 4*time.Second, func() bool {
+		if mgr.State.RecordingVoice.Peek() {
+			return false
+		}
+		msgs := mgr.State.Messages.Peek()
+		if len(msgs) <= initialCount {
+			return false
+		}
+		last := msgs[len(msgs)-1]
+		if last.Outgoing && last.Status == domain.StatusSent && last.Media != nil && last.Media.Kind == domain.MediaVoice {
+			sentVoice = last
+			return true
+		}
+		return false
+	}, "recorded Ogg Opus voice message uploaded and confirmed")
+
+	if sentVoice.Media.LocalPath == "" || !strings.HasSuffix(sentVoice.Media.LocalPath, ".ogg") {
+		t.Fatalf("expected local .ogg voice path, got %q", sentVoice.Media.LocalPath)
+	}
+	if _, err := os.Stat(sentVoice.Media.LocalPath); err != nil {
+		t.Fatalf("expected encoded .ogg file on disk: %v", err)
+	}
+	if len(sentVoice.Media.Waveform) == 0 || sentVoice.Media.Duration < 0.2 {
+		t.Fatalf("unexpected encoded voice metadata: dur=%v waveformLen=%d", sentVoice.Media.Duration, len(sentVoice.Media.Waveform))
+	}
+
+	// 7. Starting and cancelling a recording must discard without adding a message.
+	countAfterSend := len(mgr.State.Messages.Peek())
+	mgr.StartVoiceRecording()
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		return mgr.State.RecordingVoice.Peek() && mgr.State.RecordingDuration.Peek() >= 0.1
+	}, "second voice recording started")
+	mgr.CancelVoiceRecording()
+	waitUntil(t, disp, 1*time.Second, func() bool {
+		return !mgr.State.RecordingVoice.Peek()
+	}, "voice recording canceled")
+	time.Sleep(80 * time.Millisecond)
+	disp.Drain()
+	if got := len(mgr.State.Messages.Peek()); got != countAfterSend {
+		t.Fatalf("expected cancel to add 0 messages, got %d vs %d", got, countAfterSend)
+	}
 }

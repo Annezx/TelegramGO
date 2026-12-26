@@ -17,9 +17,20 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Annezx/TelegramGO/internal/audiox"
 	"github.com/Annezx/TelegramGO/internal/backend"
 	"github.com/Annezx/TelegramGO/internal/domain"
 )
+
+func demoVoiceWaveform() []byte {
+	bars := []uint8{
+		4, 7, 11, 18, 25, 29, 22, 14, 8, 5,
+		9, 16, 24, 31, 28, 19, 12, 7, 10, 17,
+		26, 30, 27, 21, 13, 6, 4, 11, 19, 25,
+		28, 23, 15, 9, 6, 3,
+	}
+	return domain.PackWaveform(bars)
+}
 
 // SeedAccounts returns initial multi-account demo profiles for offline UI preview and tests.
 func SeedAccounts() []domain.AccountProfile {
@@ -296,6 +307,24 @@ func (c *Client) seedData() {
 			{ID: 201, Peer: p2, SenderName: "Alex Chen", Outgoing: true, Date: now.Add(-40 * time.Minute), Text: "MyGo 1.0 的 RichText + DecodeBitmapScaled 写富媒体气泡太顺手了。", Status: domain.StatusRead},
 			{ID: 202, Peer: p2, SenderName: "Egoist", Outgoing: false, Date: now.Add(-25 * time.Minute), Text: "记得对解码后的位图做 LRU 上限控制，切号也能秒回收内存。", Status: domain.StatusRead},
 			{ID: 203, Peer: p2, SenderName: "Egoist", Outgoing: false, Date: now.Add(-18 * time.Minute), Text: "试试 ui.RichText 渲染粗体、代码片段和链接，还能点开隐藏剧透。", Status: domain.StatusSent},
+			{
+				ID:         204,
+				Peer:       p2,
+				SenderName: "Egoist",
+				Outgoing:   false,
+				Date:       now.Add(-14 * time.Minute),
+				Status:     domain.StatusSent,
+				Media: &domain.MediaAttachment{
+					Kind:       domain.MediaVoice,
+					IsDocument: true,
+					FileKey:    "mock_voice_egoist_204",
+					FileName:   "voice_egoist.ogg",
+					MimeType:   "audio/ogg",
+					SizeBytes:  13420,
+					Duration:   3.2,
+					Waveform:   demoVoiceWaveform(),
+				},
+			},
 		}
 		c.messages[p3.String()] = []domain.Message{
 			{ID: 301, Peer: p3, SenderName: "Go & MTProto 技术周刊", Outgoing: false, Date: now.Add(-5 * time.Hour), Text: "本期聚焦：纯 Go SQLite FTS5 + gotd/td 离线缓存与分片媒体传输。", Status: domain.StatusRead},
@@ -700,7 +729,56 @@ func (c *Client) SendMedia(_ context.Context, peer domain.PeerKey, filePath stri
 	return &msg, nil
 }
 
-// DownloadMedia generates a real demo PNG image, animated video clip, or sample document at destPath for offline preview.
+// SendVoice simulates uploading a recorded Ogg Opus voice message in mock mode.
+func (c *Client) SendVoice(_ context.Context, peer domain.PeerKey, filePath string, durationSec float64, waveform []byte, replyToID int64, randomID int64, onProgress func(float64)) (*domain.Message, error) {
+	stat, err := os.Stat(filePath)
+	if err != nil {
+		return nil, err
+	}
+	if onProgress != nil {
+		onProgress(0.45)
+		if c.syncDelay > 0 {
+			time.Sleep(c.syncDelay / 2)
+		}
+		onProgress(0.9)
+	}
+	baseName := filepath.Base(filePath)
+	c.mu.Lock()
+	c.nextMsgID++
+	msg := domain.Message{
+		ID:         c.nextMsgID,
+		Peer:       peer,
+		SenderID:   c.account.UserID,
+		SenderName: c.account.DisplayName(),
+		Outgoing:   true,
+		Date:       time.Now(),
+		ReplyToID:  replyToID,
+		Status:     domain.StatusSent,
+		RandomID:   randomID,
+		Media: &domain.MediaAttachment{
+			Kind:       domain.MediaVoice,
+			IsDocument: true,
+			FileKey:    fmt.Sprintf("mock_voice_upload_%d_%s", c.nextMsgID, baseName),
+			FileName:   baseName,
+			MimeType:   "audio/ogg",
+			SizeBytes:  stat.Size(),
+			Duration:   durationSec,
+			Waveform:   append([]byte(nil), waveform...),
+			LocalPath:  filePath,
+			Progress:   1,
+		},
+	}
+	c.messages[peer.String()] = append(c.messages[peer.String()], msg)
+	c.refreshDialogSummaryLocked(peer)
+	c.mu.Unlock()
+
+	if onProgress != nil {
+		onProgress(1)
+	}
+	return &msg, nil
+}
+
+// DownloadMedia generates a real demo PNG image, animated video clip, Ogg Opus voice note, or sample document at destPath.
 func (c *Client) DownloadMedia(_ context.Context, media domain.MediaAttachment, destPath string, onProgress func(float64)) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o700); err != nil {
 		return "", err
@@ -722,6 +800,10 @@ func (c *Client) DownloadMedia(_ context.Context, media domain.MediaAttachment, 
 		}
 	case domain.MediaVideo:
 		if err := writeDemoAnimatedGIF(destPath, 320, 180, 24); err != nil {
+			return "", err
+		}
+	case domain.MediaVoice:
+		if _, _, err := audiox.SynthesizeDemoVoiceOgg(destPath); err != nil {
 			return "", err
 		}
 	default:
@@ -1009,7 +1091,11 @@ func (c *Client) refreshDialogSummaryLocked(peer domain.PeerKey) {
 			if last.Text != "" {
 				c.dialogs[i].LastMessageText = last.Text
 			} else if last.Media != nil {
-				c.dialogs[i].LastMessageText = "[" + last.Media.FileName + "]"
+				if last.Media.Kind == domain.MediaVoice {
+					c.dialogs[i].LastMessageText = "[语音消息]"
+				} else {
+					c.dialogs[i].LastMessageText = "[" + last.Media.FileName + "]"
+				}
 			}
 			return
 		}
