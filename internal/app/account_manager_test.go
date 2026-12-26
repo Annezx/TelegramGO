@@ -1,18 +1,22 @@
 package app_test
 
 import (
+	"context"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo/plugins/audiocapture"
 
 	"github.com/Annezx/TelegramGO/internal/app"
+	"github.com/Annezx/TelegramGO/internal/backend"
 	"github.com/Annezx/TelegramGO/internal/backend/mock"
 	"github.com/Annezx/TelegramGO/internal/domain"
 	"github.com/Annezx/TelegramGO/internal/storage"
@@ -779,4 +783,143 @@ func TestVoiceMessageRecordingPlaybackAndSeek(t *testing.T) {
 	if got := len(mgr.State.Messages.Peek()); got != countAfterSend {
 		t.Fatalf("expected cancel to add 0 messages, got %d vs %d", got, countAfterSend)
 	}
+}
+
+type gatedAuthBackend struct {
+	backend.Backend
+	connectDelay time.Duration
+	connectFail  error
+	qrNeeds2FA   bool
+
+	mu        sync.Mutex
+	connected bool
+}
+
+func (g *gatedAuthBackend) Connect(ctx context.Context, onEvent func(domain.Event)) error {
+	if g.connectDelay > 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(g.connectDelay):
+		}
+	}
+	if g.connectFail != nil {
+		return g.connectFail
+	}
+	g.mu.Lock()
+	g.connected = true
+	g.mu.Unlock()
+	return g.Backend.Connect(ctx, onEvent)
+}
+
+func (g *gatedAuthBackend) SendCode(ctx context.Context, phone string) (domain.SentCodeInfo, error) {
+	g.mu.Lock()
+	ok := g.connected
+	g.mu.Unlock()
+	if !ok {
+		return domain.SentCodeInfo{}, errors.New("MTProto 客户端尚未连接")
+	}
+	return g.Backend.SendCode(ctx, phone)
+}
+
+func (g *gatedAuthBackend) StartQRLogin(ctx context.Context, onToken func(url string, expiresAt time.Time)) (bool, string, *domain.AccountProfile, error) {
+	g.mu.Lock()
+	ok := g.connected
+	g.mu.Unlock()
+	if !ok {
+		return false, "", nil, errors.New("MTProto 客户端尚未连接")
+	}
+	if g.qrNeeds2FA {
+		if onToken != nil {
+			onToken("tg://login?token=qr_2fa_demo", time.Now().Add(30*time.Second))
+		}
+		select {
+		case <-ctx.Done():
+			return false, "", nil, ctx.Err()
+		case <-time.After(40 * time.Millisecond):
+		}
+		return true, "QR 云密码提示", nil, nil
+	}
+	return g.Backend.StartQRLogin(ctx, onToken)
+}
+
+func TestSubmitPhoneAndQRWaitForMTProtoConnect(t *testing.T) {
+	reg, err := storage.OpenRegistry(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenRegistry: %v", err)
+	}
+	disp := newQueueDispatcher()
+	baseFactory := mock.NewFactory(mock.WithSyncDelay(0), mock.WithAutoReply(false))
+
+	var mu sync.Mutex
+	failNextConnect := true
+	qrNeeds2FA := false
+
+	factory := func(cfg backend.Config) (backend.Backend, error) {
+		base, err := baseFactory(cfg)
+		if err != nil {
+			return nil, err
+		}
+		mu.Lock()
+		fail := failNextConnect
+		failNextConnect = false
+		need2FA := qrNeeds2FA
+		mu.Unlock()
+		var failErr error
+		if fail {
+			failErr = errors.New("proxy dial refused")
+		}
+		return &gatedAuthBackend{
+			Backend:      base,
+			connectDelay: 80 * time.Millisecond,
+			connectFail:  failErr,
+			qrNeeds2FA:   need2FA,
+		}, nil
+	}
+
+	mgr, err := app.NewAccountManager(app.ManagerOptions{
+		Registry:        reg,
+		Factory:         factory,
+		Dispatcher:      disp,
+		DisconnectGrace: 0,
+		MockMode:        true,
+	})
+	if err != nil {
+		t.Fatalf("NewAccountManager: %v", err)
+	}
+	defer mgr.Close()
+
+	// 1. First dial fails cleanly with the real error and discards the dead pendingAuth session.
+	mgr.OpenAddAccountModal()
+	disp.Drain()
+	mgr.State.AuthPhone.Set("+86 13800138000")
+	mgr.SubmitPhone()
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		return !mgr.State.AuthLoading.Peek() && strings.Contains(mgr.State.AuthError.Peek(), "proxy dial refused")
+	}, "early connect error surfaced cleanly")
+
+	// 2. Next SubmitPhone creates a fresh session, waits for the 80ms MTProto connect, and succeeds on FIRST click!
+	mgr.SubmitPhone()
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		return !mgr.State.AuthLoading.Peek() && mgr.State.AuthStep.Peek() == domain.AuthStepCode
+	}, "SubmitPhone succeeded on first click after waiting for slow Connect")
+	if got := mgr.State.AuthError.Peek(); got != "" {
+		t.Fatalf("unexpected AuthError on first-click SubmitPhone: %q", got)
+	}
+
+	// 3. QR login on a brand-new slow-connecting session also waits cleanly and handles 2FA password step.
+	mgr.CancelPendingAuth()
+	disp.Drain()
+	mu.Lock()
+	qrNeeds2FA = true
+	mu.Unlock()
+
+	mgr.OpenAddAccountModal()
+	disp.Drain()
+	mgr.StartQRAuth()
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		return mgr.State.AuthStep.Peek() == domain.AuthStepPassword &&
+			mgr.State.AuthPasswordHint.Peek() == "QR 云密码提示" &&
+			!mgr.State.AuthLoading.Peek()
+	}, "QR login waited for MTProto connect and transitioned cleanly to 2FA password step")
 }

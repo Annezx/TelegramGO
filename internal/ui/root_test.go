@@ -1,6 +1,7 @@
 package tgview_test
 
 import (
+	"context"
 	"image"
 	"image/png"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/Annezx/TelegramGO/internal/app"
+	"github.com/Annezx/TelegramGO/internal/backend"
 	"github.com/Annezx/TelegramGO/internal/backend/mock"
 	"github.com/Annezx/TelegramGO/internal/domain"
 	"github.com/Annezx/TelegramGO/internal/storage"
@@ -1177,6 +1179,141 @@ func TestVoiceMessageUIAndAccountPopoverGlass(t *testing.T) {
 	}
 	tester.Frame()
 	saveSnap("dark_voice_and_account_popover.png", tester.Image())
+
+	if disposed := tester.DisposedMemos(); len(disposed) > 0 {
+		t.Fatalf("found disposed memos still referenced: %v", disposed)
+	}
+}
+
+type holdQRBackend struct {
+	backend.Backend
+}
+
+func (h *holdQRBackend) StartQRLogin(ctx context.Context, onToken func(url string, expiresAt time.Time)) (bool, string, *domain.AccountProfile, error) {
+	if onToken != nil {
+		onToken("tg://login?token=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA", time.Now().Add(30*time.Second))
+	}
+	<-ctx.Done()
+	return false, "", nil, ctx.Err()
+}
+
+func TestQRLoginRendersVisualQRCodeNotRawLink(t *testing.T) {
+	reg, err := storage.OpenRegistry(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenRegistry: %v", err)
+	}
+
+	baseFactory := mock.NewFactory(mock.WithSyncDelay(0), mock.WithAutoReply(false))
+	factory := func(cfg backend.Config) (backend.Backend, error) {
+		b, err := baseFactory(cfg)
+		if err != nil {
+			return nil, err
+		}
+		return &holdQRBackend{Backend: b}, nil
+	}
+
+	mgr, err := app.NewAccountManager(app.ManagerOptions{
+		Registry:        reg,
+		Factory:         factory,
+		DisconnectGrace: 0,
+		SeedAccounts:    mock.SeedAccounts(),
+		MockMode:        true,
+	})
+	if err != nil {
+		t.Fatalf("NewAccountManager: %v", err)
+	}
+	defer mgr.Close()
+
+	tester := ui.NewTester(tgview.RootView(mgr), 1120, 720)
+	defer tester.Close()
+
+	mgr.Start()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tester.Frame()
+		if tester.HasText("TelegramGO 核心开发组") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Open Add Account modal and switch to QR login.
+	mgr.OpenAddAccountModal()
+	tester.Frame()
+	if err := tester.Click("扫码登录 (QR)"); err != nil {
+		t.Fatalf("click QR login button: %v", err)
+	}
+
+	var qrRect ui.Rect
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tester.Frame()
+		if r, ok := tester.Find("登录二维码"); ok && r.W >= 180 && r.H >= 180 {
+			qrRect = r
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if qrRect.W < 180 || qrRect.H < 180 {
+		t.Fatalf("expected rendered QR code box >= 180x180, got %+v", qrRect)
+	}
+
+	// Regression check: raw tg://login link must NOT be shown as visible text in place of the QR code.
+	if tester.HasText("tg://login") {
+		t.Fatalf("expected visual QR code rather than raw tg://login URL text")
+	}
+
+	// Verify rendered pixels inside the QR bounds contain dark QR modules, pure white quiet zone, and Telegram blue emblem.
+	img := tester.Image()
+	var darkPixels, lightPixels, blueEmblemPixels int
+	for y := int(qrRect.Y); y < int(qrRect.Y+qrRect.H); y++ {
+		for x := int(qrRect.X); x < int(qrRect.X+qrRect.W); x++ {
+			c := img.RGBAAt(x, y)
+			if c.R < 35 && c.G < 45 && c.B < 65 {
+				darkPixels++
+			} else if c.R > 240 && c.G > 240 && c.B > 240 {
+				lightPixels++
+			} else if c.B > 200 && c.G > 140 && c.R < 80 {
+				blueEmblemPixels++
+			}
+		}
+	}
+	if darkPixels < 2500 || lightPixels < 4000 || blueEmblemPixels < 200 {
+		t.Fatalf("expected rich QR code modules + quiet zone + blue center emblem, got dark=%d light=%d blue=%d",
+			darkPixels, lightPixels, blueEmblemPixels)
+	}
+
+	snapDir := os.Getenv("TELEGRAMGO_SNAPSHOT_DIR")
+	saveSnap := func(name string, snap image.Image) {
+		if snapDir == "" {
+			return
+		}
+		_ = os.MkdirAll(snapDir, 0o755)
+		f, err := os.Create(filepath.Join(snapDir, name))
+		if err != nil {
+			t.Fatalf("create snapshot %s: %v", name, err)
+		}
+		defer f.Close()
+		if err := png.Encode(f, snap); err != nil {
+			t.Fatalf("encode snapshot %s: %v", name, err)
+		}
+	}
+	saveSnap("light_qr_login.png", img)
+
+	// Capture Dark Mode QR card render too to verify crisp white card contrast.
+	tester.SetDark(true)
+	tester.Frame()
+	saveSnap("dark_qr_login.png", tester.Image())
+
+	// Switch back to phone login cleanly (must cancel in-flight QR goroutine).
+	if err := tester.Click("改用手机号登录"); err != nil {
+		t.Fatalf("click switch back to phone login: %v", err)
+	}
+	tester.Frame()
+	if _, ok := tester.Find("手机号"); !ok {
+		t.Fatalf("expected phone input after switching back from QR login")
+	}
 
 	if disposed := tester.DisposedMemos(); len(disposed) > 0 {
 		t.Fatalf("found disposed memos still referenced: %v", disposed)

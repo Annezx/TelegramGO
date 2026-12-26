@@ -53,6 +53,8 @@ type Client struct {
 	onEvent      func(domain.Event)
 	cancel       context.CancelFunc
 	readyCh      chan struct{}
+	readyClosed  bool
+	connectErr   error
 	connected    bool
 	accessHashes map[domain.PeerKey]int64
 	peerTitles   map[domain.PeerKey]string
@@ -68,6 +70,7 @@ func NewClient(cfg backend.Config) (*Client, error) {
 	c := &Client{
 		cfg:          cfg,
 		dispatcher:   tg.NewUpdateDispatcher(),
+		readyCh:      make(chan struct{}),
 		accessHashes: make(map[domain.PeerKey]int64),
 		peerTitles:   make(map[domain.PeerKey]string),
 	}
@@ -99,12 +102,16 @@ func NewClient(cfg backend.Config) (*Client, error) {
 // Connect establishes the MTProto session and blocks until ctx is canceled or Disconnect is called.
 func (c *Client) Connect(ctx context.Context, onEvent func(domain.Event)) error {
 	runCtx, cancel := context.WithCancel(ctx)
-	ready := make(chan struct{})
 
 	c.mu.Lock()
+	if c.readyCh == nil || c.readyClosed {
+		c.readyCh = make(chan struct{})
+		c.readyClosed = false
+	}
+	ready := c.readyCh
+	c.connectErr = nil
 	c.onEvent = onEvent
 	c.cancel = cancel
-	c.readyCh = ready
 	c.mu.Unlock()
 
 	c.emit(domain.Event{Kind: domain.EventConnectionChanged, Connection: domain.ConnConnecting})
@@ -113,7 +120,11 @@ func (c *Client) Connect(ctx context.Context, onEvent func(domain.Event)) error 
 		c.mu.Lock()
 		c.api = c.client.API()
 		c.connected = true
-		close(ready)
+		c.connectErr = nil
+		if !c.readyClosed && c.readyCh == ready {
+			close(ready)
+			c.readyClosed = true
+		}
 		c.mu.Unlock()
 
 		status, err := c.client.Auth().Status(ctx)
@@ -155,6 +166,13 @@ func (c *Client) Connect(ctx context.Context, onEvent func(domain.Event)) error 
 	c.mu.Lock()
 	c.connected = false
 	c.api = nil
+	if !c.readyClosed && c.readyCh == ready {
+		if err != nil && !errors.Is(err, context.Canceled) {
+			c.connectErr = err
+		}
+		close(ready)
+		c.readyClosed = true
+	}
 	c.mu.Unlock()
 
 	if errors.Is(err, context.Canceled) {
@@ -194,10 +212,13 @@ func (c *Client) waitReady(ctx context.Context) (*tg.Client, error) {
 	case <-ready:
 		c.mu.RLock()
 		defer c.mu.RUnlock()
-		if c.api == nil {
-			return nil, errors.New("MTProto 客户端已断开")
+		if c.api != nil {
+			return c.api, nil
 		}
-		return c.api, nil
+		if c.connectErr != nil {
+			return nil, fmt.Errorf("MTProto 连接失败: %w", c.connectErr)
+		}
+		return nil, errors.New("MTProto 客户端已断开")
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -282,13 +303,15 @@ func (c *Client) SignInPassword(ctx context.Context, password string) (*domain.A
 	return &profile, nil
 }
 
-// StartQRLogin runs Telegram's QR login flow and refreshes tokens automatically.
-func (c *Client) StartQRLogin(ctx context.Context, onToken func(url string, expiresAt time.Time)) (*domain.AccountProfile, error) {
+// StartQRLogin runs Telegram's QR login flow, handling cross-DC migration, token refresh, and 2FA password challenges.
+func (c *Client) StartQRLogin(ctx context.Context, onToken func(url string, expiresAt time.Time)) (bool, string, *domain.AccountProfile, error) {
 	api, err := c.waitReady(ctx)
 	if err != nil {
-		return nil, err
+		return false, "", nil, err
 	}
-	qr := qrlogin.NewQR(api, c.cfg.Credentials.APIID, c.cfg.Credentials.APIHash, qrlogin.Options{})
+	qr := qrlogin.NewQR(api, c.cfg.Credentials.APIID, c.cfg.Credentials.APIHash, qrlogin.Options{
+		Migrate: c.client.MigrateTo,
+	})
 	res, err := qr.Auth(ctx, c.qrSignal, func(ctx context.Context, token qrlogin.Token) error {
 		if onToken != nil {
 			onToken(token.URL(), token.Expires())
@@ -296,10 +319,17 @@ func (c *Client) StartQRLogin(ctx context.Context, onToken func(url string, expi
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		if tgerr.Is(err, "SESSION_PASSWORD_NEEDED") {
+			hint := ""
+			if pwd, perr := api.AccountGetPassword(ctx); perr == nil {
+				hint = pwd.Hint
+			}
+			return true, hint, nil, nil
+		}
+		return false, "", nil, err
 	}
 	profile := authToProfile(c.cfg.Account.ID, res, c.cfg.Account.Proxy)
-	return &profile, nil
+	return false, "", &profile, nil
 }
 
 // LogOut revokes the server-side MTProto session and disconnects.

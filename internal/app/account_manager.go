@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -74,6 +75,11 @@ type pendingAuthSession struct {
 	accountID     domain.AccountID
 	backend       backend.Backend
 	cancel        context.CancelFunc
+	qrCancel      context.CancelFunc
+	connectedCh   chan struct{}
+	connectDone   chan struct{}
+	connectErr    error
+	cfgSig        string
 	phoneCodeHash string
 	phone         string
 }
@@ -230,8 +236,16 @@ func (m *AccountManager) Close() {
 	m.rootCancel()
 	m.mu.Lock()
 	m.closed = true
-	if m.pendingAuth != nil && m.pendingAuth.cancel != nil {
-		m.pendingAuth.cancel()
+	if m.pendingAuth != nil {
+		if m.pendingAuth.qrCancel != nil {
+			m.pendingAuth.qrCancel()
+		}
+		if m.pendingAuth.cancel != nil {
+			m.pendingAuth.cancel()
+		}
+		if m.pendingAuth.backend != nil {
+			_ = m.pendingAuth.backend.Disconnect()
+		}
 		m.pendingAuth = nil
 	}
 	for _, rt := range m.runtimes {
@@ -1055,38 +1069,98 @@ func (m *AccountManager) CancelPendingAuth() {
 	m.pendingAuth = nil
 	m.mu.Unlock()
 
-	if pa != nil {
-		if pa.cancel != nil {
-			pa.cancel()
-		}
-		if pa.backend != nil {
-			_ = pa.backend.Disconnect()
-		}
-		_ = m.registry.RemoveAccountDir(pa.accountID)
-	}
+	m.cleanupPendingAuth(pa)
 	m.post(func() {
 		m.State.ShowAddAccount.Set(false)
 		m.State.AuthLoading.Set(false)
 		m.State.AuthError.Set("")
+		m.State.AuthQRURL.Set("")
 	})
 }
 
-func (m *AccountManager) ensurePendingAuth() (*pendingAuthSession, error) {
+// SwitchAuthToPhone cancels any in-flight QR login loop and switches the login card back to phone entry.
+func (m *AccountManager) SwitchAuthToPhone() {
+	m.mu.Lock()
+	var qrCancel context.CancelFunc
+	if m.pendingAuth != nil {
+		qrCancel = m.pendingAuth.qrCancel
+		m.pendingAuth.qrCancel = nil
+	}
+	m.mu.Unlock()
+	if qrCancel != nil {
+		qrCancel()
+	}
+	m.post(func() {
+		m.State.AuthLoading.Set(false)
+		m.State.AuthError.Set("")
+		m.State.AuthQRURL.Set("")
+		m.State.AuthStep.Set(domain.AuthStepPhone)
+	})
+}
+
+func (m *AccountManager) cleanupPendingAuth(pa *pendingAuthSession) {
+	if pa == nil {
+		return
+	}
+	if pa.qrCancel != nil {
+		pa.qrCancel()
+	}
+	if pa.cancel != nil {
+		pa.cancel()
+	}
+	if pa.backend != nil {
+		_ = pa.backend.Disconnect()
+	}
+	_ = m.registry.RemoveAccountDir(pa.accountID)
+}
+
+func pendingAuthConfigSignature(cfg storage.GlobalConfig) string {
+	p := cfg.GlobalProxy
+	return fmt.Sprintf("%d|%s|%s|%s|%d|%s|%s|%s",
+		cfg.Credentials.APIID, cfg.Credentials.APIHash,
+		p.Type, p.Host, p.Port, p.Username, p.Password, p.Secret)
+}
+
+func isChanClosed(ch <-chan struct{}) bool {
+	if ch == nil {
+		return true
+	}
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *AccountManager) ensurePendingAuth(ctx context.Context) (*pendingAuthSession, error) {
+	cfg := m.registry.Snapshot()
+	cfgSig := pendingAuthConfigSignature(cfg)
+
+	var stale *pendingAuthSession
+
 	m.mu.Lock()
 	if m.pendingAuth != nil {
 		pa := m.pendingAuth
-		m.mu.Unlock()
-		return pa, nil
+		if !isChanClosed(pa.connectDone) && pa.cfgSig == cfgSig {
+			m.mu.Unlock()
+			if err := m.waitPendingAuthConnected(ctx, pa); err != nil {
+				return nil, err
+			}
+			return pa, nil
+		}
+		stale = pa
+		m.pendingAuth = nil
 	}
 
 	accID := domain.AccountID(fmt.Sprintf("acc_%d", time.Now().UnixNano()))
 	dir, err := m.registry.EnsureAccountDir(accID)
 	if err != nil {
 		m.mu.Unlock()
+		m.cleanupPendingAuth(stale)
 		return nil, err
 	}
 	sess := storage.NewEncryptedSessionFile(m.registry.BaseDir(), dir)
-	cfg := m.registry.Snapshot()
 	b, err := m.factory(backend.Config{
 		Account:      domain.AccountProfile{ID: accID},
 		GlobalProxy:  cfg.GlobalProxy,
@@ -1095,33 +1169,112 @@ func (m *AccountManager) ensurePendingAuth() (*pendingAuthSession, error) {
 	})
 	if err != nil {
 		m.mu.Unlock()
+		m.cleanupPendingAuth(stale)
 		_ = m.registry.RemoveAccountDir(accID)
 		return nil, err
 	}
 	authCtx, cancel := context.WithCancel(m.rootCtx)
 	pa := &pendingAuthSession{
-		accountID: accID,
-		backend:   b,
-		cancel:    cancel,
+		accountID:   accID,
+		backend:     b,
+		cancel:      cancel,
+		connectedCh: make(chan struct{}),
+		connectDone: make(chan struct{}),
+		cfgSig:      cfgSig,
 	}
 	m.pendingAuth = pa
 	m.mu.Unlock()
 
+	if stale != nil {
+		m.cleanupPendingAuth(stale)
+	}
+
+	var markConnected sync.Once
 	go func() {
-		_ = b.Connect(authCtx, func(domain.Event) {})
+		connErr := b.Connect(authCtx, func(ev domain.Event) {
+			if ev.Kind == domain.EventConnectionChanged && ev.Connection == domain.ConnConnected {
+				markConnected.Do(func() {
+					close(pa.connectedCh)
+				})
+			}
+		})
+		m.mu.Lock()
+		pa.connectErr = connErr
+		m.mu.Unlock()
+		close(pa.connectDone)
 	}()
+
+	if err := m.waitPendingAuthConnected(ctx, pa); err != nil {
+		return nil, err
+	}
 	return pa, nil
+}
+
+func (m *AccountManager) waitPendingAuthConnected(ctx context.Context, pa *pendingAuthSession) error {
+	select {
+	case <-pa.connectDone:
+		return m.failPendingAuth(pa)
+	default:
+	}
+
+	select {
+	case <-pa.connectedCh:
+		return nil
+	case <-pa.connectDone:
+		return m.failPendingAuth(pa)
+	case <-ctx.Done():
+		m.discardPendingAuth(pa)
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return errors.New("连接 Telegram 服务器超时，请检查网络或代理设置")
+		}
+		return ctx.Err()
+	}
+}
+
+func (m *AccountManager) failPendingAuth(pa *pendingAuthSession) error {
+	m.mu.Lock()
+	err := pa.connectErr
+	if m.pendingAuth == pa {
+		m.pendingAuth = nil
+	}
+	m.mu.Unlock()
+	m.cleanupPendingAuth(pa)
+	if err != nil && !errors.Is(err, context.Canceled) {
+		return fmt.Errorf("连接 Telegram 失败: %w", err)
+	}
+	return errors.New("MTProto 连接已中断，请重试")
+}
+
+func (m *AccountManager) discardPendingAuth(pa *pendingAuthSession) {
+	m.mu.Lock()
+	isCurrent := m.pendingAuth == pa
+	if isCurrent {
+		m.pendingAuth = nil
+	}
+	m.mu.Unlock()
+	if isCurrent {
+		m.cleanupPendingAuth(pa)
+	}
 }
 
 // SubmitPhone sends a Telegram verification code for a new account.
 func (m *AccountManager) SubmitPhone() {
 	phone := strings.TrimSpace(m.State.AuthPhone.Peek())
+	if phone == "" {
+		m.post(func() {
+			m.State.AuthError.Set("请输入有效的国际手机号（例如 +86 13800138000）")
+		})
+		return
+	}
 	m.post(func() {
 		m.State.AuthLoading.Set(true)
 		m.State.AuthError.Set("")
 	})
 	go func() {
-		pa, err := m.ensurePendingAuth()
+		ctx, cancel := context.WithTimeout(m.rootCtx, 30*time.Second)
+		defer cancel()
+
+		pa, err := m.ensurePendingAuth(ctx)
 		if err != nil {
 			m.post(func() {
 				m.State.AuthLoading.Set(false)
@@ -1129,8 +1282,6 @@ func (m *AccountManager) SubmitPhone() {
 			})
 			return
 		}
-		ctx, cancel := context.WithTimeout(m.rootCtx, 20*time.Second)
-		defer cancel()
 		info, err := pa.backend.SendCode(ctx, phone)
 		if err != nil {
 			m.post(func() {
@@ -1236,8 +1387,20 @@ func (m *AccountManager) SubmitAuthPassword() {
 	}()
 }
 
-// StartQRAuth begins QR login inside the auth view/modal.
+// StartQRAuth begins QR login inside the auth view/modal, waiting for MTProto connection first
+// and handling cross-DC migration, token refresh, and 2FA password prompts.
 func (m *AccountManager) StartQRAuth() {
+	m.mu.Lock()
+	var prevQRCancel context.CancelFunc
+	if m.pendingAuth != nil {
+		prevQRCancel = m.pendingAuth.qrCancel
+		m.pendingAuth.qrCancel = nil
+	}
+	m.mu.Unlock()
+	if prevQRCancel != nil {
+		prevQRCancel()
+	}
+
 	m.post(func() {
 		m.State.AuthStep.Set(domain.AuthStepQR)
 		m.State.AuthLoading.Set(true)
@@ -1245,7 +1408,10 @@ func (m *AccountManager) StartQRAuth() {
 		m.State.AuthQRURL.Set("")
 	})
 	go func() {
-		pa, err := m.ensurePendingAuth()
+		connectCtx, connectCancel := context.WithTimeout(m.rootCtx, 30*time.Second)
+		defer connectCancel()
+
+		pa, err := m.ensurePendingAuth(connectCtx)
 		if err != nil {
 			m.post(func() {
 				m.State.AuthLoading.Set(false)
@@ -1253,21 +1419,51 @@ func (m *AccountManager) StartQRAuth() {
 			})
 			return
 		}
-		ctx, cancel := context.WithTimeout(m.rootCtx, 2*time.Minute)
-		defer cancel()
-		profile, err := pa.backend.StartQRLogin(ctx, func(url string, _ time.Time) {
+
+		qrCtx, qrCancel := context.WithTimeout(m.rootCtx, 3*time.Minute)
+		m.mu.Lock()
+		if m.pendingAuth != pa {
+			m.mu.Unlock()
+			qrCancel()
+			return
+		}
+		if pa.qrCancel != nil {
+			pa.qrCancel()
+		}
+		pa.qrCancel = qrCancel
+		m.mu.Unlock()
+		defer qrCancel()
+
+		needsPwd, hint, profile, err := pa.backend.StartQRLogin(qrCtx, func(url string, _ time.Time) {
 			m.post(func() {
-				m.State.AuthLoading.Set(false)
-				m.State.AuthQRURL.Set(url)
+				if m.State.AuthStep.Peek() == domain.AuthStepQR {
+					m.State.AuthLoading.Set(false)
+					m.State.AuthQRURL.Set(url)
+				}
 			})
 		})
 		if err != nil {
-			if ctx.Err() == nil {
-				m.post(func() {
-					m.State.AuthLoading.Set(false)
-					m.State.AuthError.Set(err.Error())
-				})
+			if errors.Is(err, context.Canceled) {
+				return
 			}
+			msg := err.Error()
+			if errors.Is(err, context.DeadlineExceeded) {
+				msg = "二维码登录已超时，请点击「刷新二维码」重试"
+			}
+			m.post(func() {
+				m.State.AuthLoading.Set(false)
+				m.State.AuthError.Set(msg)
+			})
+			return
+		}
+		if needsPwd {
+			m.post(func() {
+				m.State.AuthLoading.Set(false)
+				m.State.AuthQRURL.Set("")
+				m.State.AuthPassword.Set("")
+				m.State.AuthPasswordHint.Set(hint)
+				m.State.AuthStep.Set(domain.AuthStepPassword)
+			})
 			return
 		}
 		m.finishLogin(pa, profile)
@@ -1287,6 +1483,10 @@ func (m *AccountManager) finishLogin(pa *pendingAuthSession, profile *domain.Acc
 		m.pendingAuth = nil
 	}
 	// Close the temporary auth-stage connection cleanly; SwitchAccount will connect it as the active runtime.
+	if pa.qrCancel != nil {
+		pa.qrCancel()
+		pa.qrCancel = nil
+	}
 	if pa.cancel != nil {
 		pa.cancel()
 	}
@@ -1302,6 +1502,7 @@ func (m *AccountManager) finishLogin(pa *pendingAuthSession, profile *domain.Acc
 	m.refreshAccountListAsync()
 	m.post(func() {
 		m.State.AuthLoading.Set(false)
+		m.State.AuthQRURL.Set("")
 		m.State.ShowAddAccount.Set(false)
 	})
 	m.SwitchAccount(profile.ID)

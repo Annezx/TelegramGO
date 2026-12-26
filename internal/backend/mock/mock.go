@@ -519,18 +519,18 @@ func (c *Client) SignInPassword(_ context.Context, password string) (*domain.Acc
 }
 
 // StartQRLogin emits a simulated tg://login token and authorizes after a short demo delay.
-func (c *Client) StartQRLogin(ctx context.Context, onToken func(url string, expiresAt time.Time)) (*domain.AccountProfile, error) {
+func (c *Client) StartQRLogin(ctx context.Context, onToken func(url string, expiresAt time.Time)) (bool, string, *domain.AccountProfile, error) {
 	tokenURL := fmt.Sprintf("tg://login?token=demo_%d", time.Now().Unix())
 	if onToken != nil {
 		onToken(tokenURL, time.Now().Add(30*time.Second))
 	}
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return false, "", nil, ctx.Err()
 	case <-time.After(2 * time.Second):
 	}
 	profile := c.buildSignedInProfile("+86 186 0000 2026")
-	return &profile, nil
+	return false, "", &profile, nil
 }
 
 func (c *Client) buildSignedInProfile(phone string) domain.AccountProfile {

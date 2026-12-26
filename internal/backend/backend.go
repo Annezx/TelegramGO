@@ -27,7 +27,8 @@ type Backend interface {
 	SignInPassword(ctx context.Context, password string) (*domain.AccountProfile, error)
 
 	// StartQRLogin starts Telegram QR login, invoking onToken whenever the QR URL refreshes.
-	StartQRLogin(ctx context.Context, onToken func(url string, expiresAt time.Time)) (*domain.AccountProfile, error)
+	// If the account has 2FA enabled, needsPassword is true and passwordHint holds the server hint.
+	StartQRLogin(ctx context.Context, onToken func(url string, expiresAt time.Time)) (needsPassword bool, passwordHint string, profile *domain.AccountProfile, err error)
 
 	// LogOut terminates the remote Telegram session for this account.
 	LogOut(ctx context.Context) error
