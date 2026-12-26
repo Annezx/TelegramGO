@@ -1,6 +1,7 @@
 package main
 
 import (
+	_ "embed"
 	"flag"
 	"log"
 	"os"
@@ -18,6 +19,9 @@ import (
 	"github.com/Annezx/TelegramGO/internal/storage"
 	tgview "github.com/Annezx/TelegramGO/internal/ui"
 )
+
+//go:embed resources/icon.png
+var appIconPNG []byte
 
 func main() {
 	mockFlag := flag.Bool("mock", false, "以多账号离线演示模式启动（无需 Telegram API 凭证）")
@@ -116,6 +120,7 @@ func main() {
 			BackgroundColor:   "light-dark(#EEF3F8, #0D1420)",
 			Content:           ui.View(tgview.RootView(mgr)),
 		})
+		_ = win.SetIcon(appIconPNG)
 		mgr.SetWindowController(win)
 		mgr.SetWindowMaximized(win.IsMaximized())
 		win.OnMaximize(func() { mgr.SetWindowMaximized(true) })
