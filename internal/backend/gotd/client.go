@@ -1062,42 +1062,72 @@ func (c *Client) MarkRead(ctx context.Context, peer domain.PeerKey, maxID int64)
 	return err
 }
 
+func (c *Client) rememberEntities(e tg.Entities) map[int64]string {
+	var names map[int64]string
+	if len(e.Users) > 0 {
+		names = make(map[int64]string, len(e.Users))
+		for _, u := range e.Users {
+			if u == nil {
+				continue
+			}
+			name := formatUserName(u)
+			names[u.ID] = name
+			c.rememberPeer(domain.PeerKey{Type: domain.PeerUser, ID: u.ID}, u.AccessHash, name)
+		}
+	}
+	for _, ch := range e.Chats {
+		if ch != nil {
+			c.rememberPeer(domain.PeerKey{Type: domain.PeerChat, ID: ch.ID}, 0, ch.Title)
+		}
+	}
+	for _, ch := range e.Channels {
+		if ch != nil {
+			c.rememberPeer(domain.PeerKey{Type: domain.PeerChannel, ID: ch.ID}, ch.AccessHash, ch.Title)
+		}
+	}
+	return names
+}
+
 func (c *Client) registerUpdateHandlers() {
-	c.dispatcher.OnNewMessage(func(_ context.Context, _ tg.Entities, u *tg.UpdateNewMessage) error {
+	c.dispatcher.OnNewMessage(func(_ context.Context, e tg.Entities, u *tg.UpdateNewMessage) error {
+		names := c.rememberEntities(e)
 		if msg, ok := u.Message.(*tg.Message); ok {
 			peer := tgPeerToKey(msg.PeerID)
 			if !peer.IsZero() {
-				converted := c.convertMessage(peer, msg, nil)
+				converted := c.convertMessage(peer, msg, names)
 				c.emit(domain.Event{Kind: domain.EventNewMessage, Peer: peer, Message: &converted})
 			}
 		}
 		return nil
 	})
-	c.dispatcher.OnNewChannelMessage(func(_ context.Context, _ tg.Entities, u *tg.UpdateNewChannelMessage) error {
+	c.dispatcher.OnNewChannelMessage(func(_ context.Context, e tg.Entities, u *tg.UpdateNewChannelMessage) error {
+		names := c.rememberEntities(e)
 		if msg, ok := u.Message.(*tg.Message); ok {
 			peer := tgPeerToKey(msg.PeerID)
 			if !peer.IsZero() {
-				converted := c.convertMessage(peer, msg, nil)
+				converted := c.convertMessage(peer, msg, names)
 				c.emit(domain.Event{Kind: domain.EventNewMessage, Peer: peer, Message: &converted})
 			}
 		}
 		return nil
 	})
-	c.dispatcher.OnEditMessage(func(_ context.Context, _ tg.Entities, u *tg.UpdateEditMessage) error {
+	c.dispatcher.OnEditMessage(func(_ context.Context, e tg.Entities, u *tg.UpdateEditMessage) error {
+		names := c.rememberEntities(e)
 		if msg, ok := u.Message.(*tg.Message); ok {
 			peer := tgPeerToKey(msg.PeerID)
 			if !peer.IsZero() {
-				converted := c.convertMessage(peer, msg, nil)
+				converted := c.convertMessage(peer, msg, names)
 				c.emit(domain.Event{Kind: domain.EventMessageEdited, Peer: peer, Message: &converted})
 			}
 		}
 		return nil
 	})
-	c.dispatcher.OnEditChannelMessage(func(_ context.Context, _ tg.Entities, u *tg.UpdateEditChannelMessage) error {
+	c.dispatcher.OnEditChannelMessage(func(_ context.Context, e tg.Entities, u *tg.UpdateEditChannelMessage) error {
+		names := c.rememberEntities(e)
 		if msg, ok := u.Message.(*tg.Message); ok {
 			peer := tgPeerToKey(msg.PeerID)
 			if !peer.IsZero() {
-				converted := c.convertMessage(peer, msg, nil)
+				converted := c.convertMessage(peer, msg, names)
 				c.emit(domain.Event{Kind: domain.EventMessageEdited, Peer: peer, Message: &converted})
 			}
 		}

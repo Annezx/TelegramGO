@@ -76,8 +76,8 @@ func (c *Client) LoadBotInfo(ctx context.Context, peer domain.PeerKey) (*domain.
 	return nil, nil
 }
 
-// PressInlineCallback sends messages.getBotCallbackAnswer for an inline keyboard callback button.
-func (c *Client) PressInlineCallback(ctx context.Context, peer domain.PeerKey, msgID int64, data []byte) (*domain.BotCallbackResult, error) {
+// PressInlineCallback sends messages.getBotCallbackAnswer for an inline keyboard callback or game button.
+func (c *Client) PressInlineCallback(ctx context.Context, peer domain.PeerKey, msgID int64, data []byte, isGame bool) (*domain.BotCallbackResult, error) {
 	api, err := c.waitReady(ctx)
 	if err != nil {
 		return nil, err
@@ -86,13 +86,7 @@ func (c *Client) PressInlineCallback(ctx context.Context, peer domain.PeerKey, m
 	if err != nil {
 		return nil, err
 	}
-	req := &tg.MessagesGetBotCallbackAnswerRequest{
-		Peer:  inputPeer,
-		MsgID: int(msgID),
-	}
-	if len(data) > 0 {
-		req.SetData(data)
-	}
+	req := buildBotCallbackRequest(inputPeer, msgID, data, isGame)
 	ans, err := api.MessagesGetBotCallbackAnswer(ctx, req)
 	if err != nil {
 		return nil, err
@@ -104,6 +98,75 @@ func (c *Client) PressInlineCallback(ctx context.Context, peer domain.PeerKey, m
 		URL:     rawURL,
 		Alert:   ans.Alert,
 	}, nil
+}
+
+func buildBotCallbackRequest(inputPeer tg.InputPeerClass, msgID int64, data []byte, isGame bool) *tg.MessagesGetBotCallbackAnswerRequest {
+	req := &tg.MessagesGetBotCallbackAnswerRequest{
+		Peer:  inputPeer,
+		MsgID: int(msgID),
+	}
+	if isGame {
+		req.SetGame(true)
+	} else {
+		if data == nil {
+			data = []byte{}
+		}
+		req.SetData(data)
+	}
+	return req
+}
+
+// GetMessage fetches the latest server copy of a single message so stale inline keyboards can be refreshed immediately.
+func (c *Client) GetMessage(ctx context.Context, peer domain.PeerKey, msgID int64) (*domain.Message, error) {
+	if peer.IsZero() || msgID <= 0 {
+		return nil, nil
+	}
+	api, err := c.waitReady(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ids := []tg.InputMessageClass{&tg.InputMessageID{ID: int(msgID)}}
+	var resp tg.MessagesMessagesClass
+	if peer.Type == domain.PeerChannel {
+		hash := c.resolveAccessHash(peer)
+		resp, err = api.ChannelsGetMessages(ctx, &tg.ChannelsGetMessagesRequest{
+			Channel: &tg.InputChannel{ChannelID: peer.ID, AccessHash: hash},
+			ID:      ids,
+		})
+	} else {
+		resp, err = api.MessagesGetMessages(ctx, ids)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	var (
+		rawMessages []tg.MessageClass
+		rawUsers    []tg.UserClass
+	)
+	switch r := resp.(type) {
+	case *tg.MessagesMessages:
+		rawMessages, rawUsers = r.Messages, r.Users
+	case *tg.MessagesMessagesSlice:
+		rawMessages, rawUsers = r.Messages, r.Users
+	case *tg.MessagesChannelMessages:
+		rawMessages, rawUsers = r.Messages, r.Users
+	}
+
+	names := make(map[int64]string, len(rawUsers))
+	for _, u := range rawUsers {
+		if user, ok := u.(*tg.User); ok {
+			names[user.ID] = formatUserName(user)
+			c.rememberPeer(domain.PeerKey{Type: domain.PeerUser, ID: user.ID}, user.AccessHash, names[user.ID])
+		}
+	}
+	for _, m := range rawMessages {
+		if msg, ok := m.(*tg.Message); ok && int64(msg.ID) == msgID {
+			converted := c.convertMessage(peer, msg, names)
+			return &converted, nil
+		}
+	}
+	return nil, nil
 }
 
 // StartBot starts a bot chat using messages.startBot when a deep-link start parameter is provided,
@@ -462,7 +525,16 @@ func convertReplyMarkup(raw tg.ReplyMarkupClass) *domain.ReplyMarkup {
 					btn.URL = t.URL
 				case *tg.InlineButtonTypeCallback:
 					btn.Kind = domain.BtnCallback
-					btn.CallbackData = append([]byte(nil), t.Data...)
+					btn.RequiresPassword = t.RequiresPassword
+					if t.Data != nil {
+						btn.CallbackData = append([]byte{}, t.Data...)
+					} else {
+						btn.CallbackData = []byte{}
+					}
+				case *tg.InlineButtonTypeGame:
+					btn.Kind = domain.BtnGame
+				case *tg.InlineButtonTypeBuy:
+					btn.Kind = domain.BtnBuy
 				case *tg.InlineButtonTypeCopy:
 					btn.Kind = domain.BtnCopy
 					btn.CopyText = t.CopyText

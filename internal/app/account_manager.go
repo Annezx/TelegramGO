@@ -708,15 +708,22 @@ func (m *AccountManager) handleBackendEvent(ev domain.Event) {
 		}
 		edited := *ev.Message
 		msgs := rt.Cache.Messages(edited.Peer)
+		found := false
 		for i := range msgs {
 			if msgs[i].ID == edited.ID {
-				msgs[i].Text = edited.Text
-				msgs[i].Entities = edited.Entities
-				msgs[i].EditDate = edited.EditDate
+				updated := preserveCachedMedia(msgs[i], edited)
+				msgs[i].Text = updated.Text
+				msgs[i].Entities = updated.Entities
+				msgs[i].EditDate = updated.EditDate
+				msgs[i].ReplyMarkup = updated.ReplyMarkup
+				msgs[i].Media = updated.Media
+				found = true
 				break
 			}
 		}
-		_ = rt.Cache.SaveMessages(edited.Peer, msgs)
+		if found {
+			_ = rt.Cache.SaveMessages(edited.Peer, msgs)
+		}
 		dialogs := m.syncDialogTopLocked(rt, edited.Peer, msgs)
 		m.mu.Unlock()
 
@@ -725,10 +732,16 @@ func (m *AccountManager) handleBackendEvent(ev domain.Event) {
 				if dialogs != nil {
 					m.State.Dialogs.Set(dialogs)
 				}
-				if m.State.ActivePeer.Peek() == edited.Peer {
+				if found && m.State.ActivePeer.Peek() == edited.Peer {
 					m.State.Messages.Set(msgs)
 				}
 			})
+			if found {
+				m.syncReplyKeyboard(edited.Peer, msgs)
+				if edited.Media != nil {
+					m.autoPrefetchMedia(ev.AccountID, edited.Peer, []domain.Message{edited})
+				}
+			}
 		}
 
 	case domain.EventMessagesDeleted:

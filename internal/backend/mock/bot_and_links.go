@@ -144,7 +144,12 @@ func (c *Client) LoadBotInfo(_ context.Context, peer domain.PeerKey) (*domain.Bo
 }
 
 // PressInlineCallback simulates Telegram's messages.getBotCallbackAnswer response in mock mode.
-func (c *Client) PressInlineCallback(_ context.Context, peer domain.PeerKey, msgID int64, data []byte) (*domain.BotCallbackResult, error) {
+func (c *Client) PressInlineCallback(_ context.Context, peer domain.PeerKey, msgID int64, data []byte, isGame bool) (*domain.BotCallbackResult, error) {
+	if isGame {
+		return &domain.BotCallbackResult{
+			Message: "🎮 演示模式暂不支持启动内嵌游戏",
+		}, nil
+	}
 	action := string(data)
 	switch action {
 	case "status":
@@ -176,6 +181,19 @@ func (c *Client) PressInlineCallback(_ context.Context, peer domain.PeerKey, msg
 			Message: fmt.Sprintf("已执行回调指令: %s", action),
 		}, nil
 	}
+}
+
+// GetMessage returns the latest mock message snapshot by peer and message ID.
+func (c *Client) GetMessage(_ context.Context, peer domain.PeerKey, msgID int64) (*domain.Message, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, m := range c.messages[peer.String()] {
+		if m.ID == msgID {
+			cp := m
+			return &cp, nil
+		}
+	}
+	return nil, nil
 }
 
 // StartBot starts a demo bot chat with an optional start parameter.

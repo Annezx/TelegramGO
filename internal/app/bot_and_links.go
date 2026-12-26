@@ -209,7 +209,15 @@ func (m *AccountManager) PressInlineButton(msg domain.Message, btn domain.Keyboa
 		}
 		return
 
-	case domain.BtnCallback:
+	case domain.BtnBuy:
+		m.showNotice("当前客户端暂不支持直接拉起 Telegram 支付按钮")
+		return
+
+	case domain.BtnCallback, domain.BtnGame:
+		if btn.RequiresPassword {
+			m.showNotice("该按钮需要两步验证密码确认，暂不支持自动免密回调")
+			return
+		}
 		peer := msg.Peer
 		if peer.IsZero() {
 			peer = m.State.ActivePeer.Peek()
@@ -227,13 +235,41 @@ func (m *AccountManager) PressInlineButton(msg domain.Message, btn domain.Keyboa
 		b := rt.Backend
 		m.mu.Unlock()
 
-		dataCopy := append([]byte(nil), btn.CallbackData...)
+		isGame := btn.Kind == domain.BtnGame
+		rowIdx, colIdx := findInlineButtonCoords(msg.ReplyMarkup, btn)
+		btnText := btn.Text
+		dataCopy := make([]byte, len(btn.CallbackData))
+		copy(dataCopy, btn.CallbackData)
+
 		m.goRun(func() {
 			ctx, cancel := context.WithTimeout(m.rootCtx, 15*time.Second)
 			defer cancel()
-			res, err := b.PressInlineCallback(ctx, peer, msg.ID, dataCopy)
+
+			res, err := b.PressInlineCallback(ctx, peer, msg.ID, dataCopy, isGame)
+			if err != nil && !isGame && strings.Contains(err.Error(), "DATA_INVALID") {
+				// Telegram returns 400 DATA_INVALID when local cached/stale inline keyboard bytes
+				// no longer match the message on the server. Fetch the fresh message immediately.
+				fresh, ferr := b.GetMessage(ctx, peer, msg.ID)
+				if ferr == nil && fresh != nil {
+					m.applyRefreshedMessage(id, peer, *fresh)
+					if freshBtn, ok := findMatchingCallbackButton(fresh.ReplyMarkup, rowIdx, colIdx, btnText); ok &&
+						!freshBtn.RequiresPassword && !bytesEqual(freshBtn.CallbackData, dataCopy) {
+						retryData := make([]byte, len(freshBtn.CallbackData))
+						copy(retryData, freshBtn.CallbackData)
+						res, err = b.PressInlineCallback(ctx, peer, msg.ID, retryData, false)
+					} else {
+						m.showNotice("该按钮状态已更新或已失效，已自动刷新最新按钮")
+						return
+					}
+				} else {
+					m.loadHistoryAsync(id, peer)
+					m.showNotice("该按钮状态已过期，正在刷新最新消息…")
+					return
+				}
+			}
+
 			if err != nil {
-				m.showNotice("按钮回调失败：" + err.Error())
+				m.showNotice(formatBotCallbackError(err))
 				return
 			}
 			if res == nil {
@@ -255,6 +291,115 @@ func (m *AccountManager) PressInlineButton(msg domain.Message, btn domain.Keyboa
 				}
 			}
 		})
+	}
+}
+
+func findInlineButtonCoords(rm *domain.ReplyMarkup, target domain.KeyboardButton) (int, int) {
+	if rm == nil {
+		return -1, -1
+	}
+	for rIdx, row := range rm.Rows {
+		for cIdx, b := range row {
+			if b.Kind == target.Kind && b.Text == target.Text && bytesEqual(b.CallbackData, target.CallbackData) {
+				return rIdx, cIdx
+			}
+		}
+	}
+	return -1, -1
+}
+
+func findMatchingCallbackButton(rm *domain.ReplyMarkup, rowIdx, colIdx int, text string) (domain.KeyboardButton, bool) {
+	if rm == nil || rm.Kind != domain.MarkupInline {
+		return domain.KeyboardButton{}, false
+	}
+	if rowIdx >= 0 && rowIdx < len(rm.Rows) && colIdx >= 0 && colIdx < len(rm.Rows[rowIdx]) {
+		cand := rm.Rows[rowIdx][colIdx]
+		if cand.Kind == domain.BtnCallback && cand.Text == text {
+			return cand, true
+		}
+	}
+	var matched domain.KeyboardButton
+	matches := 0
+	for _, row := range rm.Rows {
+		for _, cand := range row {
+			if cand.Kind == domain.BtnCallback && cand.Text == text {
+				matched = cand
+				matches++
+			}
+		}
+	}
+	if matches == 1 {
+		return matched, true
+	}
+	return domain.KeyboardButton{}, false
+}
+
+func bytesEqual(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func formatBotCallbackError(err error) string {
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "DATA_INVALID"):
+		return "按钮状态已更新或已失效，请重新点击刷新后的按钮"
+	case strings.Contains(msg, "BOT_RESPONSE_TIMEOUT"):
+		return "机器人响应超时，请稍后重试"
+	case strings.Contains(msg, "MESSAGE_ID_INVALID"), strings.Contains(msg, "MSG_ID_INVALID"):
+		return "该消息不存在或已被删除"
+	case strings.Contains(msg, "PASSWORD_MISSING"), strings.Contains(msg, "SESSION_PASSWORD_NEEDED"):
+		return "该按钮需要两步验证密码确认"
+	default:
+		return "按钮回调失败：" + msg
+	}
+}
+
+func (m *AccountManager) applyRefreshedMessage(id domain.AccountID, peer domain.PeerKey, fresh domain.Message) {
+	m.mu.Lock()
+	rt, ok := m.runtimes[id]
+	if !ok || rt.Cache == nil {
+		m.mu.Unlock()
+		return
+	}
+	msgs := rt.Cache.Messages(peer)
+	updated := false
+	for i := range msgs {
+		if msgs[i].ID == fresh.ID {
+			merged := preserveCachedMedia(msgs[i], fresh)
+			msgs[i].Text = merged.Text
+			msgs[i].Entities = merged.Entities
+			msgs[i].EditDate = merged.EditDate
+			msgs[i].ReplyMarkup = merged.ReplyMarkup
+			msgs[i].Media = merged.Media
+			updated = true
+			break
+		}
+	}
+	if updated {
+		_ = rt.Cache.SaveMessages(peer, msgs)
+	}
+	dialogs := m.syncDialogTopLocked(rt, peer, msgs)
+	isActive := m.activeID == id
+	m.mu.Unlock()
+
+	if isActive && updated {
+		m.post(func() {
+			if dialogs != nil {
+				m.State.Dialogs.Set(dialogs)
+			}
+			if m.State.ActivePeer.Peek() == peer {
+				m.State.Messages.Set(msgs)
+			}
+		})
+		m.syncReplyKeyboard(peer, msgs)
 	}
 }
 

@@ -1293,3 +1293,165 @@ func TestDialogArchiveContextActionsAndFolderFilters(t *testing.T) {
 		t.Fatalf("expected ActivePeer to advance away from deleted savedPeer")
 	}
 }
+
+type staleCallbackBackend struct {
+	backend.Backend
+	mu           sync.Mutex
+	onEvent      func(domain.Event)
+	serverMsg    domain.Message
+	callbackHits []string
+}
+
+func (b *staleCallbackBackend) Connect(ctx context.Context, onEvent func(domain.Event)) error {
+	b.mu.Lock()
+	b.onEvent = onEvent
+	b.mu.Unlock()
+	return b.Backend.Connect(ctx, onEvent)
+}
+
+func (b *staleCallbackBackend) PressInlineCallback(_ context.Context, _ domain.PeerKey, msgID int64, data []byte, _ bool) (*domain.BotCallbackResult, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	key := string(data)
+	b.callbackHits = append(b.callbackHits, key)
+	if b.serverMsg.ID == msgID && b.serverMsg.ReplyMarkup != nil {
+		for _, row := range b.serverMsg.ReplyMarkup.Rows {
+			for _, btn := range row {
+				if btn.Kind == domain.BtnCallback && string(btn.CallbackData) == key {
+					return &domain.BotCallbackResult{Message: "回调成功: " + key}, nil
+				}
+			}
+		}
+	}
+	return nil, errors.New("rpcDoRequest: rpc error code 400: DATA_INVALID")
+}
+
+func (b *staleCallbackBackend) GetMessage(_ context.Context, _ domain.PeerKey, msgID int64) (*domain.Message, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.serverMsg.ID == msgID {
+		cp := b.serverMsg
+		return &cp, nil
+	}
+	return nil, nil
+}
+
+func TestBotEditedInlineKeyboardAndDataInvalidRecovery(t *testing.T) {
+	reg, err := storage.OpenRegistry(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenRegistry: %v", err)
+	}
+	disp := newQueueDispatcher()
+
+	botPeer := domain.PeerKey{Type: domain.PeerUser, ID: 2005}
+	baseFactory := mock.NewFactory(mock.WithSyncDelay(0), mock.WithAutoReply(false))
+	var active *staleCallbackBackend
+	factory := func(cfg backend.Config) (backend.Backend, error) {
+		base, err := baseFactory(cfg)
+		if err != nil {
+			return nil, err
+		}
+		sb := &staleCallbackBackend{Backend: base}
+		if cfg.Account.ID == "acc_work" {
+			active = sb
+		}
+		return sb, nil
+	}
+
+	mgr, err := app.NewAccountManager(app.ManagerOptions{
+		Registry:        reg,
+		Factory:         factory,
+		Dispatcher:      disp,
+		DisconnectGrace: 0,
+		SeedAccounts:    mock.SeedAccounts(),
+		MockMode:        true,
+	})
+	if err != nil {
+		t.Fatalf("NewAccountManager: %v", err)
+	}
+	defer mgr.Close()
+
+	mgr.Start()
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		return len(mgr.State.Dialogs.Peek()) > 0
+	}, "work account dialogs synced")
+
+	mgr.SelectPeer(botPeer)
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		return mgr.State.ActivePeer.Peek() == botPeer && len(mgr.State.Messages.Peek()) >= 2
+	}, "bot messages loaded")
+
+	// 1. Verify EventMessageEdited updates ReplyMarkup immediately (not just Text/Entities).
+	editedMsg := domain.Message{
+		ID:       501,
+		Peer:     botPeer,
+		Text:     "菜单已翻到第 2 页",
+		EditDate: time.Now(),
+		ReplyMarkup: &domain.ReplyMarkup{
+			Kind: domain.MarkupInline,
+			Rows: []domain.KeyboardRow{
+				{
+					{Text: "📊 查询节点状态", Kind: domain.BtnCallback, CallbackData: []byte("status_v2")},
+				},
+			},
+		},
+	}
+	active.mu.Lock()
+	active.serverMsg = editedMsg
+	emit := active.onEvent
+	active.mu.Unlock()
+
+	emit(domain.Event{
+		AccountID: "acc_work",
+		Kind:      domain.EventMessageEdited,
+		Peer:      botPeer,
+		Message:   &editedMsg,
+	})
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		for _, m := range mgr.State.Messages.Peek() {
+			if m.ID == 501 && m.ReplyMarkup != nil && len(m.ReplyMarkup.Rows) == 1 &&
+				string(m.ReplyMarkup.Rows[0][0].CallbackData) == "status_v2" {
+				return true
+			}
+		}
+		return false
+	}, "EventMessageEdited updated inline ReplyMarkup to status_v2")
+
+	// 2. Simulate clicking a stale cached button (status_v1) while server has status_v2 for the same button:
+	// PressInlineButton must catch 400 DATA_INVALID, refresh via GetMessage, and retry once with status_v2.
+	staleMsg := editedMsg
+	staleMsg.ReplyMarkup = &domain.ReplyMarkup{
+		Kind: domain.MarkupInline,
+		Rows: []domain.KeyboardRow{
+			{
+				{Text: "📊 查询节点状态", Kind: domain.BtnCallback, CallbackData: []byte("status_v1")},
+			},
+		},
+	}
+	mgr.PressInlineButton(staleMsg, staleMsg.ReplyMarkup.Rows[0][0], nil, nil)
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		return mgr.State.BotNotice.Peek() == "回调成功: status_v2"
+	}, "stale DATA_INVALID button auto-refreshed and succeeded with fresh status_v2")
+
+	// 3. Simulate server replacing/removing that button completely -> DATA_INVALID must refresh UI buttons
+	// and show a friendly Chinese notice rather than raw RPC error.
+	replacedMsg := editedMsg
+	replacedMsg.Text = "菜单已关闭"
+	replacedMsg.ReplyMarkup = nil
+	active.mu.Lock()
+	active.serverMsg = replacedMsg
+	active.mu.Unlock()
+
+	mgr.PressInlineButton(staleMsg, staleMsg.ReplyMarkup.Rows[0][0], nil, nil)
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		if !strings.Contains(mgr.State.BotNotice.Peek(), "已自动刷新") {
+			return false
+		}
+		for _, m := range mgr.State.Messages.Peek() {
+			if m.ID == 501 && m.ReplyMarkup == nil && m.Text == "菜单已关闭" {
+				return true
+			}
+		}
+		return false
+	}, "removed button refreshed message to nil ReplyMarkup with friendly Chinese notice")
+}

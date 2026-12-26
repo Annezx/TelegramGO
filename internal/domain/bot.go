@@ -42,6 +42,8 @@ const (
 	BtnCopy         KeyboardButtonKind = "copy"
 	BtnSwitchInline KeyboardButtonKind = "switch_inline"
 	BtnUserProfile  KeyboardButtonKind = "user_profile"
+	BtnGame         KeyboardButtonKind = "game"
+	BtnBuy          KeyboardButtonKind = "buy"
 	BtnDisabled     KeyboardButtonKind = "disabled"
 )
 
@@ -57,15 +59,16 @@ const (
 
 // KeyboardButton represents one button inside an inline keyboard or bottom reply keyboard.
 type KeyboardButton struct {
-	Text           string              `json:"text"`
-	Kind           KeyboardButtonKind  `json:"kind"`
-	Style          KeyboardButtonStyle `json:"style,omitempty"`
-	URL            string              `json:"url,omitempty"`
-	CallbackData   []byte              `json:"callback_data,omitempty"`
-	CopyText       string              `json:"copy_text,omitempty"`
-	SwitchQuery    string              `json:"switch_query,omitempty"`
-	SwitchSamePeer bool                `json:"switch_same_peer,omitempty"`
-	UserID         int64               `json:"user_id,omitempty"`
+	Text             string              `json:"text"`
+	Kind             KeyboardButtonKind  `json:"kind"`
+	Style            KeyboardButtonStyle `json:"style,omitempty"`
+	URL              string              `json:"url,omitempty"`
+	CallbackData     []byte              `json:"callback_data,omitempty"`
+	RequiresPassword bool                `json:"requires_password,omitempty"`
+	CopyText         string              `json:"copy_text,omitempty"`
+	SwitchQuery      string              `json:"switch_query,omitempty"`
+	SwitchSamePeer   bool                `json:"switch_same_peer,omitempty"`
+	UserID           int64               `json:"user_id,omitempty"`
 }
 
 // KeyboardRow is one horizontal row of bot buttons.

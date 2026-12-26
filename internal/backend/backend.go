@@ -70,8 +70,11 @@ type Backend interface {
 	// LoadBotInfo fetches bot slash commands and menu button info for a bot user or group/channel with bots.
 	LoadBotInfo(ctx context.Context, peer domain.PeerKey) (*domain.BotInfo, error)
 
-	// PressInlineCallback invokes messages.getBotCallbackAnswer for an inline keyboard callback button.
-	PressInlineCallback(ctx context.Context, peer domain.PeerKey, msgID int64, data []byte) (*domain.BotCallbackResult, error)
+	// PressInlineCallback invokes messages.getBotCallbackAnswer for an inline keyboard callback or game button.
+	PressInlineCallback(ctx context.Context, peer domain.PeerKey, msgID int64, data []byte, isGame bool) (*domain.BotCallbackResult, error)
+
+	// GetMessage fetches the latest server snapshot of a single message (including updated inline keyboard markup).
+	GetMessage(ctx context.Context, peer domain.PeerKey, msgID int64) (*domain.Message, error)
 
 	// StartBot launches a bot conversation with an optional deep-link start parameter.
 	StartBot(ctx context.Context, botPeer domain.PeerKey, startParam string) error

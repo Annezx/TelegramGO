@@ -161,11 +161,13 @@ func preserveCachedMedia(prev, next domain.Message) domain.Message {
 		return next
 	}
 	cp := *next.Media
-	if cp.LocalPath == "" && prev.Media.LocalPath != "" {
+	if cp.LocalPath == "" && prev.Media.LocalPath != "" &&
+		(cp.FileKey == "" || cp.FileKey == prev.Media.FileKey) {
 		cp.LocalPath = prev.Media.LocalPath
 		cp.Progress = 1
 	}
-	if cp.ThumbLocalPath == "" && prev.Media.ThumbLocalPath != "" {
+	if cp.ThumbLocalPath == "" && prev.Media.ThumbLocalPath != "" &&
+		(cp.ThumbFileKey == "" || cp.ThumbFileKey == prev.Media.ThumbFileKey) {
 		cp.ThumbLocalPath = prev.Media.ThumbLocalPath
 	}
 	next.Media = &cp

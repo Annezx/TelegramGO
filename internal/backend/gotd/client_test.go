@@ -1,11 +1,15 @@
 package gotd
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gotd/td/bin"
+	"github.com/gotd/td/tg"
 
 	"github.com/Annezx/TelegramGO/internal/backend"
 	"github.com/Annezx/TelegramGO/internal/domain"
@@ -54,5 +58,87 @@ func TestWaitReadyBlocksUntilConnectedOrConnectError(t *testing.T) {
 		}
 	case <-time.After(1 * time.Second):
 		t.Fatalf("waitReady did not wake up when connect failed early")
+	}
+}
+
+func TestBuildBotCallbackRequestAndConvertReplyMarkup(t *testing.T) {
+	peer := &tg.InputPeerUser{UserID: 777, AccessHash: 999}
+
+	// 1. Even nil/empty callback payload MUST set Flags bit 0 (data) so Telegram never rejects with 400 DATA_INVALID.
+	emptyReq := buildBotCallbackRequest(peer, 42, nil, false)
+	var buf bin.Buffer
+	if err := emptyReq.Encode(&buf); err != nil {
+		t.Fatalf("encode empty callback request: %v", err)
+	}
+	var decoded tg.MessagesGetBotCallbackAnswerRequest
+	if err := decoded.Decode(&buf); err != nil {
+		t.Fatalf("decode empty callback request: %v", err)
+	}
+	if !decoded.Flags.Has(0) || decoded.Game {
+		t.Fatalf("expected Data flag set and Game=false for empty callback, got flags=%v game=%v", decoded.Flags, decoded.Game)
+	}
+
+	// 2. Binary callback payload round-trips byte-for-byte.
+	rawPayload := []byte{0x00, 0x01, 'p', 'a', 'g', 'e', ':', 0xff}
+	binReq := buildBotCallbackRequest(peer, 43, rawPayload, false)
+	buf.Reset()
+	if err := binReq.Encode(&buf); err != nil {
+		t.Fatalf("encode binary callback request: %v", err)
+	}
+	var decodedBin tg.MessagesGetBotCallbackAnswerRequest
+	if err := decodedBin.Decode(&buf); err != nil {
+		t.Fatalf("decode binary callback request: %v", err)
+	}
+	if !decodedBin.Flags.Has(0) || !bytes.Equal(decodedBin.Data, rawPayload) {
+		t.Fatalf("callback payload mismatch: got %x want %x", decodedBin.Data, rawPayload)
+	}
+
+	// 3. Game button sets Game=true without Data flag.
+	gameReq := buildBotCallbackRequest(peer, 44, nil, true)
+	if !gameReq.Game || gameReq.Flags.Has(0) {
+		t.Fatalf("expected Game=true and no Data flag for game button, got flags=%v game=%v", gameReq.Flags, gameReq.Game)
+	}
+
+	// 4. convertReplyMarkup handles Callback (binary + empty + RequiresPassword), Game, and Buy buttons.
+	markup := &tg.ReplyInlineMarkup{
+		Rows: []tg.KeyboardInlineButtonRow{
+			{
+				Buttons: []tg.KeyboardInlineButton{
+					{
+						Text: "Binary Callback",
+						Type: &tg.InlineButtonTypeCallback{Data: rawPayload},
+					},
+					{
+						Text: "2FA Callback",
+						Type: &tg.InlineButtonTypeCallback{RequiresPassword: true, Data: []byte("confirm")},
+					},
+					{
+						Text: "Play",
+						Type: &tg.InlineButtonTypeGame{},
+					},
+					{
+						Text: "Pay",
+						Type: &tg.InlineButtonTypeBuy{},
+					},
+				},
+			},
+		},
+	}
+	converted := convertReplyMarkup(markup)
+	if converted == nil || len(converted.Rows) != 1 || len(converted.Rows[0]) != 4 {
+		t.Fatalf("unexpected converted markup: %+v", converted)
+	}
+	row := converted.Rows[0]
+	if row[0].Kind != domain.BtnCallback || !bytes.Equal(row[0].CallbackData, rawPayload) || row[0].RequiresPassword {
+		t.Fatalf("unexpected binary callback button: %+v", row[0])
+	}
+	if row[1].Kind != domain.BtnCallback || !row[1].RequiresPassword || string(row[1].CallbackData) != "confirm" {
+		t.Fatalf("unexpected 2FA callback button: %+v", row[1])
+	}
+	if row[2].Kind != domain.BtnGame {
+		t.Fatalf("expected BtnGame, got %+v", row[2])
+	}
+	if row[3].Kind != domain.BtnBuy {
+		t.Fatalf("expected BtnBuy, got %+v", row[3])
 	}
 }
