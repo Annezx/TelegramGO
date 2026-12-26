@@ -247,22 +247,24 @@ func emojiPickerPopover(anchor ui.Element, open *ui.Signal[bool], onPick func(em
 	}, slices.Equal)
 
 	ui.Popover(anchor, open, func(panel ui.Element) {
-		panel.Style(s.Of(
-			s.Width(340),
-			s.Height(332),
-			s.Background(colorPopoverBg),
-			s.BorderColor(colorPopoverBorder),
-			s.BorderWidth(1),
-			s.Radius(14),
-			s.Padding(10),
-			s.Gap(8),
-		))
+		panel.
+			Material(glassMatPopover).
+			Style(s.Of(
+				s.Width(342),
+				s.Height(336),
+				s.BorderColor(colorPopoverBorder),
+				s.BorderWidth(1),
+				s.Radius(16),
+				shadowFloatingPanel,
+				s.Padding(10),
+				s.Gap(8),
+			))
 
 		// Search input for quick emoji lookup.
 		ui.SearchField(query).
 			Placeholder("搜索表情（笑、心、赞、火箭…）").
 			Label("搜索表情").
-			Style(s.Width(s.Fill))
+			Style(s.Of(s.Width(s.Fill), s.Radius(10)))
 
 		// Category tab strip (hidden while filtering by search query).
 		ui.Show(func() bool {
@@ -280,7 +282,7 @@ func emojiPickerPopover(anchor ui.Element, open *ui.Signal[bool], onPick func(em
 						Style(s.Of(
 							s.Grow(1),
 							s.Height(30),
-							s.Radius(8),
+							s.Radius(9),
 							s.Align(s.Center),
 							s.Justify(s.Center),
 							s.Gap(4),

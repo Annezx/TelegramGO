@@ -1,6 +1,8 @@
 package tgview_test
 
 import (
+	"image"
+	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
@@ -859,6 +861,115 @@ func TestBotMenusKeyboardsAndTGShortLinksUI(t *testing.T) {
 	}
 	if !tester.HasText("欢迎通过私密邀请短链加入本群！") {
 		t.Fatalf("expected joined private group welcome message after confirming invite")
+	}
+
+	if disposed := tester.DisposedMemos(); len(disposed) > 0 {
+		t.Fatalf("found disposed memos still referenced: %v", disposed)
+	}
+}
+
+func TestAppleLiquidGlassLightAndDarkRendering(t *testing.T) {
+	reg, err := storage.OpenRegistry(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenRegistry: %v", err)
+	}
+
+	mgr, err := app.NewAccountManager(app.ManagerOptions{
+		Registry:        reg,
+		Factory:         mock.NewFactory(mock.WithSyncDelay(0), mock.WithAutoReply(false)),
+		DisconnectGrace: 0,
+		SeedAccounts:    mock.SeedAccounts(),
+		MockMode:        true,
+	})
+	if err != nil {
+		t.Fatalf("NewAccountManager: %v", err)
+	}
+	defer mgr.Close()
+
+	tester := ui.NewTester(tgview.RootView(mgr), 1120, 720)
+	defer tester.Close()
+
+	mgr.Start()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tester.Frame()
+		_, hasAvatar := tester.Find("会话头像 TelegramGO 核心开发组")
+		_, hasPhoto := tester.Find("预览图片 telegramgo_preview.png")
+		_, hasVideo := tester.Find("预览视频 telegramgo_gpu_demo.gif")
+		if hasAvatar && hasPhoto && hasVideo {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	snapDir := os.Getenv("TELEGRAMGO_SNAPSHOT_DIR")
+	saveSnap := func(name string, img image.Image) {
+		if snapDir == "" {
+			return
+		}
+		_ = os.MkdirAll(snapDir, 0o755)
+		f, err := os.Create(filepath.Join(snapDir, name))
+		if err != nil {
+			t.Fatalf("create snapshot %s: %v", name, err)
+		}
+		defer f.Close()
+		if err := png.Encode(f, img); err != nil {
+			t.Fatalf("encode snapshot %s: %v", name, err)
+		}
+	}
+
+	// Render Light Mode main view (with real avatars, photo/video bubbles, frosted sidebar & Liquid Glass composer).
+	tester.Frame()
+	lightImg := tester.Image()
+	saveSnap("light_main.png", lightImg)
+
+	// Switch to Bot view and open Bot Menu Popover in Light Mode.
+	if err := tester.Click("TelegramGO 助手 Bot"); err != nil {
+		t.Fatalf("click bot dialog: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tester.Frame()
+		if _, ok := tester.Find("机器人菜单"); ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := tester.Click("机器人菜单"); err != nil {
+		t.Fatalf("open bot menu popover: %v", err)
+	}
+	tester.Frame()
+	saveSnap("light_bot_menu.png", tester.Image())
+
+	// Close bot menu, pump a frame so the popover unmounts cleanly, then inspect Dark Mode glass rendering.
+	if err := tester.Click("机器人菜单"); err != nil {
+		t.Fatalf("close bot menu popover: %v", err)
+	}
+	tester.Frame()
+
+	tester.SetDark(true)
+	tester.Frame()
+	saveSnap("dark_bot.png", tester.Image())
+
+	if err := tester.Click("TelegramGO 核心开发组"); err != nil {
+		t.Fatalf("switch back to main group: %v", err)
+	}
+	tester.Frame()
+	if err := tester.Click("会话详情"); err != nil {
+		t.Fatalf("open frosted info drawer in dark mode: %v", err)
+	}
+	tester.Frame()
+	darkImg := tester.Image()
+	saveSnap("dark_main_info.png", darkImg)
+
+	// Verify Dark Mode actually changes rendered chat canvas luminance cleanly compared to Light Mode.
+	lightC := lightImg.RGBAAt(720, 120)
+	darkC := darkImg.RGBAAt(720, 120)
+	lightLuma := int(lightC.R) + int(lightC.G) + int(lightC.B)
+	darkLuma := int(darkC.R) + int(darkC.G) + int(darkC.B)
+	if lightLuma <= darkLuma+200 {
+		t.Fatalf("expected clear luminance shift between light (%+v) and dark (%+v) glass themes", lightC, darkC)
 	}
 
 	if disposed := tester.DisposedMemos(); len(disposed) > 0 {

@@ -19,18 +19,18 @@ var (
 )
 
 var (
-	colorAccountBarBg     = s.LightDark(s.Hex("#F7F9FB"), s.Hex("#141E28"))
-	colorPopoverBg        = s.LightDark(s.Hex("#FFFFFF"), s.Hex("#1E242B"))
-	colorPopoverBorder    = s.LightDark(s.Hex("#DCE3EA"), s.Hex("#323B46"))
-	colorPopoverRowHover  = s.LightDark(s.Hex("#F1F5F9"), s.Hex("#28313C"))
-	colorPopoverSelected  = s.LightDark(s.Hex("#E3F2FD"), s.Hex("#26344B"))
-	colorUnreadPillBg     = s.Hex("#3B82F6")
-	colorShortcutText     = s.LightDark(s.Hex("#94A3B8"), s.Hex("#6B7280"))
-	colorSettingsBtnHover = s.LightDark(s.Hex("#E7EEF5"), s.Hex("#253342"))
+	colorAccountBarBg     = s.LightDark(s.RGBA(255, 255, 255, 0.44), s.RGBA(18, 25, 36, 0.48))
+	colorPopoverBg        = s.LightDark(s.RGBA(255, 255, 255, 0.84), s.RGBA(26, 33, 44, 0.86))
+	colorPopoverBorder    = s.LightDark(s.RGBA(255, 255, 255, 0.78), s.RGBA(255, 255, 255, 0.14))
+	colorPopoverRowHover  = s.LightDark(s.RGBA(15, 23, 42, 0.06), s.RGBA(255, 255, 255, 0.08))
+	colorPopoverSelected  = s.LightDark(s.RGBA(0, 122, 255, 0.14), s.RGBA(10, 132, 255, 0.24))
+	colorUnreadPillBg     = s.LightDark(s.Hex("#007AFF"), s.Hex("#0A84FF"))
+	colorShortcutText     = s.LightDark(s.Hex("#8E9AAF"), s.Hex("#768399"))
+	colorSettingsBtnHover = s.LightDark(s.RGBA(15, 23, 42, 0.06), s.RGBA(255, 255, 255, 0.10))
 )
 
-// accountBottomBar renders the compact account switcher dock at the bottom of the dialog sidebar,
-// with an upward Popover listing all logged-in accounts and an "添加账号…" action.
+// accountBottomBar renders the compact frosted account switcher dock at the bottom of the dialog sidebar,
+// with an upward Apple Liquid Glass Popover listing all logged-in accounts and an "添加账号…" action.
 func accountBottomBar(mgr *app.AccountManager) {
 	popoverOpen := ui.NewSignal(false)
 
@@ -45,20 +45,20 @@ func accountBottomBar(mgr *app.AccountManager) {
 	})
 
 	var barAnchor ui.Element
-	ui.Row().
+	bar := ui.Row().
 		Ref(&barAnchor).
 		Style(s.Of(
 			s.Width(s.Fill),
 			s.Height(bottomBarHeight),
 			s.NoShrink(true),
-			s.Background(colorAccountBarBg),
-			s.BorderColor(s.Palette.Border),
+			s.BorderColor(colorGlassHairline),
 			s.BorderWidth(s.Pad(1, 0, 0, 0)),
 			s.Padding(8, 10),
 			s.Align(s.Center),
 			s.Gap(6),
 		)).
-		Label("账号切换栏").
+		Label("账号切换栏")
+	applyFrostedSurface(bar, glassBlurPanel, colorAccountBarBg, 0, true).
 		Children(func() {
 			// Main clickable active-account summary button (toggles upward popover).
 			ui.ButtonBase().
@@ -68,7 +68,7 @@ func accountBottomBar(mgr *app.AccountManager) {
 					s.Grow(1),
 					s.MinWidth(0),
 					s.Height(46),
-					s.Radius(10),
+					s.Radius(11),
 					s.PaddingX(8),
 					s.Align(s.Center),
 					s.Gap(10),
@@ -83,6 +83,8 @@ func accountBottomBar(mgr *app.AccountManager) {
 						s.Size(36, 36),
 						s.NoShrink(true),
 						s.Radius(18),
+						s.BorderColor(s.LightDark(s.RGBA(255, 255, 255, 0.75), s.RGBA(255, 255, 255, 0.14))),
+						s.BorderWidth(1),
 						s.Align(s.Center),
 						s.Justify(s.Center),
 						s.Dynamic(func() s.Attr {
@@ -140,7 +142,7 @@ func accountBottomBar(mgr *app.AccountManager) {
 				Style(s.Of(
 					s.Size(36, 36),
 					s.NoShrink(true),
-					s.Radius(10),
+					s.Radius(11),
 					s.Align(s.Center),
 					s.Justify(s.Center),
 					s.TextColor(s.Palette.TextMuted),
@@ -159,17 +161,19 @@ func accountBottomBar(mgr *app.AccountManager) {
 				})
 		})
 
-	// Upward Popover anchored above the bottom account bar.
+	// Upward Apple Liquid Glass Popover anchored above the bottom account bar.
 	ui.Popover(barAnchor, popoverOpen, func(panel ui.Element) {
-		panel.Style(s.Of(
-			s.MinWidth(260),
-			s.Radius(14),
-			s.Background(colorPopoverBg),
-			s.BorderColor(colorPopoverBorder),
-			s.BorderWidth(1),
-			s.Padding(8),
-			s.Gap(4),
-		))
+		panel.
+			Material(glassMatPopover).
+			Style(s.Of(
+				s.MinWidth(264),
+				s.Radius(16),
+				s.BorderColor(colorPopoverBorder),
+				s.BorderWidth(1),
+				shadowFloatingPanel,
+				s.Padding(8),
+				s.Gap(4),
+			))
 
 		accountPopoverContent(mgr, popoverOpen)
 	}, ui.Placement{

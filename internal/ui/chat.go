@@ -5,6 +5,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/egoist/mygo/plugins/glass"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
@@ -16,10 +17,19 @@ var (
 	svgEmojiSmiley = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"/><circle cx="9" cy="9.5" r="1.2" fill="currentColor" stroke="none"/><circle cx="15" cy="9.5" r="1.2" fill="currentColor" stroke="none"/><path d="M8 13.8h8a4.2 4.2 0 0 1-8 0z"/></svg>`))
 	svgMicrophone  = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3.5" width="6" height="10.5" rx="3"/><path d="M5.8 11.2a6.2 6.2 0 0 0 12.4 0"/><line x1="12" y1="17.4" x2="12" y2="20.5"/></svg>`))
 	svgSendPlane   = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 3.5L14.5 20.5L11 13L3.5 9.5L21 3.5Z"/><line x1="21" y1="3.5" x2="11" y2="13"/></svg>`))
+
+	scrollEdgeTopBlur = glass.Blur{
+		Radius: 10,
+		Mask:   &ui.LinearGradient{From: s.RGB(0, 0, 0), To: s.Transparent, Angle: 180},
+	}
+	scrollEdgeBottomBlur = glass.Blur{
+		Radius: 10,
+		Mask:   &ui.LinearGradient{From: s.RGB(0, 0, 0), To: s.Transparent, Angle: 0},
+	}
 )
 
-// chatPane renders the active conversation header, SQLite FTS5 search bar, virtualized rich message stream,
-// drag-and-drop file upload target, edit/reply/attachment composer bars, and collapsible info drawer.
+// chatPane renders the macOS Telegram-inspired atmospheric wallpaper chat canvas, frosted glass top header,
+// progressive scroll-edge message stream, Liquid Glass floating capsule composer, and frosted info inspector.
 func chatPane(mgr *app.AccountManager) {
 	activeDialog := ui.NewMemo(func() *domain.Dialog {
 		peer := mgr.State.ActivePeer.Get()
@@ -89,6 +99,7 @@ func chatPane(mgr *app.AccountManager) {
 				return s.Of()
 			}),
 		)).
+		Draw(drawChatWallpaper).
 		OnFileDragOver(func(over bool) {
 			if !mgr.State.ActivePeer.Peek().IsZero() {
 				mgr.State.DragFileOver.Set(over)
@@ -101,8 +112,11 @@ func chatPane(mgr *app.AccountManager) {
 			}
 		}).
 		Children(func() {
-			// Unified draggable chat header bar with Search SVG + Info SVG + unboxed window controls aligned at top-right.
-			ui.Row().Style(s.Of(styleHeaderBar, s.Padding(0, 8, 0, 16), s.Gap(4))).DragWindow().Children(func() {
+			// Unified frosted glass draggable chat header with Search + Info + unboxed window controls at top-right.
+			headerBar := ui.Row().
+				Style(s.Of(styleHeaderBar, s.Padding(0, 10, 0, 16), s.Gap(4))).
+				DragWindow()
+			applyFrostedSurface(headerBar, glassBlurHeader, colorHeaderBg, 0, false).Children(func() {
 				ui.Show(hasPeer, func() {
 					ui.Dynamic(func() {
 						if d := activeDialog.Get(); d != nil {
@@ -194,13 +208,13 @@ func chatPane(mgr *app.AccountManager) {
 							ui.Icon(svgChatInfo).Style(s.Size(16, 16))
 						})
 
-					// Subtle divider between chat actions and window controls.
+					// Delicate translucent hairline divider between chat actions and window controls.
 					ui.Box().Style(s.Of(
 						s.Width(1),
 						s.Height(16),
 						s.NoShrink(true),
 						s.MarginX(4),
-						s.Background(s.Palette.Border),
+						s.Background(colorGlassHairline),
 					))
 				}, func() {
 					ui.Spacer()
@@ -210,23 +224,23 @@ func chatPane(mgr *app.AccountManager) {
 				windowControls(mgr)
 			})
 
-			// Collapsible in-chat SQLite FTS5 message search strip.
+			// Collapsible frosted in-chat SQLite FTS5 message search strip.
 			ui.Show(func() bool {
 				return hasPeer.Get() && mgr.State.ShowChatSearch.Get()
 			}, func() {
-				ui.Row().Style(s.Of(
+				searchStrip := ui.Row().Style(s.Of(
 					s.Width(s.Fill),
-					s.Background(colorHeaderBg),
-					s.BorderColor(s.Palette.Border),
+					s.BorderColor(colorGlassHairline),
 					s.BorderWidth(s.Pad(0, 0, 1, 0)),
 					s.Padding(8, 16),
 					s.Align(s.Center),
 					s.Gap(8),
-				)).Children(func() {
+				))
+				applyFrostedSurface(searchStrip, glassBlurPanel, colorSubBarBg, 0, false).Children(func() {
 					ui.SearchField(mgr.State.ChatSearchQuery).
 						Placeholder("在当前会话中全文搜索消息…").
 						Label("当前会话搜索框").
-						Style(s.Grow(1))
+						Style(s.Of(s.Grow(1), s.Radius(10)))
 					ui.Text(func() string {
 						if strings.TrimSpace(mgr.State.ChatSearchQuery.Get()) == "" {
 							return ""
@@ -240,15 +254,15 @@ func chatPane(mgr *app.AccountManager) {
 				})
 			})
 
-			// Drag-and-drop hint banner while dragging files over chat area.
+			// Drag-and-drop frosted hint banner while dragging files over chat area.
 			ui.Show(mgr.State.DragFileOver, func() {
-				ui.Row().Style(s.Of(
+				dragBar := ui.Row().Style(s.Of(
 					s.Width(s.Fill),
-					s.Background(colorInfoBannerBg),
 					s.Padding(8, 16),
 					s.Align(s.Center),
 					s.Justify(s.Center),
-				)).Children(func() {
+				))
+				applyFrostedSurface(dragBar, glassBlurPanel, colorInfoBannerBg, 0, false).Children(func() {
 					ui.Text("松开鼠标以添加图片或文件附件").Style(s.Of(
 						s.FontSize(13),
 						s.FontWeight(s.Semibold),
@@ -257,15 +271,15 @@ func chatPane(mgr *app.AccountManager) {
 				})
 			})
 
-			// Optional connection / incremental sync status banner.
+			// Optional frosted connection / incremental sync status banner.
 			ui.Show(hasBanner, func() {
-				ui.Row().Style(s.Of(
+				statusBar := ui.Row().Style(s.Of(
 					s.Width(s.Fill),
-					s.Background(colorInfoBannerBg),
 					s.Padding(6, 16),
 					s.Align(s.Center),
 					s.Gap(8),
-				)).Children(func() {
+				))
+				applyFrostedSurface(statusBar, glassBlurPanel, colorInfoBannerBg, 0, false).Children(func() {
 					ui.Text(mgr.State.StatusBanner).Style(s.Of(
 						s.FontSize(12),
 						s.TextColor(colorBubbleText),
@@ -273,35 +287,59 @@ func chatPane(mgr *app.AccountManager) {
 				})
 			})
 
-			// Non-blocking bot callback / TG short-link notice banner at top of chat pane.
+			// Non-blocking frosted bot callback / TG short-link notice banner at top of chat pane.
 			botNoticeBanner(mgr)
 
-			// Chat body + optional right info drawer underneath the top header.
+			// Chat body + optional frosted right info drawer underneath the top header.
 			ui.Row().Style(s.Of(s.Width(s.Fill), s.Grow(1), s.MinHeight(0))).Children(func() {
 				ui.Column().Style(s.Of(s.Grow(1), s.Height(s.Fill), s.MinWidth(0))).Children(func() {
 					ui.Show(hasPeer, func() {
-						// Virtualized message list with automatic FollowEnd.
-						ui.List(visibleMessages, func(m domain.Message) int64 {
-							return m.StableKey()
-						}, func(m domain.Message, _ ui.ListRow) {
-							messageBubbleRow(mgr, m)
-						}).
-							FollowEnd().
-							EstimatedRowHeight(72).
-							Label("消息记录").
-							Style(s.Of(s.Width(s.Fill), s.Grow(1), s.Padding(12, 16)))
+						// Virtualized message list wrapped with progressive macOS scroll-edge blur strips.
+						ui.Box().Style(s.Of(s.Width(s.Fill), s.Grow(1), s.MinHeight(0))).Children(func() {
+							ui.List(visibleMessages, func(m domain.Message) int64 {
+								return m.StableKey()
+							}, func(m domain.Message, _ ui.ListRow) {
+								messageBubbleRow(mgr, m)
+							}).
+								FollowEnd().
+								EstimatedRowHeight(72).
+								Label("消息记录").
+								Style(s.Of(s.Width(s.Fill), s.Height(s.Fill), s.Padding(12, 18)))
 
-						// Optional edit mode bar above composer.
+							// Top & bottom progressive Gaussian edge blurs (PassThrough keeps scrolling & clicks untouched).
+							ui.Box().
+								PassThrough(true).
+								Material(scrollEdgeTopBlur).
+								Style(s.Of(
+									s.Position(s.Absolute),
+									s.Top(0),
+									s.Left(0),
+									s.Right(0),
+									s.Height(14),
+								))
+							ui.Box().
+								PassThrough(true).
+								Material(scrollEdgeBottomBlur).
+								Style(s.Of(
+									s.Position(s.Absolute),
+									s.Bottom(0),
+									s.Left(0),
+									s.Right(0),
+									s.Height(14),
+								))
+						})
+
+						// Optional frosted edit mode bar above composer.
 						ui.Show(hasEdit, func() {
-							ui.Row().Style(s.Of(
+							editBar := ui.Row().Style(s.Of(
 								s.Width(s.Fill),
-								s.Background(colorHeaderBg),
-								s.BorderColor(s.Palette.Border),
+								s.BorderColor(colorGlassHairline),
 								s.BorderWidth(s.Pad(1, 0, 0, 0)),
 								s.Padding(6, 16),
 								s.Align(s.Center),
 								s.Gap(10),
-							)).Children(func() {
+							))
+							applyFrostedSurface(editBar, glassBlurPanel, colorSubBarBg, 0, true).Children(func() {
 								ui.Box().Style(s.Of(s.Width(3), s.Height(24), s.Radius(2), s.Background(colorSyncing)))
 								ui.Column().Style(s.Of(s.Grow(1), s.Gap(1))).Children(func() {
 									ui.Text("正在编辑消息").Style(s.Of(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(colorSyncing)))
@@ -318,17 +356,17 @@ func chatPane(mgr *app.AccountManager) {
 							})
 						})
 
-						// Optional reply quote bar above composer.
+						// Optional frosted reply quote bar above composer.
 						ui.Show(hasReply, func() {
-							ui.Row().Style(s.Of(
+							replyBar := ui.Row().Style(s.Of(
 								s.Width(s.Fill),
-								s.Background(colorHeaderBg),
-								s.BorderColor(s.Palette.Border),
+								s.BorderColor(colorGlassHairline),
 								s.BorderWidth(s.Pad(1, 0, 0, 0)),
 								s.Padding(6, 16),
 								s.Align(s.Center),
 								s.Gap(10),
-							)).Children(func() {
+							))
+							applyFrostedSurface(replyBar, glassBlurPanel, colorSubBarBg, 0, true).Children(func() {
 								ui.Box().Style(s.Of(s.Width(3), s.Height(24), s.Radius(2), s.Background(colorBrand)))
 								ui.Column().Style(s.Of(s.Grow(1), s.Gap(1))).Children(func() {
 									ui.Text("回复消息").Style(s.Of(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(colorBrand)))
@@ -345,17 +383,17 @@ func chatPane(mgr *app.AccountManager) {
 							})
 						})
 
-						// Optional staged attachment preview bar above composer (from picker or drag-and-drop).
+						// Optional frosted staged attachment preview bar above composer (from picker or drag-and-drop).
 						ui.Show(hasPendingFile, func() {
-							ui.Row().Style(s.Of(
+							attachBar := ui.Row().Style(s.Of(
 								s.Width(s.Fill),
-								s.Background(colorHeaderBg),
-								s.BorderColor(s.Palette.Border),
+								s.BorderColor(colorGlassHairline),
 								s.BorderWidth(s.Pad(1, 0, 0, 0)),
 								s.Padding(8, 16),
 								s.Align(s.Center),
 								s.Gap(10),
-							)).Children(func() {
+							))
+							applyFrostedSurface(attachBar, glassBlurPanel, colorSubBarBg, 0, true).Children(func() {
 								type stagedKey struct {
 									path    string
 									thumb   string
@@ -387,9 +425,11 @@ func chatPane(mgr *app.AccountManager) {
 												s.Width(w),
 												s.Height(h),
 												s.NoShrink(true),
-												s.Radius(8),
+												s.Radius(9),
 												s.Overflow(s.Clip),
 												s.Background(colorMediaStageBg),
+												s.BorderColor(colorPopoverBorder),
+												s.BorderWidth(1),
 												s.Align(s.Center),
 												s.Justify(s.Center),
 											)).
@@ -406,14 +446,15 @@ func chatPane(mgr *app.AccountManager) {
 														ui.Icon(svgPhoto).Style(s.Of(s.Size(20, 20), s.TextColor(colorBrand)))
 													}
 													if isVideo {
-														ui.Box().Style(s.Of(
-															s.Position(s.Absolute),
-															s.Size(22, 22),
-															s.Radius(11),
-															s.Background(colorMediaPlayCircle),
-															s.Align(s.Center),
-															s.Justify(s.Center),
-														)).Children(func() {
+														ui.Box().
+															Material(glassMatMediaClear).
+															Style(s.Of(
+																s.Position(s.Absolute),
+																s.Size(22, 22),
+																s.Radius(11),
+																s.Align(s.Center),
+																s.Justify(s.Center),
+															)).Children(func() {
 															ui.Icon(svgPlayTriangle).Style(s.Of(s.Size(11, 11), s.TextColor(s.Hex("#FFFFFF"))))
 														})
 													}
@@ -449,24 +490,26 @@ func chatPane(mgr *app.AccountManager) {
 							})
 						})
 
-						// Inline slash-command autocomplete bar when typing "/...".
+						// Inline frosted slash-command autocomplete bar when typing "/...".
 						slashCommandSuggestionsBar(mgr)
 
-						// Collapsible custom ReplyKeyboardMarkup panel above the 62-DIP composer bar.
+						// Collapsible frosted custom ReplyKeyboardMarkup panel above the 62-DIP composer bar.
 						botReplyKeyboardPanel(mgr)
 
-						// Composer bar (aligned 62 DIP height with left bottom account bar):
-						// [Circular Paperclip] [Bot Menu?] ( [Borderless TextInput] [BotKB?] [Smiley Emoji] ) [Circular Mic / Send]
-						ui.Row().Style(styleComposerBar).Label("消息输入栏").Children(func() {
+						// Frosted Composer bar with Apple Liquid Glass capsules (strictly aligned 62 DIP height with left bottom account dock):
+						// [Liquid Glass Paperclip] [Liquid Glass Bot Menu?] ( [Liquid Glass Input Capsule] [BotKB?] [Emoji] ) [Liquid Glass Mic / Send]
+						composerRow := ui.Row().Style(styleComposerBar).Label("消息输入栏")
+						applyFrostedSurface(composerRow, glassBlurHeader, colorComposerBarBg, 0, true).Children(func() {
 							c := ui.Current()
 							emojiOpen := ui.NewSignal(false)
 							var emojiAnchor ui.Element
 							var inputEl *ui.TextInputElement
 
-							// Left circular attachment button.
+							// Left circular Liquid Glass attachment button.
 							ui.ButtonBase().
 								Label("添加附件").
 								Tooltip("发送图片或文件（也支持直接拖拽文件到聊天区）").
+								Material(glassMatCircleBtn).
 								Style(styleComposerCircleBtn).
 								OnClick(func() {
 									pickAndAttachFile(mgr)
@@ -475,55 +518,93 @@ func chatPane(mgr *app.AccountManager) {
 									ui.Icon(svgPaperclip).Style(s.Size(20, 20))
 								})
 
-							// Optional Telegram Bot command menu button & upward command popover.
+							// Optional Telegram Bot command menu button & upward Liquid Glass command popover.
 							botMenuButtonAndPopover(mgr)
 
-							// Center rounded capsule input box containing borderless TextInput + optional ReplyKB toggle + inline Emoji button.
-							ui.Row().Style(styleComposerPill).Label("胶囊消息框").Children(func() {
-								inputEl = ui.TextInputBase(mgr.State.Draft).
-									Placeholder(func() string {
-										if mgr.State.EditingMsgID.Get() > 0 {
-											return "编辑消息内容..."
-										}
-										if mgr.State.PendingFilePath.Get() != "" {
-											return "添加图片/文件说明..."
-										}
-										if kb := mgr.State.ReplyKeyboard.Get(); kb != nil && kb.Placeholder != "" {
-											return kb.Placeholder
-										}
-										return "输入消息..."
-									}).
-									OnSubmit(func() {
-										mgr.SendDraft()
-									})
-								inputEl.
-									Label("消息输入框").
-									Style(s.Of(
-										s.Grow(1),
-										s.MinWidth(0),
-										s.Padding(9, 2),
-										s.Overflow(s.Clip),
-										s.Cursor(s.CursorText),
-										s.FontSize(14),
-										s.Background(s.Transparent),
-										s.TextColor(colorBubbleText),
-										s.PlaceholderColor(colorComposerPlaceholder),
-										s.CaretColor(colorBrand),
-									))
-
-								hasReplyKB := ui.NewMemo(func() bool {
-									kb := mgr.State.ReplyKeyboard.Get()
-									return kb != nil && len(kb.Rows) > 0
-								})
-								ui.Show(hasReplyKB, func() {
-									ui.ButtonBase().
-										Label("切换回复键盘").
-										Tooltip(func() string {
-											if mgr.State.ShowReplyKeyboard.Get() {
-												return "收起机器人快捷键盘"
+							// Center rounded Apple Liquid Glass capsule containing borderless TextInput + optional ReplyKB toggle + Emoji button.
+							ui.Row().
+								Material(glassMatPill).
+								Style(styleComposerPill).
+								Label("胶囊消息框").
+								Children(func() {
+									inputEl = ui.TextInputBase(mgr.State.Draft).
+										Placeholder(func() string {
+											if mgr.State.EditingMsgID.Get() > 0 {
+												return "编辑消息内容..."
 											}
-											return "展开机器人快捷键盘"
+											if mgr.State.PendingFilePath.Get() != "" {
+												return "添加图片/文件说明..."
+											}
+											if kb := mgr.State.ReplyKeyboard.Get(); kb != nil && kb.Placeholder != "" {
+												return kb.Placeholder
+											}
+											return "输入消息..."
 										}).
+										OnSubmit(func() {
+											mgr.SendDraft()
+										})
+									inputEl.
+										Label("消息输入框").
+										Style(s.Of(
+											s.Grow(1),
+											s.MinWidth(0),
+											s.Padding(9, 2),
+											s.Overflow(s.Clip),
+											s.Cursor(s.CursorText),
+											s.FontSize(14),
+											s.Background(s.Transparent),
+											s.TextColor(colorBubbleText),
+											s.PlaceholderColor(colorComposerPlaceholder),
+											s.CaretColor(colorBrand),
+										))
+
+									hasReplyKB := ui.NewMemo(func() bool {
+										kb := mgr.State.ReplyKeyboard.Get()
+										return kb != nil && len(kb.Rows) > 0
+									})
+									ui.Show(hasReplyKB, func() {
+										ui.ButtonBase().
+											Label("切换回复键盘").
+											Tooltip(func() string {
+												if mgr.State.ShowReplyKeyboard.Get() {
+													return "收起机器人快捷键盘"
+												}
+												return "展开机器人快捷键盘"
+											}).
+											Style(s.Of(
+												s.Size(32, 32),
+												s.NoShrink(true),
+												s.Radius(16),
+												s.Align(s.Center),
+												s.Justify(s.Center),
+												s.Dynamic(func() s.Attr {
+													if mgr.State.ShowReplyKeyboard.Get() {
+														return s.Of(
+															s.Background(colorHeaderBtnActive),
+															s.TextColor(colorBrand),
+														)
+													}
+													return s.Of(
+														s.TextColor(colorComposerPlaceholder),
+														s.Hover(s.Of(
+															s.Background(colorHeaderBtnHover),
+															s.TextColor(colorComposerIcon),
+														)),
+													)
+												}),
+											)).
+											OnClick(func() {
+												mgr.ToggleReplyKeyboard()
+											}).
+											Children(func() {
+												ui.Icon(svgBotKeyboard).Style(s.Size(20, 20))
+											})
+									})
+
+									ui.ButtonBase().
+										Ref(&emojiAnchor).
+										Label("表情符号").
+										Tooltip("插入 Emoji 表情").
 										Style(s.Of(
 											s.Size(32, 32),
 											s.NoShrink(true),
@@ -531,7 +612,7 @@ func chatPane(mgr *app.AccountManager) {
 											s.Align(s.Center),
 											s.Justify(s.Center),
 											s.Dynamic(func() s.Attr {
-												if mgr.State.ShowReplyKeyboard.Get() {
+												if emojiOpen.Get() {
 													return s.Of(
 														s.Background(colorHeaderBtnActive),
 														s.TextColor(colorBrand),
@@ -540,55 +621,21 @@ func chatPane(mgr *app.AccountManager) {
 												return s.Of(
 													s.TextColor(colorComposerPlaceholder),
 													s.Hover(s.Of(
-														s.Background(colorComposerPillHover),
+														s.Background(colorHeaderBtnHover),
 														s.TextColor(colorComposerIcon),
 													)),
 												)
 											}),
 										)).
 										OnClick(func() {
-											mgr.ToggleReplyKeyboard()
+											emojiOpen.Set(!emojiOpen.Peek())
 										}).
 										Children(func() {
-											ui.Icon(svgBotKeyboard).Style(s.Size(20, 20))
+											ui.Icon(svgEmojiSmiley).Style(s.Size(22, 22))
 										})
 								})
 
-								ui.ButtonBase().
-									Ref(&emojiAnchor).
-									Label("表情符号").
-									Tooltip("插入 Emoji 表情").
-									Style(s.Of(
-										s.Size(32, 32),
-										s.NoShrink(true),
-										s.Radius(16),
-										s.Align(s.Center),
-										s.Justify(s.Center),
-										s.Dynamic(func() s.Attr {
-											if emojiOpen.Get() {
-												return s.Of(
-													s.Background(colorHeaderBtnActive),
-													s.TextColor(colorBrand),
-												)
-											}
-											return s.Of(
-												s.TextColor(colorComposerPlaceholder),
-												s.Hover(s.Of(
-													s.Background(colorComposerPillHover),
-													s.TextColor(colorComposerIcon),
-												)),
-											)
-										}),
-									)).
-									OnClick(func() {
-										emojiOpen.Set(!emojiOpen.Peek())
-									}).
-									Children(func() {
-										ui.Icon(svgEmojiSmiley).Style(s.Size(22, 22))
-									})
-							})
-
-							// Upward Emoji Picker Popover anchored to the smiley button.
+							// Upward Apple Liquid Glass Emoji Picker Popover anchored to the smiley button.
 							emojiPickerPopover(emojiAnchor, emojiOpen, func(emoji string) {
 								if inputEl != nil {
 									cur := mgr.State.Draft.Peek()
@@ -606,7 +653,7 @@ func chatPane(mgr *app.AccountManager) {
 								})
 							})
 
-							// Right circular action button: Microphone when empty, Send / Save when ready.
+							// Right circular Liquid Glass action button: Microphone when empty, Apple Blue Liquid Glass Send when ready.
 							canSend := ui.NewMemo(func() bool {
 								return strings.TrimSpace(mgr.State.Draft.Get()) != "" ||
 									mgr.State.PendingFilePath.Get() != ""
@@ -625,6 +672,7 @@ func chatPane(mgr *app.AccountManager) {
 										}
 										return "发送消息 (Enter)"
 									}).
+									Material(glassMatAccentBtn).
 									Style(styleComposerSendCircleBtn).
 									OnClick(func() {
 										mgr.SendDraft()
@@ -641,6 +689,7 @@ func chatPane(mgr *app.AccountManager) {
 								ui.ButtonBase().
 									Label("语音消息").
 									Tooltip("语音消息（后续版本支持，也可点击左侧回形针发送音频文件）").
+									Material(glassMatCircleBtn).
 									Style(styleComposerCircleBtn).
 									OnClick(func() {
 										c.Toast("语音录制将在后续版本支持，可点击左侧回形针发送音频文件")
@@ -651,24 +700,36 @@ func chatPane(mgr *app.AccountManager) {
 							})
 						})
 					}, func() {
-						// Empty state when no conversation is selected.
+						// macOS Telegram signature centered floating Liquid Glass empty-state capsule.
 						ui.Column().Style(s.Of(
 							s.Width(s.Fill),
 							s.Height(s.Fill),
 							s.Align(s.Center),
 							s.Justify(s.Center),
-							s.Gap(8),
 						)).Children(func() {
-							ui.Text("TelegramGO").Style(s.Of(s.FontSize(22), s.FontWeight(s.Bold), s.TextColor(colorBrand)))
-							ui.Text("从左侧选择一个会话开始聊天，或通过左下角账号栏切换账号").Style(s.Of(
-								s.FontSize(13),
-								s.TextColor(s.Palette.TextMuted),
-							))
+							ui.Column().
+								Material(glassMatPopover).
+								Style(s.Of(
+									s.Padding(18, 28),
+									s.Radius(20),
+									s.BorderColor(colorPopoverBorder),
+									s.BorderWidth(1),
+									shadowFloatingPanel,
+									s.Align(s.Center),
+									s.Gap(6),
+								)).
+								Children(func() {
+									ui.Text("TelegramGO").Style(s.Of(s.FontSize(20), s.FontWeight(s.Bold), s.TextColor(colorBrand)))
+									ui.Text("从左侧选择一个会话开始聊天，或通过左下角账号栏切换账号").Style(s.Of(
+										s.FontSize(13),
+										s.TextColor(s.Palette.TextMuted),
+									))
+								})
 						})
 					})
 				})
 
-				// Collapsible chat info drawer aligned cleanly below the top-right window controls.
+				// Collapsible frosted glass chat info drawer aligned cleanly below the top-right window controls.
 				infoDrawer(mgr)
 			})
 		})
@@ -679,10 +740,12 @@ func messageBubbleRow(mgr *app.AccountManager, m domain.Message) {
 	justify := s.Start
 	colAlign := s.Start
 	bubbleBg := colorBubbleIn
+	bubbleBorder := colorBubbleInBorder
 	if m.Outgoing {
 		justify = s.End
 		colAlign = s.End
 		bubbleBg = colorBubbleOut
+		bubbleBorder = colorBubbleOutBorder
 	}
 	hasInline := m.ReplyMarkup != nil && m.ReplyMarkup.Kind == domain.MarkupInline && len(m.ReplyMarkup.Rows) > 0
 	wrapperAttrs := []s.Attr{s.MaxWidth(540)}
@@ -695,21 +758,22 @@ func messageBubbleRow(mgr *app.AccountManager, m domain.Message) {
 	ui.Row().Style(s.Of(
 		s.Width(s.Fill),
 		s.Justify(justify),
-		s.PaddingY(4),
+		s.PaddingY(3),
 	)).Children(func() {
 		ui.Column().Style(s.Of(wrapperAttrs...)).Children(func() {
 			ui.Column().
 				Style(s.Of(
 					s.MaxWidth(540),
 					s.Background(bubbleBg),
-					s.Radius(14),
+					s.Radius(16),
 					s.Padding(8, 12),
-					s.Gap(6),
+					s.Gap(5),
+					shadowBubble,
 					s.Dynamic(func() s.Attr {
 						if m.ID > 0 && mgr.State.HighlightedMsgID.Get() == m.ID {
 							return s.Of(s.BorderColor(colorHighlightRing), s.BorderWidth(2))
 						}
-						return s.Of()
+						return s.Of(s.BorderColor(bubbleBorder), s.BorderWidth(1))
 					}),
 				)).
 				ContextMenu(func(menu *ui.Menu) {
@@ -757,12 +821,12 @@ func messageBubbleRow(mgr *app.AccountManager, m domain.Message) {
 					}
 					if m.ReplyPreview != "" {
 						ui.Row().Style(s.Of(
-							s.Padding(4, 8),
-							s.Radius(6),
-							s.Background(s.Palette.SurfaceHover),
-							s.Gap(6),
+							s.Padding(5, 9),
+							s.Radius(8),
+							s.Background(colorInfoBannerBg),
+							s.Gap(7),
 						)).Children(func() {
-							ui.Box().Style(s.Of(s.Width(2), s.Height(16), s.Background(colorBrand)))
+							ui.Box().Style(s.Of(s.Width(2.5), s.Height(16), s.Radius(2), s.Background(colorBrand)))
 							ui.Text(m.ReplyPreview).Style(s.Of(
 								s.FontSize(11),
 								s.TextColor(colorBubbleMuted),

@@ -18,12 +18,17 @@ func settingsDialog(mgr *app.AccountManager) {
 	ui.Dialog(mgr.State.ShowSettings, func(panel ui.Element) {
 		tgSchemeRegistered := ui.NewSignal(mygo.App.IsURLSchemeRegistered("tg"))
 
-		panel.Style(s.Of(
-			s.Width(480),
-			s.Padding(22),
-			s.Radius(14),
-			s.Gap(12),
-		))
+		panel.
+			Material(glassMatPopover).
+			Style(s.Of(
+				s.Width(492),
+				s.Padding(22),
+				s.Radius(18),
+				s.BorderColor(colorPopoverBorder),
+				s.BorderWidth(1),
+				shadowFloatingPanel,
+				s.Gap(12),
+			))
 
 		ui.Row().Style(s.Of(s.Width(s.Fill), s.Align(s.Center))).Children(func() {
 			ui.Text("TelegramGO 设置").Style(s.Of(s.FontSize(17), s.FontWeight(s.Bold), s.Grow(1)))

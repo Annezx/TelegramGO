@@ -10,7 +10,7 @@ import (
 	"github.com/Annezx/TelegramGO/internal/domain"
 )
 
-// infoDrawer shows details about the currently selected chat or channel on the right side.
+// infoDrawer renders a macOS Telegram-style frosted glass inspector sheet on the right side.
 func infoDrawer(mgr *app.AccountManager) {
 	activeDialog := ui.NewMemo(func() *domain.Dialog {
 		peer := mgr.State.ActivePeer.Get()
@@ -28,12 +28,26 @@ func infoDrawer(mgr *app.AccountManager) {
 
 	ui.Show(mgr.State.ShowInfoDrawer, func() {
 		c := ui.Current()
-		ui.Column().Style(styleInfoDrawer).Children(func() {
+		drawer := ui.Column().Style(styleInfoDrawer)
+		applyFrostedSurface(drawer, glassBlurSidebar, colorInfoDrawerBg, 0, false).Children(func() {
 			ui.Row().Style(s.Of(s.Width(s.Fill), s.Align(s.Center))).Children(func() {
 				ui.Text("会话详情").Style(s.Of(s.FontSize(15), s.FontWeight(s.Bold), s.Grow(1)))
-				ui.Button("×").Label("关闭详情").OnClick(func() {
-					mgr.State.ShowInfoDrawer.Set(false)
-				})
+				ui.ButtonBase().
+					Label("关闭详情").
+					Style(s.Of(
+						s.Size(28, 28),
+						s.Radius(14),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						s.TextColor(s.Palette.TextMuted),
+						s.Hover(s.Background(colorHeaderBtnHover)),
+					)).
+					OnClick(func() {
+						mgr.State.ShowInfoDrawer.Set(false)
+					}).
+					Children(func() {
+						ui.Text("×").Style(s.FontSize(15))
+					})
 			})
 
 			ui.Divider()
@@ -46,8 +60,8 @@ func infoDrawer(mgr *app.AccountManager) {
 				}
 				bi := mgr.State.ActiveBotInfo.Get()
 
-				ui.Column().Style(s.Of(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.PaddingY(8))).Children(func() {
-					peerAvatar(mgr, *d, 64, 22, false)
+				ui.Column().Style(s.Of(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.PaddingY(10))).Children(func() {
+					peerAvatar(mgr, *d, 72, 24, false)
 					ui.Text(d.Title).Style(s.Of(s.FontSize(16), s.FontWeight(s.Bold)))
 					if d.Username != "" {
 						ui.Text("@" + d.Username).Style(s.Of(s.FontSize(13), s.TextColor(colorBrand)))
@@ -57,9 +71,16 @@ func infoDrawer(mgr *app.AccountManager) {
 					}
 				})
 
-				ui.Divider()
-
-				ui.Column().Style(s.Of(s.Width(s.Fill), s.Gap(6))).Children(func() {
+				// Apple Settings-style grouped translucent metadata card.
+				ui.Column().Style(s.Of(
+					s.Width(s.Fill),
+					s.Padding(12),
+					s.Radius(12),
+					s.Background(colorGroupedCardBg),
+					s.BorderColor(colorGroupedCardBorder),
+					s.BorderWidth(1),
+					s.Gap(8),
+				)).Children(func() {
 					infoKV("会话标识", d.Peer.String())
 					kind := string(d.Peer.Type)
 					if d.IsBot {
@@ -70,11 +91,17 @@ func infoDrawer(mgr *app.AccountManager) {
 						infoKV("成员/订阅数", fmt.Sprintf("%d", d.MemberCount))
 					}
 					if d.Username != "" {
-						shortLink := "https://t.me/" + d.Username
 						infoKV("短链", "t.me/"+d.Username)
+					}
+					infoKV("保活策略", "仅活跃账号保活")
+				})
+
+				ui.Column().Style(s.Of(s.Width(s.Fill), s.Gap(8))).Children(func() {
+					if d.Username != "" {
+						shortLink := "https://t.me/" + d.Username
 						ui.Button("复制 t.me 短链").
 							Label("复制会话短链").
-							Style(s.Width(s.Fill)).
+							Style(s.Of(s.Width(s.Fill), s.Radius(10))).
 							OnClick(func() {
 								c.WriteClipboard(shortLink)
 								c.Toast("已复制短链：" + shortLink)
@@ -83,12 +110,11 @@ func infoDrawer(mgr *app.AccountManager) {
 					if d.IsBot {
 						ui.PrimaryButton("重启机器人 (/start)").
 							Label("重启当前机器人").
-							Style(s.Width(s.Fill)).
+							Style(s.Of(s.Width(s.Fill), s.Radius(10))).
 							OnClick(func() {
 								mgr.StartActiveBot("")
 							})
 					}
-					infoKV("保活策略", "仅活跃账号保活")
 				})
 			})
 		})
@@ -96,7 +122,7 @@ func infoDrawer(mgr *app.AccountManager) {
 }
 
 func infoKV(label, val string) {
-	ui.Row().Style(s.Of(s.Width(s.Fill), s.Justify(s.SpaceBetween))).Children(func() {
+	ui.Row().Style(s.Of(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center))).Children(func() {
 		ui.Text(label).Style(s.Of(s.FontSize(12), s.TextColor(s.Palette.TextMuted)))
 		ui.Text(val).Style(s.Of(s.FontSize(12), s.FontWeight(s.Medium)))
 	})

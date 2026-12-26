@@ -11,10 +11,10 @@ import (
 )
 
 var (
-	colorCodeBg      = s.LightDark(s.Hex("#EEF2F6"), s.Hex("#0F1822"))
-	colorCodeBorder  = s.LightDark(s.Hex("#D8E0E8"), s.Hex("#263445"))
-	colorInlineCode  = s.LightDark(s.Hex("#E8EEF5"), s.Hex("#243447"))
-	colorSpoilerMask = s.LightDark(s.Hex("#CBD5E1"), s.Hex("#334155"))
+	colorCodeBg      = s.LightDark(s.RGBA(15, 23, 42, 0.045), s.RGBA(10, 16, 26, 0.52))
+	colorCodeBorder  = s.LightDark(s.RGBA(15, 23, 42, 0.08), s.RGBA(255, 255, 255, 0.10))
+	colorInlineCode  = s.LightDark(s.RGBA(15, 23, 42, 0.06), s.RGBA(255, 255, 255, 0.10))
+	colorSpoilerMask = s.LightDark(s.RGBA(148, 163, 184, 0.65), s.RGBA(100, 116, 139, 0.55))
 )
 
 // richMessageBody renders Telegram UTF-16 message entities using MyGo RichText, clickable bot commands,

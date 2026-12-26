@@ -15,13 +15,17 @@ func authCard(mgr *app.AccountManager, modal bool) {
 		return mgr.State.AuthError.Get() != ""
 	})
 
-	ui.Column().Style(s.Of(
-		s.Width(400),
-		s.Background(colorSidebarBg),
-		s.Radius(16),
-		s.Padding(24),
-		s.Gap(14),
-	)).Children(func() {
+	ui.Column().
+		Material(glassMatPopover).
+		Style(s.Of(
+			s.Width(408),
+			s.Radius(20),
+			s.BorderColor(colorPopoverBorder),
+			s.BorderWidth(1),
+			shadowFloatingPanel,
+			s.Padding(24),
+			s.Gap(14),
+		)).Children(func() {
 		ui.Row().Style(s.Of(s.Width(s.Fill), s.Align(s.Center))).Children(func() {
 			ui.Column().Style(s.Of(s.Grow(1), s.Gap(2))).Children(func() {
 				title := "登录 TelegramGO"

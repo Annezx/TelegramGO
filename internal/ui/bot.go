@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/glass"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
@@ -21,16 +22,16 @@ var (
 )
 
 var (
-	colorInlineBtnBg      = s.LightDark(s.RGBA(15, 23, 42, 0.06), s.RGBA(255, 255, 255, 0.09))
-	colorInlineBtnHover   = s.LightDark(s.RGBA(15, 23, 42, 0.12), s.RGBA(255, 255, 255, 0.16))
-	colorInlineBtnBorder  = s.LightDark(s.RGBA(15, 23, 42, 0.10), s.RGBA(255, 255, 255, 0.12))
-	colorInlinePrimaryBg  = s.LightDark(s.RGBA(42, 171, 238, 0.16), s.RGBA(42, 171, 238, 0.28))
-	colorInlineSuccessBg  = s.LightDark(s.RGBA(34, 197, 94, 0.16), s.RGBA(34, 197, 94, 0.28))
-	colorInlineDangerBg   = s.LightDark(s.RGBA(239, 68, 68, 0.16), s.RGBA(239, 68, 68, 0.28))
-	colorInlinePrimaryTxt = s.LightDark(s.Hex("#0369A1"), s.Hex("#7DD3FC"))
-	colorInlineSuccessTxt = s.LightDark(s.Hex("#15803D"), s.Hex("#86EFAC"))
-	colorInlineDangerTxt  = s.LightDark(s.Hex("#B91C1C"), s.Hex("#FCA5A5"))
-	colorHighlightRing    = s.LightDark(s.Hex("#2AABEE"), s.Hex("#38BDF8"))
+	colorInlineBtnBg      = s.LightDark(s.RGBA(255, 255, 255, 0.68), s.RGBA(28, 39, 54, 0.68))
+	colorInlineBtnHover   = s.LightDark(s.RGBA(255, 255, 255, 0.88), s.RGBA(42, 56, 76, 0.86))
+	colorInlineBtnBorder  = s.LightDark(s.RGBA(255, 255, 255, 0.82), s.RGBA(255, 255, 255, 0.13))
+	colorInlinePrimaryBg  = s.LightDark(s.RGBA(0, 122, 255, 0.14), s.RGBA(10, 132, 255, 0.26))
+	colorInlineSuccessBg  = s.LightDark(s.RGBA(52, 199, 89, 0.16), s.RGBA(48, 209, 88, 0.26))
+	colorInlineDangerBg   = s.LightDark(s.RGBA(255, 59, 48, 0.14), s.RGBA(255, 69, 58, 0.26))
+	colorInlinePrimaryTxt = s.LightDark(s.Hex("#0066D6"), s.Hex("#E0F2FE"))
+	colorInlineSuccessTxt = s.LightDark(s.Hex("#15803D"), s.Hex("#DCFCE7"))
+	colorInlineDangerTxt  = s.LightDark(s.Hex("#C81E1E"), s.Hex("#FFE4E6"))
+	colorHighlightRing    = s.LightDark(s.Hex("#007AFF"), s.Hex("#0A84FF"))
 )
 
 func openExternalURLSafely(rawURL string) {
@@ -40,8 +41,8 @@ func openExternalURLSafely(rawURL string) {
 	_ = mygo.Shell.OpenExternal(rawURL)
 }
 
-// botMenuButtonAndPopover renders Telegram's bot "菜单" pill beside the composer attach button
-// with an upward Popover listing all slash commands and optional Mini App webview entry.
+// botMenuButtonAndPopover renders Telegram's bot "菜单" Liquid Glass pill beside the composer attach button
+// with an upward Liquid Glass Popover listing all slash commands and optional Mini App webview entry.
 func botMenuButtonAndPopover(mgr *app.AccountManager) {
 	hasBotMenu := ui.NewMemo(func() bool {
 		bi := mgr.State.ActiveBotInfo.Get()
@@ -67,17 +68,20 @@ func botMenuButtonAndPopover(mgr *app.AccountManager) {
 			Ref(&anchor).
 			Label("机器人菜单").
 			Tooltip("打开机器人指令菜单").
+			Material(glassMatAccentBtn).
 			Style(s.Of(
 				s.Height(42),
 				s.NoShrink(true),
 				s.Radius(21),
-				s.PaddingX(12),
-				s.Background(colorBrand),
+				s.PaddingX(13),
+				s.BorderColor(s.RGBA(255, 255, 255, 0.28)),
+				s.BorderWidth(1),
 				s.TextColor(s.Hex("#FFFFFF")),
 				s.Align(s.Center),
 				s.Justify(s.Center),
 				s.Gap(5),
-				s.Hover(s.Background(s.Hex("#1F9AD9"))),
+				shadowGlassControl,
+				s.Hover(s.Background(colorBrandHover)),
 			)).
 			OnClick(func() {
 				searchQuery.Set("")
@@ -89,16 +93,18 @@ func botMenuButtonAndPopover(mgr *app.AccountManager) {
 			})
 
 		ui.Popover(anchor, menuOpen, func(panel ui.Element) {
-			panel.Style(s.Of(
-				s.Width(332),
-				s.MaxHeight(360),
-				s.Background(colorPopoverBg),
-				s.BorderColor(colorPopoverBorder),
-				s.BorderWidth(1),
-				s.Radius(14),
-				s.Padding(10),
-				s.Gap(8),
-			))
+			panel.
+				Material(glassMatPopover).
+				Style(s.Of(
+					s.Width(332),
+					s.MaxHeight(364),
+					s.BorderColor(colorPopoverBorder),
+					s.BorderWidth(1),
+					s.Radius(16),
+					shadowFloatingPanel,
+					s.Padding(10),
+					s.Gap(8),
+				))
 
 			ui.Dynamic(func() {
 				bi := mgr.State.ActiveBotInfo.Get()
@@ -125,8 +131,10 @@ func botMenuButtonAndPopover(mgr *app.AccountManager) {
 						Style(s.Of(
 							s.Width(s.Fill),
 							s.Padding(8, 12),
-							s.Radius(9),
+							s.Radius(10),
 							s.Background(colorInlinePrimaryBg),
+							s.BorderColor(colorRowSelectedRing),
+							s.BorderWidth(1),
 							s.TextColor(colorInlinePrimaryTxt),
 							s.Align(s.Center),
 							s.Justify(s.SpaceBetween),
@@ -148,7 +156,7 @@ func botMenuButtonAndPopover(mgr *app.AccountManager) {
 					ui.SearchField(searchQuery).
 						Placeholder("筛选 /指令…").
 						Label("筛选机器人指令").
-						Style(s.Width(s.Fill))
+						Style(s.Of(s.Width(s.Fill), s.Radius(10)))
 				}
 
 				ui.Column().Style(s.Of(
@@ -173,7 +181,7 @@ func botMenuButtonAndPopover(mgr *app.AccountManager) {
 								Style(s.Of(
 									s.Width(s.Fill),
 									s.Padding(7, 10),
-									s.Radius(8),
+									s.Radius(9),
 									s.Align(s.Center),
 									s.Gap(10),
 									s.Hover(s.Background(colorPopoverRowHover)),
@@ -217,7 +225,7 @@ func botMenuButtonAndPopover(mgr *app.AccountManager) {
 	})
 }
 
-// slashCommandSuggestionsBar displays inline slash-command autocomplete above the composer when typing "/...".
+// slashCommandSuggestionsBar displays inline frosted slash-command autocomplete above the composer when typing "/...".
 func slashCommandSuggestionsBar(mgr *app.AccountManager) {
 	matchingCommands := ui.NewMemoFunc(func() []domain.BotCommand {
 		bi := mgr.State.ActiveBotInfo.Get()
@@ -244,16 +252,16 @@ func slashCommandSuggestionsBar(mgr *app.AccountManager) {
 	ui.Show(func() bool {
 		return len(matchingCommands.Get()) > 0
 	}, func() {
-		ui.Column().
+		bar := ui.Column().
 			Label("指令自动补全栏").
 			Style(s.Of(
 				s.Width(s.Fill),
-				s.Background(colorHeaderBg),
-				s.BorderColor(s.Palette.Border),
+				s.BorderColor(colorGlassHairline),
 				s.BorderWidth(s.Pad(1, 0, 0, 0)),
 				s.Padding(6, 14),
 				s.Gap(2),
-			)).
+			))
+		applyFrostedSurface(bar, glassBlurPanel, colorSubBarBg, 0, true).
 			Children(func() {
 				ui.Dynamic(func() {
 					for _, item := range matchingCommands.Get() {
@@ -263,7 +271,7 @@ func slashCommandSuggestionsBar(mgr *app.AccountManager) {
 							Style(s.Of(
 								s.Width(s.Fill),
 								s.Padding(5, 8),
-								s.Radius(7),
+								s.Radius(8),
 								s.Align(s.Center),
 								s.Gap(10),
 								s.Hover(s.Background(colorRowHover)),
@@ -293,7 +301,7 @@ func slashCommandSuggestionsBar(mgr *app.AccountManager) {
 	})
 }
 
-// botReplyKeyboardPanel renders the active bot's custom ReplyKeyboardMarkup right above the composer bar
+// botReplyKeyboardPanel renders the active bot's custom frosted ReplyKeyboardMarkup right above the composer bar
 // (keeping the 62-DIP composer bar strictly bottom-aligned with the left bottom account switcher bar).
 func botReplyKeyboardPanel(mgr *app.AccountManager) {
 	visible := ui.NewMemo(func() bool {
@@ -302,22 +310,22 @@ func botReplyKeyboardPanel(mgr *app.AccountManager) {
 	})
 
 	ui.Show(visible, func() {
-		ui.Column().
+		panel := ui.Column().
 			Label("机器人回复键盘").
 			Style(s.Of(
 				s.Width(s.Fill),
-				s.Background(colorHeaderBg),
-				s.BorderColor(s.Palette.Border),
+				s.BorderColor(colorGlassHairline),
 				s.BorderWidth(s.Pad(1, 0, 0, 0)),
 				s.Padding(8, 14),
 				s.Gap(6),
-			)).
+			))
+		applyFrostedSurface(panel, glassBlurPanel, colorSubBarBg, 0, true).
 			Children(func() {
 				ui.Row().Style(s.Of(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween))).Children(func() {
 					ui.Text("机器人快捷键盘").Style(s.Of(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted)))
 					ui.ButtonBase().
 						Label("收起回复键盘").
-						Style(s.Of(s.Padding(2, 6), s.Radius(6), s.TextColor(s.Palette.TextMuted), s.Hover(s.Background(colorRowHover)))).
+						Style(s.Of(s.Padding(2, 8), s.Radius(7), s.TextColor(s.Palette.TextMuted), s.Hover(s.Background(colorRowHover)))).
 						OnClick(func() {
 							mgr.ToggleReplyKeyboard()
 						}).
@@ -342,7 +350,7 @@ func botReplyKeyboardPanel(mgr *app.AccountManager) {
 										s.Grow(1),
 										s.MinWidth(0),
 										s.Height(36),
-										s.Radius(9),
+										s.Radius(11),
 										s.PaddingX(10),
 										s.Background(bg),
 										s.BorderColor(colorInlineBtnBorder),
@@ -351,6 +359,7 @@ func botReplyKeyboardPanel(mgr *app.AccountManager) {
 										s.Align(s.Center),
 										s.Justify(s.Center),
 										s.Gap(5),
+										shadowBubble,
 										s.Hover(s.Background(colorInlineBtnHover)),
 									)).
 									OnClick(func() {
@@ -375,7 +384,7 @@ func botReplyKeyboardPanel(mgr *app.AccountManager) {
 	})
 }
 
-// inlineKeyboardMarkup renders a message's ReplyInlineMarkup rows cleanly beneath the message bubble.
+// inlineKeyboardMarkup renders a message's ReplyInlineMarkup rows as frosted macOS Telegram glass tiles beneath the bubble.
 func inlineKeyboardMarkup(mgr *app.AccountManager, msg domain.Message) {
 	if msg.ReplyMarkup == nil || msg.ReplyMarkup.Kind != domain.MarkupInline || len(msg.ReplyMarkup.Rows) == 0 {
 		return
@@ -386,32 +395,34 @@ func inlineKeyboardMarkup(mgr *app.AccountManager, msg domain.Message) {
 		Style(s.Of(
 			s.Width(s.Fill),
 			s.MaxWidth(540),
-			s.Gap(4),
-			s.Margin(4, 0, 0, 0),
+			s.Gap(5),
+			s.Margin(5, 0, 0, 0),
 		)).
 		Children(func() {
 			for _, row := range msg.ReplyMarkup.Rows {
-				ui.Row().Style(s.Of(s.Width(s.Fill), s.Gap(4))).Children(func() {
+				ui.Row().Style(s.Of(s.Width(s.Fill), s.Gap(5))).Children(func() {
 					for _, item := range row {
 						btn := item
-						bg, txt := botButtonColors(btn.Style)
-						el := ui.ButtonBase().
+						bg, border, txt, mat := botInlineButtonTheme(btn.Style)
+						ui.ButtonBase().
 							Label("内联按钮 " + btn.Text).
 							Tooltip(inlineButtonTooltip(btn)).
 							Disabled(btn.Kind == domain.BtnDisabled).
+							Material(mat).
 							Style(s.Of(
 								s.Grow(1),
 								s.MinWidth(0),
-								s.Height(34),
-								s.Radius(9),
+								s.Height(35),
+								s.Radius(12),
 								s.PaddingX(10),
 								s.Background(bg),
-								s.BorderColor(colorInlineBtnBorder),
+								s.BorderColor(border),
 								s.BorderWidth(1),
 								s.TextColor(txt),
 								s.Align(s.Center),
 								s.Justify(s.Center),
 								s.Gap(5),
+								shadowBubble,
 								s.Hover(s.Background(colorInlineBtnHover)),
 							)).
 							OnClick(func() {
@@ -433,11 +444,32 @@ func inlineKeyboardMarkup(mgr *app.AccountManager, msg domain.Message) {
 									ui.Icon(svgCopySmall).Style(s.Size(12, 12))
 								}
 							})
-						_ = el
 					}
 				})
 			}
 		})
+}
+
+func botInlineButtonTheme(st domain.KeyboardButtonStyle) (bg, border, txt s.Color, mat ui.Material) {
+	switch st {
+	case domain.BtnStylePrimary:
+		return colorInlinePrimaryBg,
+			s.LightDark(s.RGBA(0, 122, 255, 0.28), s.RGBA(10, 132, 255, 0.36)),
+			colorInlinePrimaryTxt,
+			glass.Glass{Style: glass.Regular, Tint: s.LightDark(s.RGBA(0, 122, 255, 0.20), s.RGBA(10, 132, 255, 0.30)), Interactive: true, Clarity: 0.28}
+	case domain.BtnStyleSuccess:
+		return colorInlineSuccessBg,
+			s.LightDark(s.RGBA(52, 199, 89, 0.30), s.RGBA(48, 209, 88, 0.36)),
+			colorInlineSuccessTxt,
+			glass.Glass{Style: glass.Regular, Tint: s.LightDark(s.RGBA(52, 199, 89, 0.22), s.RGBA(48, 209, 88, 0.30)), Interactive: true, Clarity: 0.28}
+	case domain.BtnStyleDanger:
+		return colorInlineDangerBg,
+			s.LightDark(s.RGBA(255, 59, 48, 0.28), s.RGBA(255, 69, 58, 0.36)),
+			colorInlineDangerTxt,
+			glass.Glass{Style: glass.Regular, Tint: s.LightDark(s.RGBA(255, 59, 48, 0.20), s.RGBA(255, 69, 58, 0.30)), Interactive: true, Clarity: 0.28}
+	default:
+		return colorInlineBtnBg, colorInlineBtnBorder, colorBubbleText, glassMatInlineBtn
+	}
 }
 
 func botButtonColors(st domain.KeyboardButtonStyle) (bg s.Color, txt s.Color) {
@@ -469,15 +501,20 @@ func inlineButtonTooltip(btn domain.KeyboardButton) string {
 	}
 }
 
-// invitePreviewDialog renders a confirmation modal for t.me/+hash and tg://join?invite=hash links.
+// invitePreviewDialog renders an Apple Liquid Glass sheet for t.me/+hash and tg://join?invite=hash links.
 func invitePreviewDialog(mgr *app.AccountManager) {
 	ui.Dialog(mgr.State.InviteModalOpen, func(panel ui.Element) {
-		panel.Style(s.Of(
-			s.Width(420),
-			s.Padding(20),
-			s.Radius(14),
-			s.Gap(12),
-		))
+		panel.
+			Material(glassMatPopover).
+			Style(s.Of(
+				s.Width(420),
+				s.Padding(22),
+				s.Radius(18),
+				s.BorderColor(colorPopoverBorder),
+				s.BorderWidth(1),
+				shadowFloatingPanel,
+				s.Gap(12),
+			))
 
 		ui.Row().Style(s.Of(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween))).Children(func() {
 			ui.Text("私密会话邀请").Style(s.Of(s.FontSize(16), s.FontWeight(s.Bold)))
@@ -499,7 +536,15 @@ func invitePreviewDialog(mgr *app.AccountManager) {
 			if info == nil {
 				return
 			}
-			ui.Column().Style(s.Of(s.Width(s.Fill), s.Gap(6))).Children(func() {
+			ui.Column().Style(s.Of(
+				s.Width(s.Fill),
+				s.Padding(12),
+				s.Radius(12),
+				s.Background(colorGroupedCardBg),
+				s.BorderColor(colorGroupedCardBorder),
+				s.BorderWidth(1),
+				s.Gap(6),
+			)).Children(func() {
 				ui.Text(info.Title).Style(s.Of(s.FontSize(15), s.FontWeight(s.Semibold)))
 				kindLabel := "私密群组"
 				if info.IsBroadcast {
@@ -539,24 +584,24 @@ func invitePreviewDialog(mgr *app.AccountManager) {
 	})
 }
 
-// botNoticeBanner shows bot callback answers and TG short-link status notices at the top of the chat pane
+// botNoticeBanner shows bot callback answers and TG short-link status notices as a frosted strip at the top of the chat pane
 // so they never overlap the bottom composer bar or bot menu button.
 func botNoticeBanner(mgr *app.AccountManager) {
 	visible := ui.NewMemo(func() bool {
 		return strings.TrimSpace(mgr.State.BotNotice.Get()) != ""
 	})
 	ui.Show(visible, func() {
-		ui.Row().
+		banner := ui.Row().
 			Label("机器人状态提示").
 			Style(s.Of(
 				s.Width(s.Fill),
-				s.Background(colorInlinePrimaryBg),
-				s.BorderColor(colorPopoverBorder),
+				s.BorderColor(colorGlassHairline),
 				s.BorderWidth(s.Pad(0, 0, 1, 0)),
 				s.Padding(7, 16),
 				s.Align(s.Center),
 				s.Gap(10),
-			)).
+			))
+		applyFrostedSurface(banner, glassBlurPanel, colorInlinePrimaryBg, 0, false).
 			Children(func() {
 				ui.Text(mgr.State.BotNotice).Style(s.Of(
 					s.Grow(1),
@@ -588,15 +633,20 @@ func botNoticeBanner(mgr *app.AccountManager) {
 	})
 }
 
-// botAlertDialog displays alert popups returned by messages.getBotCallbackAnswer(alert=true).
+// botAlertDialog displays alert popups returned by messages.getBotCallbackAnswer(alert=true) in a Liquid Glass sheet.
 func botAlertDialog(mgr *app.AccountManager) {
 	ui.Dialog(mgr.State.BotAlertOpen, func(panel ui.Element) {
-		panel.Style(s.Of(
-			s.Width(380),
-			s.Padding(20),
-			s.Radius(14),
-			s.Gap(12),
-		))
+		panel.
+			Material(glassMatPopover).
+			Style(s.Of(
+				s.Width(380),
+				s.Padding(22),
+				s.Radius(18),
+				s.BorderColor(colorPopoverBorder),
+				s.BorderWidth(1),
+				shadowFloatingPanel,
+				s.Gap(12),
+			))
 		ui.Text("机器人提示").Style(s.Of(s.FontSize(15), s.FontWeight(s.Bold)))
 		ui.Text(mgr.State.BotAlertText).Style(s.Of(s.FontSize(13), s.TextColor(colorBubbleText)))
 		ui.Row().Style(s.Of(s.Width(s.Fill), s.Justify(s.End))).Children(func() {

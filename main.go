@@ -111,6 +111,9 @@ func main() {
 			TitleBarStyle:     mygo.TitleBarHidden,
 			TitleBarHeight:    58,
 			HideWindowButtons: true,
+			Vibrancy:          mygo.VibrancyGlass,
+			CornerRadius:      14,
+			BackgroundColor:   "light-dark(#EEF3F8, #0D1420)",
 			Content:           ui.View(tgview.RootView(mgr)),
 		})
 		mgr.SetWindowController(win)

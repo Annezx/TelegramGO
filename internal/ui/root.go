@@ -12,6 +12,16 @@ func RootView(mgr *app.AccountManager) func() {
 	return func() {
 		ctx := ui.Current()
 		mgr.SetDispatcher(ctx)
+		ctx.SetThemes(appleLightTheme(), appleDarkTheme())
+
+		// Let OS Vibrancy (Windows 11 Acrylic / macOS Vibrancy) show through wherever views are translucent.
+		vibrant := ctx.Vibrancy()
+		ctx.Root().Style(s.Dynamic(func() s.Attr {
+			if vibrant.Get() {
+				return s.Background(s.Transparent)
+			}
+			return s.Attr{}
+		}))
 
 		// Global Cmd/Ctrl + 1..9 shortcuts for instant multi-account switching.
 		digitKeys := []ui.Key{
@@ -32,42 +42,52 @@ func RootView(mgr *app.AccountManager) func() {
 			return len(mgr.State.Accounts.Get()) > 0
 		})
 
-		ui.Row().Style(styleRoot).Children(func() {
-			ui.Show(hasAccounts, func() {
-				// Resizable SplitView: dialog sidebar (with bottom account bar) + chat pane (with embedded top-right window controls & info drawer).
-				ui.Split(mgr.State.SplitSize, func() {
-					dialogSidebar(mgr)
+		ui.Row().
+			Style(styleRoot).
+			Draw(func(p *ui.Painter, r ui.Rect) {
+				if !vibrant.Peek() {
+					drawWindowAmbientBackdrop(p, r)
+				}
+			}).
+			Children(func() {
+				ui.Show(hasAccounts, func() {
+					// Resizable SplitView: frosted translucent sidebar (with bottom account bar) + atmospheric chat pane.
+					ui.Split(mgr.State.SplitSize, func() {
+						dialogSidebar(mgr)
+					}, func() {
+						chatPane(mgr)
+					}).
+						Limits(ui.SplitLimits{FirstMin: 260, FirstMax: 440, SecondMin: 360}).
+						Style(s.Of(s.Grow(1), s.Height(s.Fill)))
 				}, func() {
-					chatPane(mgr)
-				}).
-					Limits(ui.SplitLimits{FirstMin: 260, FirstMax: 440, SecondMin: 360}).
-					Style(s.Of(s.Grow(1), s.Height(s.Fill)))
-			}, func() {
-				// Full-window initial login view when no account is logged in yet.
-				ui.Column().Style(s.Of(
-					s.Width(s.Fill),
-					s.Height(s.Fill),
-				)).Children(func() {
-					ui.Row().Style(s.Of(
-						s.Width(s.Fill),
-						s.Height(58),
-						s.Padding(0, 8, 0, 16),
-						s.Align(s.Center),
-						s.Justify(s.End),
-					)).DragWindow().Children(func() {
-						windowControls(mgr)
-					})
-					ui.Column().Style(s.Of(
-						s.Width(s.Fill),
-						s.Grow(1),
-						s.Align(s.Center),
-						s.Justify(s.Center),
-					)).Children(func() {
-						authCard(mgr, false)
-					})
+					// Full-window initial login view with atmospheric Apple wallpaper behind the glass auth card.
+					ui.Column().
+						Style(s.Of(
+							s.Width(s.Fill),
+							s.Height(s.Fill),
+						)).
+						Draw(drawChatWallpaper).
+						Children(func() {
+							ui.Row().Style(s.Of(
+								s.Width(s.Fill),
+								s.Height(58),
+								s.Padding(0, 10, 0, 16),
+								s.Align(s.Center),
+								s.Justify(s.End),
+							)).DragWindow().Children(func() {
+								windowControls(mgr)
+							})
+							ui.Column().Style(s.Of(
+								s.Width(s.Fill),
+								s.Grow(1),
+								s.Align(s.Center),
+								s.Justify(s.Center),
+							)).Children(func() {
+								authCard(mgr, false)
+							})
+						})
 				})
 			})
-		})
 
 		// Global modals: Add Account, Settings, Image/Video Lightbox, Invite Preview & Bot Alert.
 		addAccountDialog(mgr)

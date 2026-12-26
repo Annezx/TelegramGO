@@ -17,16 +17,16 @@ var (
 )
 
 var (
-	colorHeaderBtnHover   = s.LightDark(s.Hex("#E7EEF5"), s.Hex("#253342"))
-	colorHeaderBtnPress   = s.LightDark(s.Hex("#D8E3EE"), s.Hex("#2F4052"))
-	colorHeaderBtnActive  = s.LightDark(s.Hex("#E0F2FE"), s.Hex("#1E3A54"))
-	colorWindowCloseHover = s.Hex("#E81123")
-	colorWindowClosePress = s.Hex("#C50F1F")
+	colorHeaderBtnHover   = s.LightDark(s.RGBA(15, 23, 42, 0.06), s.RGBA(255, 255, 255, 0.10))
+	colorHeaderBtnPress   = s.LightDark(s.RGBA(15, 23, 42, 0.11), s.RGBA(255, 255, 255, 0.16))
+	colorHeaderBtnActive  = s.LightDark(s.RGBA(0, 122, 255, 0.14), s.RGBA(10, 132, 255, 0.24))
+	colorWindowCloseHover = s.LightDark(s.Hex("#FF3B30"), s.Hex("#FF453A"))
+	colorWindowClosePress = s.LightDark(s.Hex("#D92D20"), s.Hex("#E0332A"))
 
 	styleHeaderIconBtn = s.Of(
 		s.Size(32, 32),
 		s.NoShrink(true),
-		s.Radius(7),
+		s.Radius(9),
 		s.Align(s.Center),
 		s.Justify(s.Center),
 		s.TextColor(colorBubbleText),
@@ -37,7 +37,7 @@ var (
 	styleWindowCloseBtn = s.Of(
 		s.Size(34, 32),
 		s.NoShrink(true),
-		s.Radius(7),
+		s.Radius(9),
 		s.Align(s.Center),
 		s.Justify(s.Center),
 		s.TextColor(colorBubbleText),

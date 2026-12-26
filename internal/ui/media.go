@@ -212,7 +212,7 @@ func renderVideoBubble(mgr *app.AccountManager, msg domain.Message) {
 					))
 				})
 
-				// Centered frosted Play button / download percentage indicator.
+				// Centered Clear Liquid Glass Play button / download percentage indicator.
 				ui.Box().Style(s.Of(
 					s.Position(s.Absolute),
 					s.Top(0),
@@ -222,16 +222,18 @@ func renderVideoBubble(mgr *app.AccountManager, msg domain.Message) {
 					s.Align(s.Center),
 					s.Justify(s.Center),
 				)).Children(func() {
-					ui.Box().Style(s.Of(
-						s.Size(50, 50),
-						s.Radius(25),
-						s.Background(colorMediaPlayCircle),
-						s.BorderColor(s.RGBA(255, 255, 255, 0.28)),
-						s.BorderWidth(1.5),
-						s.Align(s.Center),
-						s.Justify(s.Center),
-						s.Hover(s.Background(colorMediaPlayHover)),
-					)).Children(func() {
+					ui.Box().
+						Material(glassMatMediaClear).
+						Style(s.Of(
+							s.Size(52, 52),
+							s.Radius(26),
+							s.BorderColor(s.RGBA(255, 255, 255, 0.42)),
+							s.BorderWidth(1.2),
+							s.Align(s.Center),
+							s.Justify(s.Center),
+							shadowGlassControl,
+							s.Hover(s.Background(colorMediaPlayHover)),
+						)).Children(func() {
 						if media.Downloading {
 							pct := int(math.Round(media.Progress * 100))
 							ui.Text(fmt.Sprintf("%d%%", pct)).Style(s.Of(
@@ -267,8 +269,8 @@ func renderVideoBubble(mgr *app.AccountManager, msg domain.Message) {
 						s.Justify(s.End),
 					)).Children(func() {
 						ui.Row().Style(s.Of(
-							s.Padding(2, 7),
-							s.Radius(8),
+							s.Padding(2, 8),
+							s.Radius(9),
 							s.Background(colorMediaGlassBadge),
 							s.MaxWidth(dw-20),
 						)).Children(func() {
@@ -294,7 +296,7 @@ func renderDocumentBubble(mgr *app.AccountManager, msg domain.Message) {
 	ui.Column().Style(s.Of(
 		s.Width(300),
 		s.Padding(10, 12),
-		s.Radius(10),
+		s.Radius(12),
 		s.Background(colorCodeBg),
 		s.BorderColor(colorCodeBorder),
 		s.BorderWidth(1),
@@ -302,9 +304,9 @@ func renderDocumentBubble(mgr *app.AccountManager, msg domain.Message) {
 	)).Children(func() {
 		ui.Row().Style(s.Of(s.Width(s.Fill), s.Align(s.Center), s.Gap(10))).Children(func() {
 			ui.Box().Style(s.Of(
-				s.Size(36, 36),
+				s.Size(38, 38),
 				s.NoShrink(true),
-				s.Radius(8),
+				s.Radius(10),
 				s.Background(colorBrand),
 				s.Align(s.Center),
 				s.Justify(s.Center),
@@ -353,7 +355,7 @@ func renderDocumentBubble(mgr *app.AccountManager, msg domain.Message) {
 }
 
 // imageLightboxDialog displays a unified full-size Image Preview (with zoom & gallery nav)
-// and native GPU-accelerated Video Preview Player (with play/pause, seek slider, mute, loop, speed).
+// and native GPU-accelerated Video Preview Player inside an Apple Liquid Glass sheet.
 func imageLightboxDialog(mgr *app.AccountManager) {
 	ui.Dialog(mgr.State.LightboxOpen, func(panel ui.Element) {
 		zoom := ui.NewSignal(1.0)
@@ -361,13 +363,18 @@ func imageLightboxDialog(mgr *app.AccountManager) {
 			zoom.Set(1.0)
 		})
 
-		panel.Style(s.Of(
-			s.Width(860),
-			s.MaxWidth(920),
-			s.Padding(16),
-			s.Radius(14),
-			s.Gap(12),
-		))
+		panel.
+			Material(glassMatPopover).
+			Style(s.Of(
+				s.Width(860),
+				s.MaxWidth(920),
+				s.Padding(18),
+				s.Radius(18),
+				s.BorderColor(colorPopoverBorder),
+				s.BorderWidth(1),
+				shadowFloatingPanel,
+				s.Gap(12),
+			))
 
 		// Top toolbar: title, gallery nav, zoom controls (for images), external open, close.
 		ui.Row().Style(s.Of(s.Width(s.Fill), s.Align(s.Center), s.Gap(8))).Children(func() {
