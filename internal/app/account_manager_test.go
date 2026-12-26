@@ -923,3 +923,256 @@ func TestSubmitPhoneAndQRWaitForMTProtoConnect(t *testing.T) {
 			!mgr.State.AuthLoading.Peek()
 	}, "QR login waited for MTProto connect and transitioned cleanly to 2FA password step")
 }
+
+type longHistoryBackend struct {
+	backend.Backend
+	mu           sync.Mutex
+	extraDialogs []domain.Dialog
+	extraMsgs    map[string][]domain.Message
+	markedRead   map[string]int64
+}
+
+func (b *longHistoryBackend) Connect(ctx context.Context, onEvent func(domain.Event)) error {
+	return b.Backend.Connect(ctx, func(ev domain.Event) {
+		if ev.Kind == domain.EventDialogsSynced {
+			b.mu.Lock()
+			ev.Dialogs = append(append([]domain.Dialog(nil), ev.Dialogs...), b.extraDialogs...)
+			b.mu.Unlock()
+		}
+		if onEvent != nil {
+			onEvent(ev)
+		}
+	})
+}
+
+func (b *longHistoryBackend) LoadDialogs(ctx context.Context, limit int) ([]domain.Dialog, error) {
+	base, err := b.Backend.LoadDialogs(ctx, limit)
+	if err != nil {
+		return nil, err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append(base, b.extraDialogs...), nil
+}
+
+func (b *longHistoryBackend) LoadHistory(ctx context.Context, peer domain.PeerKey, offsetID int64, limit int) ([]domain.Message, error) {
+	return b.LoadHistoryWithOffset(ctx, peer, offsetID, 0, limit)
+}
+
+func (b *longHistoryBackend) LoadHistoryWithOffset(ctx context.Context, peer domain.PeerKey, offsetID int64, addOffset int, limit int) ([]domain.Message, error) {
+	b.mu.Lock()
+	msgs, ok := b.extraMsgs[peer.String()]
+	b.mu.Unlock()
+	if !ok {
+		return b.Backend.LoadHistoryWithOffset(ctx, peer, offsetID, addOffset, limit)
+	}
+	if limit <= 0 {
+		limit = 40
+	}
+	desc := make([]domain.Message, len(msgs))
+	for i := range msgs {
+		desc[i] = msgs[len(msgs)-1-i]
+	}
+	start := 0
+	if offsetID > 0 {
+		start = len(desc)
+		for i, m := range desc {
+			if m.ID < offsetID {
+				start = i
+				break
+			}
+		}
+	}
+	start += addOffset
+	if start < 0 {
+		start = 0
+	}
+	if start >= len(desc) {
+		return nil, nil
+	}
+	end := min(start+limit, len(desc))
+	chunk := desc[start:end]
+	out := make([]domain.Message, len(chunk))
+	for i := range chunk {
+		out[i] = chunk[len(chunk)-1-i]
+	}
+	return out, nil
+}
+
+func (b *longHistoryBackend) MarkRead(ctx context.Context, peer domain.PeerKey, maxID int64) error {
+	b.mu.Lock()
+	if b.markedRead == nil {
+		b.markedRead = make(map[string]int64)
+	}
+	if maxID > b.markedRead[peer.String()] {
+		b.markedRead[peer.String()] = maxID
+	}
+	for i := range b.extraDialogs {
+		if b.extraDialogs[i].Peer == peer && maxID > b.extraDialogs[i].ReadInboxMaxID {
+			b.extraDialogs[i].ReadInboxMaxID = maxID
+			if maxID >= b.extraDialogs[i].LastMessageID {
+				b.extraDialogs[i].UnreadCount = 0
+			}
+		}
+	}
+	b.mu.Unlock()
+	return b.Backend.MarkRead(ctx, peer, maxID)
+}
+
+func makeSeededLongChat(peer domain.PeerKey, title string, total int, readMax int) (domain.Dialog, []domain.Message) {
+	baseTime := time.Now().Add(-time.Duration(total) * time.Minute)
+	msgs := make([]domain.Message, 0, total)
+	for i := 1; i <= total; i++ {
+		st := domain.StatusSent
+		if i <= readMax {
+			st = domain.StatusRead
+		}
+		msgs = append(msgs, domain.Message{
+			ID:         int64(i),
+			Peer:       peer,
+			SenderName: "Member",
+			Outgoing:   false,
+			Date:       baseTime.Add(time.Duration(i) * time.Minute),
+			Text:       "历史消息 #" + strings.TrimSpace(time.Duration(0).String()[:0]) + string([]byte{}) + fmtInt(i),
+			Status:     st,
+		})
+	}
+	dlg := domain.Dialog{
+		Peer:            peer,
+		Title:           title,
+		AvatarColor:     "#007AFF",
+		MemberCount:     320,
+		LastMessageID:   int64(total),
+		LastMessageText: msgs[len(msgs)-1].Text,
+		LastMessageAt:   msgs[len(msgs)-1].Date,
+		UnreadCount:     total - readMax,
+		ReadInboxMaxID:  int64(readMax),
+	}
+	return dlg, msgs
+}
+
+func fmtInt(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(buf[i:])
+}
+
+func TestUnreadAnchorPositioningAndBidirectionalHistoryPagination(t *testing.T) {
+	reg, err := storage.OpenRegistry(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenRegistry: %v", err)
+	}
+	disp := newQueueDispatcher()
+	longPeer := domain.PeerKey{Type: domain.PeerChannel, ID: 9001}
+	longDlg, longMsgs := makeSeededLongChat(longPeer, "长历史大群", 120, 60)
+
+	baseFactory := mock.NewFactory(mock.WithSyncDelay(0), mock.WithAutoReply(false))
+	var activeBackend *longHistoryBackend
+	factory := func(cfg backend.Config) (backend.Backend, error) {
+		b, err := baseFactory(cfg)
+		if err != nil {
+			return nil, err
+		}
+		lb := &longHistoryBackend{
+			Backend:      b,
+			extraDialogs: []domain.Dialog{longDlg},
+			extraMsgs:    map[string][]domain.Message{longPeer.String(): longMsgs},
+		}
+		activeBackend = lb
+		return lb, nil
+	}
+
+	mgr, err := app.NewAccountManager(app.ManagerOptions{
+		Registry:        reg,
+		Factory:         factory,
+		Dispatcher:      disp,
+		DisconnectGrace: 0,
+		SeedAccounts:    mock.SeedAccounts(),
+		MockMode:        true,
+	})
+	if err != nil {
+		t.Fatalf("NewAccountManager: %v", err)
+	}
+	defer mgr.Close()
+
+	mgr.Start()
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		for _, d := range mgr.State.Dialogs.Peek() {
+			if d.Peer == longPeer {
+				return true
+			}
+		}
+		return false
+	}, "long history dialog synced")
+
+	// 1. SelectPeer on dialog with 60 unread messages (ReadInboxMaxID=60) must center around 60, NOT jump to 120!
+	mgr.SelectPeer(longPeer)
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		msgs := mgr.State.Messages.Peek()
+		return len(msgs) >= 40 && mgr.State.UnreadFirstMsgID.Peek() == 61
+	}, "centered unread window loaded around ReadInboxMaxID=60")
+
+	if req := mgr.State.ChatScrollReq.Peek(); req.TargetID != 61 || req.Peer != longPeer {
+		t.Fatalf("expected scroll request targeting first unread #61, got %+v", req)
+	}
+	if !mgr.State.HasMoreHistory.Peek() || !mgr.State.HasNewerHistory.Peek() {
+		t.Fatalf("expected both older and newer pages available: older=%v newer=%v",
+			mgr.State.HasMoreHistory.Peek(), mgr.State.HasNewerHistory.Peek())
+	}
+	initialMsgs := mgr.State.Messages.Peek()
+	initialOldest := initialMsgs[0].ID
+	if initialOldest <= 1 || initialMsgs[len(initialMsgs)-1].ID >= 120 {
+		t.Fatalf("expected centered window strictly between 1 and 120, got [%d..%d]",
+			initialOldest, initialMsgs[len(initialMsgs)-1].ID)
+	}
+
+	// 2. LoadOlderHistory prepends older messages with HoldPlace=true without losing existing messages.
+	mgr.LoadOlderHistory()
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		msgs := mgr.State.Messages.Peek()
+		return len(msgs) > len(initialMsgs) && msgs[0].ID < initialOldest && !mgr.State.LoadingOlderHistory.Peek()
+	}, "first older history page prepended")
+	if req := mgr.State.ChatScrollReq.Peek(); !req.HoldPlace {
+		t.Fatalf("expected HoldPlace scroll request when prepending older messages, got %+v", req)
+	}
+
+	// Load remaining older page down to message #1 -> HasMoreHistory becomes false.
+	mgr.LoadOlderHistory()
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		msgs := mgr.State.Messages.Peek()
+		return len(msgs) > 0 && msgs[0].ID == 1 && !mgr.State.HasMoreHistory.Peek()
+	}, "reached oldest message #1")
+
+	// 3. LoadNewerHistory appends newer unread messages up to #120 -> HasNewerHistory becomes false.
+	mgr.LoadNewerHistory()
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		msgs := mgr.State.Messages.Peek()
+		return len(msgs) == 120 && msgs[len(msgs)-1].ID == 120 && !mgr.State.HasNewerHistory.Peek()
+	}, "loaded newer messages all the way to #120")
+
+	// 4. Mark all read, leave dialog and re-enter: contiguous cached older messages (#1..#70) MUST NOT be overwritten!
+	mgr.MarkVisibleRead(longPeer, 120, true)
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		activeBackend.mu.Lock()
+		got := activeBackend.markedRead[longPeer.String()]
+		activeBackend.mu.Unlock()
+		return got == 120
+	}, "MarkRead(120) sent")
+
+	otherPeer := domain.PeerKey{Type: domain.PeerUser, ID: 2002}
+	mgr.SelectPeer(otherPeer)
+	disp.Drain()
+	mgr.SelectPeer(longPeer)
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		msgs := mgr.State.Messages.Peek()
+		return mgr.State.ActivePeer.Peek() == longPeer && len(msgs) == 120 && msgs[0].ID == 1 && msgs[len(msgs)-1].ID == 120
+	}, "re-entering dialog preserved all 120 contiguous cached messages without overwriting older history")
+}

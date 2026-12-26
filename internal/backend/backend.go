@@ -39,6 +39,10 @@ type Backend interface {
 	// LoadHistory fetches messages for a peer, optionally older than offsetID.
 	LoadHistory(ctx context.Context, peer domain.PeerKey, offsetID int64, limit int) ([]domain.Message, error)
 
+	// LoadHistoryWithOffset fetches chronological messages using MTProto OffsetID + AddOffset semantics
+	// (negative addOffset shifts toward newer messages for unread-anchor windows and downward pagination).
+	LoadHistoryWithOffset(ctx context.Context, peer domain.PeerKey, offsetID int64, addOffset int, limit int) ([]domain.Message, error)
+
 	// SendMessage sends a text message and returns the server-confirmed message.
 	SendMessage(ctx context.Context, peer domain.PeerKey, text string, replyToID int64, randomID int64) (*domain.Message, error)
 

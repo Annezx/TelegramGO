@@ -17,6 +17,7 @@ var (
 	svgEmojiSmiley = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"/><circle cx="9" cy="9.5" r="1.2" fill="currentColor" stroke="none"/><circle cx="15" cy="9.5" r="1.2" fill="currentColor" stroke="none"/><path d="M8 13.8h8a4.2 4.2 0 0 1-8 0z"/></svg>`))
 	svgMicrophone  = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3.5" width="6" height="10.5" rx="3"/><path d="M5.8 11.2a6.2 6.2 0 0 0 12.4 0"/><line x1="12" y1="17.4" x2="12" y2="20.5"/></svg>`))
 	svgSendPlane   = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 3.5L14.5 20.5L11 13L3.5 9.5L21 3.5Z"/><line x1="21" y1="3.5" x2="11" y2="13"/></svg>`))
+	svgChevronDown = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`))
 
 	scrollEdgeTopBlur = glass.Blur{
 		Radius: 10,
@@ -294,40 +295,287 @@ func chatPane(mgr *app.AccountManager) {
 			ui.Row().Style(s.Of(s.Width(s.Fill), s.Grow(1), s.MinHeight(0))).Children(func() {
 				ui.Column().Style(s.Of(s.Grow(1), s.Height(s.Fill), s.MinWidth(0))).Children(func() {
 					ui.Show(hasPeer, func() {
-						// Virtualized message list wrapped with progressive macOS scroll-edge blur strips.
-						ui.Box().Style(s.Of(s.Width(s.Fill), s.Grow(1), s.MinHeight(0))).Children(func() {
-							ui.List(visibleMessages, func(m domain.Message) int64 {
-								return m.StableKey()
-							}, func(m domain.Message, _ ui.ListRow) {
-								messageBubbleRow(mgr, m)
+						// Virtualized message list wrapped with progressive macOS scroll-edge blur strips,
+						// unread jump positioning, bidirectional history pagination, and floating jump-to-latest control.
+						msgScroll := ui.NewScrollState()
+						ui.Box().
+							Style(s.Of(s.Width(s.Fill), s.Grow(1), s.MinHeight(0))).
+							OnScroll(func(ev ui.ScrollEvent) bool {
+								// Fires when msgList reaches the top (Y==0) and cannot scroll further upward.
+								if !mgr.State.ShowChatSearch.Peek() &&
+									mgr.State.HasMoreHistory.Peek() &&
+									!mgr.State.LoadingOlderHistory.Peek() {
+									_, dy := ev.Distance()
+									if dy < 0 && msgScroll.Y() <= 160 {
+										mgr.LoadOlderHistory()
+									}
+								}
+								return false
 							}).
-								FollowEnd().
-								EstimatedRowHeight(72).
-								Label("消息记录").
-								Style(s.Of(s.Width(s.Fill), s.Height(s.Fill), s.Padding(12, 18)))
+							Children(func() {
+								var msgList *ui.ListElement[domain.Message, int64]
 
-							// Top & bottom progressive Gaussian edge blurs (PassThrough keeps scrolling & clicks untouched).
-							ui.Box().
-								PassThrough(true).
-								Material(scrollEdgeTopBlur).
-								Style(s.Of(
-									s.Position(s.Absolute),
-									s.Top(0),
-									s.Left(0),
-									s.Right(0),
-									s.Height(14),
-								))
-							ui.Box().
-								PassThrough(true).
-								Material(scrollEdgeBottomBlur).
-								Style(s.Of(
-									s.Position(s.Absolute),
-									s.Bottom(0),
-									s.Left(0),
-									s.Right(0),
-									s.Height(14),
-								))
-						})
+								msgList = ui.List(visibleMessages, func(m domain.Message) int64 {
+									return m.StableKey()
+								}, func(m domain.Message, _ ui.ListRow) {
+									messageBubbleRow(mgr, m)
+								}).
+									FollowEnd().
+									EstimatedRowHeight(72).
+									NearEnd(8).
+									EndReached(func(_ int) {
+										if !mgr.State.ShowChatSearch.Peek() && mgr.State.HasNewerHistory.Peek() {
+											mgr.LoadNewerHistory()
+										}
+									}).
+									Label("消息记录").
+									Style(s.Of(s.Width(s.Fill), s.Height(s.Fill), s.Padding(12, 18)))
+
+								msgList.TrackScroll(msgScroll)
+
+								// Execute programmatic scroll instructions (jump to first unread, jump to post, hold place on prepend, jump to latest).
+								ui.Watch(func() app.ChatScrollRequest {
+									return mgr.State.ChatScrollReq.Get()
+								}, func(req, prev app.ChatScrollRequest) {
+									if req.Seq == 0 || req.Seq == prev.Seq || msgList == nil {
+										return
+									}
+									if req.Peer != mgr.State.ActivePeer.Peek() {
+										return
+									}
+									if req.HoldPlace {
+										msgList.HoldPlace()
+										return
+									}
+									msgs := visibleMessages.Peek()
+									if req.TargetID == 0 {
+										if len(msgs) > 0 {
+											msgList.ScrollTo(len(msgs)-1, s.End)
+										}
+										msgList.ScrollToEnd()
+										return
+									}
+									idx := -1
+									for i, m := range msgs {
+										if m.ID == req.TargetID {
+											idx = i
+											break
+										}
+										if idx < 0 && m.ID > req.TargetID {
+											idx = i
+										}
+									}
+									if idx >= 0 {
+										msgList.HoldPlace()
+										msgList.ScrollTo(idx, s.Start)
+									}
+								})
+
+								// Track scroll position for upward scrollbar/wheel history loading and progressive read receipts.
+								type scrollSnap struct {
+									peer  domain.PeerKey
+									y     int
+									maxY  int
+									count int
+									atEnd bool
+								}
+								ui.Watch(func() scrollSnap {
+									return scrollSnap{
+										peer:  mgr.State.ActivePeer.Get(),
+										y:     int(msgScroll.Y()),
+										maxY:  int(msgScroll.MaxY()),
+										count: len(visibleMessages.Get()),
+										atEnd: msgList.AtEnd(),
+									}
+								}, func(cur, prev scrollSnap) {
+									if cur.peer.IsZero() || msgList == nil || mgr.State.ShowChatSearch.Peek() {
+										return
+									}
+									// Trigger older history fetch when user scrolls/drags scrollbar up near the top.
+									if mgr.State.HasMoreHistory.Peek() && !mgr.State.LoadingOlderHistory.Peek() &&
+										cur.maxY > 40 && prev.peer == cur.peer {
+										crossedIntoTop := prev.y > 140 && cur.y <= 140
+										draggedUpAtTop := cur.y < prev.y && cur.y <= 40
+										if crossedIntoTop || draggedUpAtTop {
+											mgr.LoadOlderHistory()
+										}
+									}
+									// Mark messages up to the highest visible row as read progressively.
+									msgs := visibleMessages.Peek()
+									_, last := msgList.Visible()
+									if last > 0 && len(msgs) > 0 {
+										endIdx := min(last, len(msgs))
+										var maxVisID int64
+										for i := endIdx - 1; i >= 0; i-- {
+											if msgs[i].ID > 0 {
+												maxVisID = msgs[i].ID
+												break
+											}
+										}
+										if maxVisID > 0 || cur.atEnd {
+											mgr.MarkVisibleRead(cur.peer, maxVisID, cur.atEnd)
+										}
+									}
+								})
+
+								// Top & bottom progressive Gaussian edge blurs (PassThrough keeps scrolling & clicks untouched).
+								ui.Box().
+									PassThrough(true).
+									Material(scrollEdgeTopBlur).
+									Style(s.Of(
+										s.Position(s.Absolute),
+										s.Top(0),
+										s.Left(0),
+										s.Right(0),
+										s.Height(14),
+									))
+								ui.Box().
+									PassThrough(true).
+									Material(scrollEdgeBottomBlur).
+									Style(s.Of(
+										s.Position(s.Absolute),
+										s.Bottom(0),
+										s.Left(0),
+										s.Right(0),
+										s.Height(14),
+									))
+
+								// Top floating history pagination pill (shows spinner while fetching, or clickable trigger when scrolled to top).
+								ui.Show(func() bool {
+									if mgr.State.ShowChatSearch.Get() || len(visibleMessages.Get()) == 0 {
+										return false
+									}
+									if mgr.State.LoadingOlderHistory.Get() {
+										return true
+									}
+									return mgr.State.HasMoreHistory.Get() && msgScroll.MaxY() > 20 && msgScroll.Y() <= 48
+								}, func() {
+									ui.Row().
+										PassThrough(true).
+										Style(s.Of(
+											s.Position(s.Absolute),
+											s.Top(10),
+											s.Left(0),
+											s.Right(0),
+											s.Justify(s.Center),
+										)).
+										Children(func() {
+											ui.Show(mgr.State.LoadingOlderHistory, func() {
+												ui.Row().
+													Label("加载历史消息中").
+													Material(glassMatPopover).
+													Style(s.Of(
+														s.Padding(5, 12),
+														s.Radius(14),
+														s.BorderColor(colorPopoverBorder),
+														s.BorderWidth(1),
+														shadowGlassControl,
+														s.Align(s.Center),
+														s.Gap(6),
+													)).
+													Children(func() {
+														ui.Spinner()
+														ui.Text("正在加载更早历史消息…").Style(s.Of(
+															s.FontSize(11),
+															s.TextColor(s.Palette.TextMuted),
+														))
+													})
+											}, func() {
+												ui.ButtonBase().
+													Label("加载更早历史消息").
+													Tooltip("点击或继续上滑加载更早的历史消息").
+													Material(glassMatCircleBtn).
+													Style(s.Of(
+														s.Padding(5, 12),
+														s.Radius(14),
+														s.BorderColor(colorPopoverBorder),
+														s.BorderWidth(1),
+														shadowGlassControl,
+														s.Align(s.Center),
+														s.Justify(s.Center),
+														s.Hover(s.Background(colorComposerPillHover)),
+													)).
+													OnClick(func() {
+														mgr.LoadOlderHistory()
+													}).
+													Children(func() {
+														ui.Text("↑ 加载更早历史消息").Style(s.Of(
+															s.FontSize(11),
+															s.FontWeight(s.Medium),
+															s.TextColor(colorBrand),
+														))
+													})
+											})
+										})
+								})
+
+								// Floating bottom-right Apple Liquid Glass "Jump to Latest" button with unread count badge.
+								ui.Show(func() bool {
+									if mgr.State.ShowChatSearch.Get() || len(visibleMessages.Get()) == 0 {
+										return false
+									}
+									return !msgList.AtEnd() || mgr.State.HasNewerHistory.Get()
+								}, func() {
+									ui.Column().Style(s.Of(
+										s.Position(s.Absolute),
+										s.Right(18),
+										s.Bottom(16),
+										s.Align(s.Center),
+										s.Gap(4),
+									)).Children(func() {
+										ui.Show(func() bool {
+											d := activeDialog.Get()
+											return d != nil && d.UnreadCount > 0
+										}, func() {
+											ui.Box().Style(s.Of(
+												s.Padding(2, 7),
+												s.Radius(10),
+												s.Background(colorBrand),
+												shadowGlassControl,
+												s.Align(s.Center),
+												s.Justify(s.Center),
+											)).Children(func() {
+												ui.Text(func() string {
+													d := activeDialog.Get()
+													if d == nil || d.UnreadCount <= 0 {
+														return ""
+													}
+													if d.UnreadCount > 999 {
+														return "999+"
+													}
+													return fmt.Sprintf("%d", d.UnreadCount)
+												}).Style(s.Of(
+													s.FontSize(10),
+													s.FontWeight(s.Bold),
+													s.TextColor(s.Hex("#FFFFFF")),
+												))
+											})
+										})
+
+										ui.ButtonBase().
+											Label("跳到最新消息").
+											Tooltip("跳到最新消息").
+											Material(glassMatCircleBtn).
+											Style(s.Of(
+												s.Size(40, 40),
+												s.Radius(20),
+												s.BorderColor(colorComposerPillBorder),
+												s.BorderWidth(1),
+												s.Align(s.Center),
+												s.Justify(s.Center),
+												s.TextColor(colorComposerIcon),
+												shadowFloatingPanel,
+												s.Hover(s.Background(colorComposerPillHover)),
+											)).
+											OnClick(func() {
+												mgr.JumpToLatest()
+											}).
+											Children(func() {
+												ui.Icon(svgChevronDown).Style(s.Size(20, 20))
+											})
+									})
+								})
+							})
 
 						// Optional frosted edit mode bar above composer.
 						ui.Show(hasEdit, func() {
@@ -758,117 +1006,153 @@ func messageBubbleRow(mgr *app.AccountManager, m domain.Message) {
 		wrapperAttrs = append(wrapperAttrs, s.Align(colAlign))
 	}
 
-	ui.Row().Style(s.Of(
-		s.Width(s.Fill),
-		s.Justify(justify),
-		s.PaddingY(3),
-	)).Children(func() {
-		ui.Column().Style(s.Of(wrapperAttrs...)).Children(func() {
-			ui.Column().
+	ui.Column().Style(s.Of(s.Width(s.Fill))).Children(func() {
+		ui.Show(func() bool {
+			return m.ID > 0 && !mgr.State.ShowChatSearch.Get() && mgr.State.UnreadFirstMsgID.Get() == m.ID
+		}, func() {
+			ui.Row().
+				Label("未读消息分隔条").
 				Style(s.Of(
-					s.MaxWidth(540),
-					s.Background(bubbleBg),
-					s.Radius(16),
-					s.Padding(8, 12),
-					s.Gap(5),
-					shadowBubble,
-					s.Dynamic(func() s.Attr {
-						if m.ID > 0 && mgr.State.HighlightedMsgID.Get() == m.ID {
-							return s.Of(s.BorderColor(colorHighlightRing), s.BorderWidth(2))
-						}
-						return s.Of(s.BorderColor(bubbleBorder), s.BorderWidth(1))
-					}),
+					s.Width(s.Fill),
+					s.Align(s.Center),
+					s.Gap(10),
+					s.Padding(8, 6),
 				)).
-				ContextMenu(func(menu *ui.Menu) {
-					menu.Item("回复").OnClick(func() {
-						mgr.SetReply(m)
-					})
-					if m.Outgoing && m.ID > 0 {
-						menu.Item("编辑消息").OnClick(func() {
-							mgr.StartEdit(m)
-						})
-					}
-					if m.Text != "" {
-						menu.Item("复制文本").OnClick(func() {
-							c.WriteClipboard(m.Text)
-							c.Toast("已复制消息")
-						})
-					}
-					if m.Media != nil && m.Media.IsPreviewableImage() {
-						menu.Item("预览图片").OnClick(func() {
-							mgr.OpenMediaLightbox(m)
-						})
-					}
-					if m.Media != nil && m.Media.IsPreviewableVideo() {
-						menu.Item("播放视频预览").OnClick(func() {
-							mgr.OpenMediaLightbox(m)
-						})
-					}
-					if m.Media != nil && m.Media.IsVoice() {
-						menu.Item("播放 / 暂停语音").OnClick(func() {
-							mgr.TogglePlayVoice(m)
-						})
-					}
-					if m.Media != nil && m.Media.LocalPath == "" {
-						menu.Item("下载媒体").OnClick(func() {
-							mgr.DownloadMessageMedia(m)
-						})
-					}
-					menu.Separator()
-					menu.Item("删除消息").Danger().OnClick(func() {
-						mgr.DeleteMessage(m)
-					})
-				}).
 				Children(func() {
-					if !m.Outgoing && m.SenderName != "" {
-						ui.Text(m.SenderName).Style(s.Of(
-							s.FontSize(12),
-							s.FontWeight(s.Semibold),
-							s.TextColor(colorBrand),
-						))
-					}
-					if m.ReplyPreview != "" {
-						ui.Row().Style(s.Of(
-							s.Padding(5, 9),
-							s.Radius(8),
-							s.Background(colorInfoBannerBg),
-							s.Gap(7),
-						)).Children(func() {
-							ui.Box().Style(s.Of(s.Width(2.5), s.Height(16), s.Radius(2), s.Background(colorBrand)))
-							ui.Text(m.ReplyPreview).Style(s.Of(
+					ui.Box().Style(s.Of(s.Grow(1), s.Height(1), s.Background(colorRowSelectedRing)))
+					ui.Box().
+						Material(glassMatPopover).
+						Style(s.Of(
+							s.Padding(3, 12),
+							s.Radius(12),
+							s.BorderColor(colorRowSelectedRing),
+							s.BorderWidth(1),
+							s.Align(s.Center),
+							s.Justify(s.Center),
+						)).
+						Children(func() {
+							ui.Text("未读消息").Style(s.Of(
 								s.FontSize(11),
-								s.TextColor(colorBubbleMuted),
-								s.SingleLine(true),
-								s.Ellipsis("…"),
+								s.FontWeight(s.Semibold),
+								s.TextColor(colorBrand),
 							))
 						})
-					}
+					ui.Box().Style(s.Of(s.Grow(1), s.Height(1), s.Background(colorRowSelectedRing)))
+				})
+		})
 
-					mediaBubbleContent(mgr, m)
-					richMessageBody(mgr, m.Text, m.Entities)
-
-					ui.Row().Style(s.Of(s.Justify(s.End), s.Align(s.Center), s.Gap(4))).Children(func() {
-						if m.Edited() {
-							ui.Text("已编辑").Style(s.Of(
-								s.FontSize(10),
-								s.Italic(true),
-								s.TextColor(colorBubbleMuted),
-							))
+		ui.Row().Style(s.Of(
+			s.Width(s.Fill),
+			s.Justify(justify),
+			s.PaddingY(3),
+		)).Children(func() {
+			ui.Column().Style(s.Of(wrapperAttrs...)).Children(func() {
+				ui.Column().
+					Style(s.Of(
+						s.MaxWidth(540),
+						s.Background(bubbleBg),
+						s.Radius(16),
+						s.Padding(8, 12),
+						s.Gap(5),
+						shadowBubble,
+						s.Dynamic(func() s.Attr {
+							if m.ID > 0 && mgr.State.HighlightedMsgID.Get() == m.ID {
+								return s.Of(s.BorderColor(colorHighlightRing), s.BorderWidth(2))
+							}
+							return s.Of(s.BorderColor(bubbleBorder), s.BorderWidth(1))
+						}),
+					)).
+					ContextMenu(func(menu *ui.Menu) {
+						menu.Item("回复").OnClick(func() {
+							mgr.SetReply(m)
+						})
+						if m.Outgoing && m.ID > 0 {
+							menu.Item("编辑消息").OnClick(func() {
+								mgr.StartEdit(m)
+							})
 						}
-						ui.Text(m.Date.Format("15:04")).Style(s.Of(
-							s.FontSize(10),
-							s.TextColor(colorBubbleMuted),
-						))
-						if m.Outgoing {
-							ui.Text(statusGlyph(m.Status)).Style(s.Of(
-								s.FontSize(10),
+						if m.Text != "" {
+							menu.Item("复制文本").OnClick(func() {
+								c.WriteClipboard(m.Text)
+								c.Toast("已复制消息")
+							})
+						}
+						if m.Media != nil && m.Media.IsPreviewableImage() {
+							menu.Item("预览图片").OnClick(func() {
+								mgr.OpenMediaLightbox(m)
+							})
+						}
+						if m.Media != nil && m.Media.IsPreviewableVideo() {
+							menu.Item("播放视频预览").OnClick(func() {
+								mgr.OpenMediaLightbox(m)
+							})
+						}
+						if m.Media != nil && m.Media.IsVoice() {
+							menu.Item("播放 / 暂停语音").OnClick(func() {
+								mgr.TogglePlayVoice(m)
+							})
+						}
+						if m.Media != nil && m.Media.LocalPath == "" {
+							menu.Item("下载媒体").OnClick(func() {
+								mgr.DownloadMessageMedia(m)
+							})
+						}
+						menu.Separator()
+						menu.Item("删除消息").Danger().OnClick(func() {
+							mgr.DeleteMessage(m)
+						})
+					}).
+					Children(func() {
+						if !m.Outgoing && m.SenderName != "" {
+							ui.Text(m.SenderName).Style(s.Of(
+								s.FontSize(12),
+								s.FontWeight(s.Semibold),
 								s.TextColor(colorBrand),
 							))
 						}
-					})
-				})
+						if m.ReplyPreview != "" {
+							ui.Row().Style(s.Of(
+								s.Padding(5, 9),
+								s.Radius(8),
+								s.Background(colorInfoBannerBg),
+								s.Gap(7),
+							)).Children(func() {
+								ui.Box().Style(s.Of(s.Width(2.5), s.Height(16), s.Radius(2), s.Background(colorBrand)))
+								ui.Text(m.ReplyPreview).Style(s.Of(
+									s.FontSize(11),
+									s.TextColor(colorBubbleMuted),
+									s.SingleLine(true),
+									s.Ellipsis("…"),
+								))
+							})
+						}
 
-			inlineKeyboardMarkup(mgr, m)
+						mediaBubbleContent(mgr, m)
+						richMessageBody(mgr, m.Text, m.Entities)
+
+						ui.Row().Style(s.Of(s.Justify(s.End), s.Align(s.Center), s.Gap(4))).Children(func() {
+							if m.Edited() {
+								ui.Text("已编辑").Style(s.Of(
+									s.FontSize(10),
+									s.Italic(true),
+									s.TextColor(colorBubbleMuted),
+								))
+							}
+							ui.Text(m.Date.Format("15:04")).Style(s.Of(
+								s.FontSize(10),
+								s.TextColor(colorBubbleMuted),
+							))
+							if m.Outgoing {
+								ui.Text(statusGlyph(m.Status)).Style(s.Of(
+									s.FontSize(10),
+									s.TextColor(colorBrand),
+								))
+							}
+						})
+					})
+
+				inlineKeyboardMarkup(mgr, m)
+			})
 		})
 	})
 }

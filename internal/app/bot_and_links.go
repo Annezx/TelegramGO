@@ -548,6 +548,7 @@ func (m *AccountManager) openPeerWithTarget(id domain.AccountID, peer domain.Pee
 		}
 	})
 	if postID > 0 {
+		m.RequestScrollToMessage(peer, postID)
 		m.showNotice(fmt.Sprintf("已定位至消息 #%d", postID))
 	}
 	if strings.TrimSpace(startParam) != "" {

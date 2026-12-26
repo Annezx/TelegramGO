@@ -54,21 +54,33 @@ type AccountManager struct {
 
 	State *RootState
 
-	runtimes       map[domain.AccountID]*AccountRuntime
-	activeID       domain.AccountID
-	pendingAuth    *pendingAuthSession
-	windowCtrl     WindowController
-	bitmaps        *storage.BitmapCache
-	avatarInFlight map[string]bool
-	pendingTGLink  string
-	nextLocalID    atomic.Int64
-	voiceMu        sync.Mutex
-	voicePlay      *voicePlaybackSession
-	voiceRec       *voiceRecordSession
-	rootCtx        context.Context
-	rootCancel     context.CancelFunc
-	closed         bool
-	wg             sync.WaitGroup
+	runtimes          map[domain.AccountID]*AccountRuntime
+	activeID          domain.AccountID
+	pendingAuth       *pendingAuthSession
+	windowCtrl        WindowController
+	bitmaps           *storage.BitmapCache
+	avatarInFlight    map[string]bool
+	pendingTGLink     string
+	nextLocalID       atomic.Int64
+	scrollReqSeq      atomic.Uint64
+	historyMu         sync.Mutex
+	activePeer        domain.PeerKey
+	hasNewer          bool
+	loadingOlderPeer  domain.PeerKey
+	loadingNewerPeer  domain.PeerKey
+	unreadVisitPeer   domain.PeerKey
+	unreadVisitAnchor int64
+	unreadVisitCount  int
+	unreadPositioned  bool
+	lastReadSentPeer  domain.PeerKey
+	lastReadSentID    int64
+	voiceMu           sync.Mutex
+	voicePlay         *voicePlaybackSession
+	voiceRec          *voiceRecordSession
+	rootCtx           context.Context
+	rootCancel        context.CancelFunc
+	closed            bool
+	wg                sync.WaitGroup
 }
 
 type pendingAuthSession struct {
@@ -351,6 +363,22 @@ func (m *AccountManager) SwitchAccount(targetID domain.AccountID) {
 		m.bitmaps.Clear()
 	}
 
+	var lastDlg domain.Dialog
+	for _, d := range cachedDialogs {
+		if d.Peer == lastPeer {
+			lastDlg = d
+			break
+		}
+	}
+	firstUnread := findFirstUnreadMessageID(cachedMsgs, lastDlg.ReadInboxMaxID, lastDlg.UnreadCount)
+	hasNewer := lastDlg.LastMessageID > 0 && len(cachedMsgs) > 0 && maxServerMessageID(cachedMsgs) < lastDlg.LastMessageID
+	hasOlder := len(cachedMsgs) == 0 || oldestServerMessageID(cachedMsgs) > 1
+	m.resetHistoryVisit(lastPeer, lastDlg.ReadInboxMaxID, lastDlg.UnreadCount, firstUnread > 0 || lastDlg.UnreadCount == 0, hasNewer)
+	var initScrollReq ChatScrollRequest
+	if !lastPeer.IsZero() && (firstUnread > 0 || lastDlg.UnreadCount == 0) {
+		initScrollReq = m.nextScrollReq(lastPeer, firstUnread, false)
+	}
+
 	// Step 1: Hydrate target account immediately on the UI thread (zero blank screen).
 	m.post(func() {
 		m.State.ActiveAccountID.Set(targetID)
@@ -363,6 +391,14 @@ func (m *AccountManager) SwitchAccount(targetID domain.AccountID) {
 		m.State.Dialogs.Set(cachedDialogs)
 		m.State.ActivePeer.Set(lastPeer)
 		m.State.Messages.Set(cachedMsgs)
+		m.State.UnreadFirstMsgID.Set(firstUnread)
+		m.State.LoadingOlderHistory.Set(false)
+		m.State.HasMoreHistory.Set(hasOlder)
+		m.State.LoadingNewerHistory.Set(false)
+		m.State.HasNewerHistory.Set(hasNewer)
+		if initScrollReq.Seq > 0 {
+			m.State.ChatScrollReq.Set(initScrollReq)
+		}
 		m.State.Draft.Set(savedDraft)
 		m.State.ReplyToID.Set(0)
 		m.State.ReplyPreview.Set("")
@@ -540,6 +576,13 @@ func (m *AccountManager) handleBackendEvent(ev domain.Event) {
 			selectedPeer = dialogs[0].Peer
 			_ = rt.Cache.SaveLastPeer(selectedPeer)
 		}
+		var selectedDlg domain.Dialog
+		for _, d := range dialogs {
+			if d.Peer == selectedPeer {
+				selectedDlg = d
+				break
+			}
+		}
 		pendingLink := ""
 		if isActive && m.pendingTGLink != "" {
 			pendingLink = m.pendingTGLink
@@ -549,6 +592,18 @@ func (m *AccountManager) handleBackendEvent(ev domain.Event) {
 
 		m.refreshAccountListAsync()
 		if isActive {
+			if !selectedPeer.IsZero() {
+				m.historyMu.Lock()
+				if m.unreadVisitPeer != selectedPeer {
+					m.activePeer = selectedPeer
+					m.hasNewer = false
+					m.unreadVisitPeer = selectedPeer
+					m.unreadVisitAnchor = selectedDlg.ReadInboxMaxID
+					m.unreadVisitCount = selectedDlg.UnreadCount
+					m.unreadPositioned = false
+				}
+				m.historyMu.Unlock()
+			}
 			m.post(func() {
 				m.State.Dialogs.Set(dialogs)
 				if m.State.ActivePeer.Peek().IsZero() && !selectedPeer.IsZero() {
@@ -570,9 +625,13 @@ func (m *AccountManager) handleBackendEvent(ev domain.Event) {
 			return
 		}
 		msg := *ev.Message
-		msgs := rt.Cache.Messages(msg.Peer)
-		msgs = appendUniqueMessage(msgs, msg)
-		_ = rt.Cache.SaveMessages(msg.Peer, msgs)
+		viewingOlderWindow := isActive && m.peerHasNewer(msg.Peer)
+		var msgs []domain.Message
+		if !viewingOlderWindow {
+			msgs = rt.Cache.Messages(msg.Peer)
+			msgs = appendUniqueMessage(msgs, msg)
+			_ = rt.Cache.SaveMessages(msg.Peer, msgs)
+		}
 
 		dialogs := rt.Cache.Dialogs()
 		updated := false
@@ -586,7 +645,7 @@ func (m *AccountManager) handleBackendEvent(ev domain.Event) {
 					dialogs[i].LastMessageText = mediaSummaryLabel(*msg.Media)
 				}
 				dialogs[i].LastMessageAt = msg.Date
-				if !msg.Outgoing && (!isActive || rt.Cache.LastPeer() != msg.Peer) {
+				if !msg.Outgoing && (!isActive || rt.Cache.LastPeer() != msg.Peer || viewingOlderWindow) {
 					dialogs[i].UnreadCount++
 				}
 				updated = true
@@ -606,15 +665,17 @@ func (m *AccountManager) handleBackendEvent(ev domain.Event) {
 				if updated {
 					m.State.Dialogs.Set(dialogs)
 				}
-				if m.State.ActivePeer.Peek() == msg.Peer {
+				if !viewingOlderWindow && m.State.ActivePeer.Peek() == msg.Peer {
 					m.State.Messages.Set(msgs)
 				}
 			})
-			if msg.ReplyMarkup != nil {
-				m.syncReplyKeyboard(msg.Peer, msgs)
-			}
-			if msg.Media != nil {
-				m.autoPrefetchMedia(ev.AccountID, msg.Peer, []domain.Message{msg})
+			if !viewingOlderWindow {
+				if msg.ReplyMarkup != nil {
+					m.syncReplyKeyboard(msg.Peer, msgs)
+				}
+				if msg.Media != nil {
+					m.autoPrefetchMedia(ev.AccountID, msg.Peer, []domain.Message{msg})
+				}
 			}
 		}
 
@@ -737,7 +798,8 @@ func (m *AccountManager) handleBackendEvent(ev domain.Event) {
 	}
 }
 
-// SelectPeer switches the active conversation, hydrates cached messages, and marks read.
+// SelectPeer switches the active conversation, hydrates cached messages, positions at the first
+// unread message (or newest message when all caught up), and fetches fresh/centered history.
 func (m *AccountManager) SelectPeer(peer domain.PeerKey) {
 	if peer.IsZero() {
 		return
@@ -759,32 +821,32 @@ func (m *AccountManager) SelectPeer(peer domain.PeerKey) {
 	_ = rt.Cache.SaveLastPeer(peer)
 	cachedMsgs := rt.Cache.Messages(peer)
 	draft := rt.Cache.Draft(peer)
-
-	// Optimistically clear unread count for selected dialog.
-	dialogs := rt.Cache.Dialogs()
-	var maxID int64
-	changed := false
-	for i := range dialogs {
-		if dialogs[i].Peer == peer {
-			maxID = dialogs[i].LastMessageID
-			if dialogs[i].UnreadCount > 0 {
-				dialogs[i].UnreadCount = 0
-				changed = true
-			}
-			break
-		}
-	}
-	if changed {
-		_ = rt.Cache.SaveDialogs(dialogs)
-		rt.Profile.LastUnread = sumUnread(dialogs)
-	}
-	b := rt.Backend
+	dlg, _ := m.findDialogSnapshotLocked(rt, peer)
 	m.mu.Unlock()
+
+	firstUnread := findFirstUnreadMessageID(cachedMsgs, dlg.ReadInboxMaxID, dlg.UnreadCount)
+	positioned := firstUnread > 0 || dlg.UnreadCount == 0
+	hasNewer := dlg.LastMessageID > 0 && len(cachedMsgs) > 0 && maxServerMessageID(cachedMsgs) < dlg.LastMessageID
+	hasOlder := len(cachedMsgs) == 0 || oldestServerMessageID(cachedMsgs) > 1
+	m.resetHistoryVisit(peer, dlg.ReadInboxMaxID, dlg.UnreadCount, positioned, hasNewer)
+
+	var scrollReq ChatScrollRequest
+	if positioned {
+		scrollReq = m.nextScrollReq(peer, firstUnread, false)
+	}
 
 	kb := latestReplyKeyboard(cachedMsgs)
 	m.post(func() {
 		m.State.ActivePeer.Set(peer)
 		m.State.Messages.Set(cachedMsgs)
+		m.State.UnreadFirstMsgID.Set(firstUnread)
+		m.State.LoadingOlderHistory.Set(false)
+		m.State.HasMoreHistory.Set(hasOlder)
+		m.State.LoadingNewerHistory.Set(false)
+		m.State.HasNewerHistory.Set(hasNewer)
+		if scrollReq.Seq > 0 {
+			m.State.ChatScrollReq.Set(scrollReq)
+		}
 		m.State.Draft.Set(draft)
 		m.State.ReplyToID.Set(0)
 		m.State.ReplyPreview.Set("")
@@ -794,103 +856,9 @@ func (m *AccountManager) SelectPeer(peer domain.PeerKey) {
 		m.State.ShowReplyKeyboard.Set(kb != nil)
 		m.State.ShowChatSearch.Set(false)
 		m.State.ChatSearchQuery.Set("")
-		if changed {
-			m.State.Dialogs.Set(dialogs)
-		}
 	})
-	if changed {
-		m.refreshAccountListAsync()
-		if b != nil && maxID > 0 {
-			go func() {
-				ctx, cancel := context.WithTimeout(m.rootCtx, 10*time.Second)
-				defer cancel()
-				_ = b.MarkRead(ctx, peer, maxID)
-			}()
-		}
-	}
 	m.loadHistoryAsync(id, peer)
 	m.loadBotInfoAsync(id, peer)
-}
-
-func (m *AccountManager) loadHistoryAsync(id domain.AccountID, peer domain.PeerKey) {
-	m.mu.Lock()
-	rt, ok := m.runtimes[id]
-	if !ok || rt.Backend == nil {
-		m.mu.Unlock()
-		return
-	}
-	b := rt.Backend
-	m.mu.Unlock()
-
-	m.goRun(func() {
-		ctx, cancel := context.WithTimeout(m.rootCtx, 15*time.Second)
-		defer cancel()
-		msgs, err := b.LoadHistory(ctx, peer, 0, 50)
-		if err != nil {
-			return
-		}
-		m.mu.Lock()
-		rt, ok := m.runtimes[id]
-		if !ok {
-			m.mu.Unlock()
-			return
-		}
-		// Hydrate any already-downloaded media & poster thumbnail paths from SQLite LRU cache.
-		for i := range msgs {
-			if msgs[i].Media == nil {
-				continue
-			}
-			if msgs[i].Media.LocalPath == "" && msgs[i].Media.FileKey != "" {
-				if cachedPath, found := rt.Cache.LookupMedia(msgs[i].Media.FileKey); found {
-					msgs[i].Media.LocalPath = cachedPath
-					msgs[i].Media.Progress = 1
-				}
-			}
-			if msgs[i].Media.ThumbLocalPath == "" && msgs[i].Media.ThumbFileKey != "" {
-				if cachedThumb, found := rt.Cache.LookupMedia(msgs[i].Media.ThumbFileKey); found {
-					msgs[i].Media.ThumbLocalPath = cachedThumb
-				}
-			}
-		}
-		// Preserve in-flight optimistic messages or newer live messages that arrived while LoadHistory ran.
-		var maxFetchedID int64
-		fetchedIDs := make(map[int64]bool, len(msgs))
-		fetchedRandom := make(map[int64]bool, len(msgs))
-		for _, m := range msgs {
-			if m.ID > 0 {
-				fetchedIDs[m.ID] = true
-				if m.ID > maxFetchedID {
-					maxFetchedID = m.ID
-				}
-			}
-			if m.RandomID != 0 {
-				fetchedRandom[m.RandomID] = true
-			}
-		}
-		for _, ex := range rt.Cache.Messages(peer) {
-			if ex.ID < 0 {
-				if ex.RandomID != 0 && fetchedRandom[ex.RandomID] {
-					continue
-				}
-				msgs = append(msgs, ex)
-			} else if ex.ID > maxFetchedID && !fetchedIDs[ex.ID] {
-				msgs = append(msgs, ex)
-			}
-		}
-		_ = rt.Cache.SaveMessages(peer, msgs)
-		stillActive := m.activeID == id
-		m.mu.Unlock()
-
-		if stillActive {
-			m.post(func() {
-				if m.State.ActivePeer.Peek() == peer {
-					m.State.Messages.Set(msgs)
-				}
-			})
-			m.syncReplyKeyboard(peer, msgs)
-			m.autoPrefetchMedia(id, peer, msgs)
-		}
-	})
 }
 
 // SendDraft commits a pending edit, uploads a staged attachment, or sends an optimistic text message.

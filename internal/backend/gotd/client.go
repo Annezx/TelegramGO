@@ -483,6 +483,11 @@ func (c *Client) LoadDialogs(ctx context.Context, limit int) ([]domain.Dialog, e
 
 // LoadHistory retrieves message history for a peer in chronological order.
 func (c *Client) LoadHistory(ctx context.Context, peer domain.PeerKey, offsetID int64, limit int) ([]domain.Message, error) {
+	return c.LoadHistoryWithOffset(ctx, peer, offsetID, 0, limit)
+}
+
+// LoadHistoryWithOffset retrieves message history using MTProto OffsetID + AddOffset semantics in chronological order.
+func (c *Client) LoadHistoryWithOffset(ctx context.Context, peer domain.PeerKey, offsetID int64, addOffset int, limit int) ([]domain.Message, error) {
 	api, err := c.waitReady(ctx)
 	if err != nil {
 		return nil, err
@@ -495,9 +500,10 @@ func (c *Client) LoadHistory(ctx context.Context, peer domain.PeerKey, offsetID 
 		return nil, err
 	}
 	resp, err := api.MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{
-		Peer:     inputPeer,
-		OffsetID: int(offsetID),
-		Limit:    limit,
+		Peer:      inputPeer,
+		OffsetID:  int(offsetID),
+		AddOffset: addOffset,
+		Limit:     limit,
 	})
 	if err != nil {
 		return nil, err

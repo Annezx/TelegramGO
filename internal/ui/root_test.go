@@ -1319,3 +1319,244 @@ func TestQRLoginRendersVisualQRCodeNotRawLink(t *testing.T) {
 		t.Fatalf("found disposed memos still referenced: %v", disposed)
 	}
 }
+
+type pagedHistoryBackend struct {
+	backend.Backend
+	dlg  domain.Dialog
+	msgs []domain.Message
+}
+
+func (p *pagedHistoryBackend) Connect(ctx context.Context, onEvent func(domain.Event)) error {
+	return p.Backend.Connect(ctx, func(ev domain.Event) {
+		if ev.Kind == domain.EventDialogsSynced {
+			ev.Dialogs = append([]domain.Dialog{p.dlg}, ev.Dialogs...)
+		}
+		if onEvent != nil {
+			onEvent(ev)
+		}
+	})
+}
+
+func (p *pagedHistoryBackend) LoadDialogs(ctx context.Context, limit int) ([]domain.Dialog, error) {
+	base, err := p.Backend.LoadDialogs(ctx, limit)
+	if err != nil {
+		return nil, err
+	}
+	return append([]domain.Dialog{p.dlg}, base...), nil
+}
+
+func (p *pagedHistoryBackend) LoadHistory(ctx context.Context, peer domain.PeerKey, offsetID int64, limit int) ([]domain.Message, error) {
+	return p.LoadHistoryWithOffset(ctx, peer, offsetID, 0, limit)
+}
+
+func (p *pagedHistoryBackend) LoadHistoryWithOffset(ctx context.Context, peer domain.PeerKey, offsetID int64, addOffset int, limit int) ([]domain.Message, error) {
+	if peer != p.dlg.Peer {
+		return p.Backend.LoadHistoryWithOffset(ctx, peer, offsetID, addOffset, limit)
+	}
+	if limit <= 0 {
+		limit = 40
+	}
+	desc := make([]domain.Message, len(p.msgs))
+	for i := range p.msgs {
+		desc[i] = p.msgs[len(p.msgs)-1-i]
+	}
+	start := 0
+	if offsetID > 0 {
+		start = len(desc)
+		for i, m := range desc {
+			if m.ID < offsetID {
+				start = i
+				break
+			}
+		}
+	}
+	start += addOffset
+	if start < 0 {
+		start = 0
+	}
+	if start >= len(desc) {
+		return nil, nil
+	}
+	end := min(start+limit, len(desc))
+	chunk := desc[start:end]
+	out := make([]domain.Message, len(chunk))
+	for i := range chunk {
+		out[i] = chunk[len(chunk)-1-i]
+	}
+	return out, nil
+}
+
+func TestUnreadJumpScrollUpHistoryPaginationAndJumpButtonUI(t *testing.T) {
+	reg, err := storage.OpenRegistry(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenRegistry: %v", err)
+	}
+
+	peer := domain.PeerKey{Type: domain.PeerChannel, ID: 9002}
+	now := time.Now()
+	const total = 90
+	const readMax = 45
+	msgs := make([]domain.Message, 0, total)
+	for i := 1; i <= total; i++ {
+		msgs = append(msgs, domain.Message{
+			ID:         int64(i),
+			Peer:       peer,
+			SenderName: "DevBot",
+			Outgoing:   false,
+			Date:       now.Add(-time.Duration(total-i) * time.Minute),
+			Text:       "历史消息 #" + strconvItoa(i) + " — 测试未读定位与上拉翻页",
+			Status:     domain.StatusSent,
+		})
+	}
+	dlg := domain.Dialog{
+		Peer:            peer,
+		Title:           "长历史测试群",
+		AvatarColor:     "#007AFF",
+		MemberCount:     128,
+		LastMessageID:   total,
+		LastMessageText: msgs[len(msgs)-1].Text,
+		LastMessageAt:   msgs[len(msgs)-1].Date,
+		UnreadCount:     total - readMax,
+		ReadInboxMaxID:  readMax,
+	}
+
+	baseFactory := mock.NewFactory(mock.WithSyncDelay(0), mock.WithAutoReply(false))
+	factory := func(cfg backend.Config) (backend.Backend, error) {
+		b, err := baseFactory(cfg)
+		if err != nil {
+			return nil, err
+		}
+		return &pagedHistoryBackend{Backend: b, dlg: dlg, msgs: msgs}, nil
+	}
+
+	mgr, err := app.NewAccountManager(app.ManagerOptions{
+		Registry:        reg,
+		Factory:         factory,
+		DisconnectGrace: 0,
+		SeedAccounts:    mock.SeedAccounts(),
+		MockMode:        true,
+	})
+	if err != nil {
+		t.Fatalf("NewAccountManager: %v", err)
+	}
+	defer mgr.Close()
+
+	tester := ui.NewTester(tgview.RootView(mgr), 1120, 720)
+	defer tester.Close()
+
+	mgr.Start()
+
+	// Wait for sidebar dialog list and switch to "长历史测试群" (45 unread messages starting at #46).
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tester.Frame()
+		if tester.HasText("长历史测试群") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := tester.Click("长历史测试群"); err != nil {
+		t.Fatalf("click long history dialog: %v", err)
+	}
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tester.Frame()
+		_, hasDivider := tester.Find("未读消息分隔条")
+		_, hasJump := tester.Find("跳到最新消息")
+		if hasDivider && hasJump && tester.HasText("历史消息 #46") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	if _, ok := tester.Find("未读消息分隔条"); !ok {
+		t.Fatalf("expected '未读消息分隔条' to be positioned in viewport")
+	}
+	if !tester.HasText("历史消息 #46") {
+		t.Fatalf("expected first unread message '历史消息 #46' in viewport")
+	}
+	if tester.HasText("历史消息 #89") || !mgr.State.HasNewerHistory.Peek() {
+		t.Fatalf("expected chat NOT to skip straight to latest messages (#89/#90) when 45 unread exist")
+	}
+	if _, ok := tester.Find("跳到最新消息"); !ok {
+		t.Fatalf("expected floating '跳到最新消息' button when scrolled away from latest")
+	}
+
+	snapDir := os.Getenv("TELEGRAMGO_SNAPSHOT_DIR")
+	saveSnap := func(name string, snap image.Image) {
+		if snapDir == "" {
+			return
+		}
+		_ = os.MkdirAll(snapDir, 0o755)
+		f, err := os.Create(filepath.Join(snapDir, name))
+		if err != nil {
+			t.Fatalf("create snapshot %s: %v", name, err)
+		}
+		defer f.Close()
+		if err := png.Encode(f, snap); err != nil {
+			t.Fatalf("encode snapshot %s: %v", name, err)
+		}
+	}
+	saveSnap("light_unread_jump.png", tester.Image())
+
+	// Scroll UP to the top of the message list -> must automatically fetch older historical messages (< initial oldest)!
+	initialOldest := mgr.State.Messages.Peek()[0].ID
+	listRect, ok := tester.Find("消息记录")
+	if !ok {
+		t.Fatalf("expected message list '消息记录'")
+	}
+	center := ui.Point{X: listRect.X + listRect.W/2, Y: listRect.Y + listRect.H/2}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tester.Scroll(center, 0, -500)
+		tester.Frame()
+		cur := mgr.State.Messages.Peek()
+		if len(cur) > 0 && cur[0].ID < initialOldest && !mgr.State.LoadingOlderHistory.Peek() {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if curOldest := mgr.State.Messages.Peek()[0].ID; curOldest >= initialOldest {
+		t.Fatalf("expected scrolling up to load older messages (< %d), still at %d", initialOldest, curOldest)
+	}
+
+	// Capture Dark Mode render showing scrolled-up older history & floating jump button cleanly.
+	tester.SetDark(true)
+	tester.Frame()
+	saveSnap("dark_unread_jump.png", tester.Image())
+
+	// Click floating "跳到最新消息" -> jumps to message #90 and clears remaining unread count.
+	if err := tester.Click("跳到最新消息"); err != nil {
+		t.Fatalf("click jump-to-latest button: %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tester.Frame()
+		if !mgr.State.HasNewerHistory.Peek() && tester.HasText("历史消息 #89") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !tester.HasText("历史消息 #89") {
+		t.Fatalf("expected clicking '跳到最新消息' to reveal latest messages (#89/#90)")
+	}
+
+	if disposed := tester.DisposedMemos(); len(disposed) > 0 {
+		t.Fatalf("found disposed memos still referenced: %v", disposed)
+	}
+}
+
+func strconvItoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(buf[i:])
+}

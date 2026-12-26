@@ -39,30 +39,45 @@ func (d *SerialDispatcher) Post(fn func()) {
 	fn()
 }
 
+// ChatScrollRequest instructs the chat message List to jump to a target message ID,
+// scroll to the latest message, or preserve viewport position when prepending older history.
+type ChatScrollRequest struct {
+	Seq       uint64
+	Peer      domain.PeerKey
+	TargetID  int64 // >0: scroll to message with ID >= TargetID at Start; 0: ScrollToEnd (unless HoldPlace)
+	HoldPlace bool  // true when prepending older messages so FollowEnd never snaps back to bottom
+}
+
 // RootState holds reactive MyGo signals shared across the entire window.
 type RootState struct {
 	Accounts        *ui.Signal[[]domain.AccountProfile]
 	ActiveAccountID *ui.Signal[domain.AccountID]
 
 	// Active account view signals (hydrated immediately from local cache on switch).
-	Connection         *ui.Signal[domain.ConnectionState]
-	StatusBanner       *ui.Signal[string]
-	Dialogs            *ui.Signal[[]domain.Dialog]
-	ActivePeer         *ui.Signal[domain.PeerKey]
-	Messages           *ui.Signal[[]domain.Message]
-	SearchQuery        *ui.Signal[string]
-	FolderIndex        *ui.Signal[int]
-	Draft              *ui.Signal[string]
-	ReplyToID          *ui.Signal[int64]
-	ReplyPreview       *ui.Signal[string]
-	EditingMsgID       *ui.Signal[int64]
-	EditingPreview     *ui.Signal[string]
-	PendingFilePath    *ui.Signal[string]
-	PendingFileName    *ui.Signal[string]
-	PendingFileIsImg   *ui.Signal[bool]
-	PendingFileIsVideo *ui.Signal[bool]
-	PendingFileThumb   *ui.Signal[string]
-	DragFileOver       *ui.Signal[bool]
+	Connection          *ui.Signal[domain.ConnectionState]
+	StatusBanner        *ui.Signal[string]
+	Dialogs             *ui.Signal[[]domain.Dialog]
+	ActivePeer          *ui.Signal[domain.PeerKey]
+	Messages            *ui.Signal[[]domain.Message]
+	UnreadFirstMsgID    *ui.Signal[int64]
+	LoadingOlderHistory *ui.Signal[bool]
+	HasMoreHistory      *ui.Signal[bool]
+	LoadingNewerHistory *ui.Signal[bool]
+	HasNewerHistory     *ui.Signal[bool]
+	ChatScrollReq       *ui.Signal[ChatScrollRequest]
+	SearchQuery         *ui.Signal[string]
+	FolderIndex         *ui.Signal[int]
+	Draft               *ui.Signal[string]
+	ReplyToID           *ui.Signal[int64]
+	ReplyPreview        *ui.Signal[string]
+	EditingMsgID        *ui.Signal[int64]
+	EditingPreview      *ui.Signal[string]
+	PendingFilePath     *ui.Signal[string]
+	PendingFileName     *ui.Signal[string]
+	PendingFileIsImg    *ui.Signal[bool]
+	PendingFileIsVideo  *ui.Signal[bool]
+	PendingFileThumb    *ui.Signal[string]
+	DragFileOver        *ui.Signal[bool]
 
 	// Overlays & workspace chrome.
 	ShowInfoDrawer      *ui.Signal[bool]
@@ -136,24 +151,30 @@ func NewRootState() *RootState {
 		Accounts:        ui.NewSignalFunc([]domain.AccountProfile(nil), nil),
 		ActiveAccountID: ui.NewSignal(domain.AccountID("")),
 
-		Connection:         ui.NewSignal(domain.ConnDisconnected),
-		StatusBanner:       ui.NewSignal(""),
-		Dialogs:            ui.NewSignalFunc([]domain.Dialog(nil), nil),
-		ActivePeer:         ui.NewSignal(domain.PeerKey{}),
-		Messages:           ui.NewSignalFunc([]domain.Message(nil), nil),
-		SearchQuery:        ui.NewSignal(""),
-		FolderIndex:        ui.NewSignal(0),
-		Draft:              ui.NewSignal(""),
-		ReplyToID:          ui.NewSignal(int64(0)),
-		ReplyPreview:       ui.NewSignal(""),
-		EditingMsgID:       ui.NewSignal(int64(0)),
-		EditingPreview:     ui.NewSignal(""),
-		PendingFilePath:    ui.NewSignal(""),
-		PendingFileName:    ui.NewSignal(""),
-		PendingFileIsImg:   ui.NewSignal(false),
-		PendingFileIsVideo: ui.NewSignal(false),
-		PendingFileThumb:   ui.NewSignal(""),
-		DragFileOver:       ui.NewSignal(false),
+		Connection:          ui.NewSignal(domain.ConnDisconnected),
+		StatusBanner:        ui.NewSignal(""),
+		Dialogs:             ui.NewSignalFunc([]domain.Dialog(nil), nil),
+		ActivePeer:          ui.NewSignal(domain.PeerKey{}),
+		Messages:            ui.NewSignalFunc([]domain.Message(nil), nil),
+		UnreadFirstMsgID:    ui.NewSignal(int64(0)),
+		LoadingOlderHistory: ui.NewSignal(false),
+		HasMoreHistory:      ui.NewSignal(false),
+		LoadingNewerHistory: ui.NewSignal(false),
+		HasNewerHistory:     ui.NewSignal(false),
+		ChatScrollReq:       ui.NewSignal(ChatScrollRequest{}),
+		SearchQuery:         ui.NewSignal(""),
+		FolderIndex:         ui.NewSignal(0),
+		Draft:               ui.NewSignal(""),
+		ReplyToID:           ui.NewSignal(int64(0)),
+		ReplyPreview:        ui.NewSignal(""),
+		EditingMsgID:        ui.NewSignal(int64(0)),
+		EditingPreview:      ui.NewSignal(""),
+		PendingFilePath:     ui.NewSignal(""),
+		PendingFileName:     ui.NewSignal(""),
+		PendingFileIsImg:    ui.NewSignal(false),
+		PendingFileIsVideo:  ui.NewSignal(false),
+		PendingFileThumb:    ui.NewSignal(""),
+		DragFileOver:        ui.NewSignal(false),
 
 		ShowInfoDrawer:      ui.NewSignal(false),
 		ShowChatSearch:      ui.NewSignal(false),

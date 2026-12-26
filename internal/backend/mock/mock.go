@@ -168,6 +168,7 @@ func (c *Client) seedData() {
 				LastMessageText:   "[文件] TelegramGO_Milestone3_Architecture.md",
 				LastMessageAt:     now.Add(-2 * time.Minute),
 				UnreadCount:       3,
+				ReadInboxMaxID:    102,
 			},
 			{
 				Peer:            p2,
@@ -177,10 +178,11 @@ func (c *Client) seedData() {
 				AvatarPhotoID:   7002002,
 				AvatarFileKey:   "mock_avatar_user_2002_7002002",
 				IsOnline:        true,
-				LastMessageID:   203,
+				LastMessageID:   204,
 				LastMessageText: "试试 ui.RichText 渲染粗体、代码片段和链接，还能点开隐藏剧透。",
 				LastMessageAt:   now.Add(-18 * time.Minute),
 				UnreadCount:     2,
+				ReadInboxMaxID:  202,
 			},
 			{
 				Peer:            p3,
@@ -574,21 +576,55 @@ func (c *Client) LoadDialogs(_ context.Context, limit int) ([]domain.Dialog, err
 }
 
 // LoadHistory returns mock messages for a peer.
-func (c *Client) LoadHistory(_ context.Context, peer domain.PeerKey, offsetID int64, limit int) ([]domain.Message, error) {
+func (c *Client) LoadHistory(ctx context.Context, peer domain.PeerKey, offsetID int64, limit int) ([]domain.Message, error) {
+	return c.LoadHistoryWithOffset(ctx, peer, offsetID, 0, limit)
+}
+
+// LoadHistoryWithOffset mirrors MTProto messages.getHistory OffsetID + AddOffset pagination semantics.
+func (c *Client) LoadHistoryWithOffset(_ context.Context, peer domain.PeerKey, offsetID int64, addOffset int, limit int) ([]domain.Message, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	msgs := c.messages[peer.String()]
-	var filtered []domain.Message
-	for _, m := range msgs {
-		if offsetID > 0 && m.ID >= offsetID {
-			continue
+	if len(msgs) == 0 {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 40
+	}
+
+	// Build descending view (newest first), matching MTProto messages.getHistory.
+	desc := make([]domain.Message, len(msgs))
+	for i := range msgs {
+		desc[i] = msgs[len(msgs)-1-i]
+	}
+
+	start := 0
+	if offsetID > 0 {
+		start = len(desc)
+		for i, m := range desc {
+			if m.ID < offsetID {
+				start = i
+				break
+			}
 		}
-		filtered = append(filtered, m)
 	}
-	if limit > 0 && len(filtered) > limit {
-		filtered = filtered[len(filtered)-limit:]
+	start += addOffset
+	if start < 0 {
+		start = 0
 	}
-	return append([]domain.Message(nil), filtered...), nil
+	if start >= len(desc) {
+		return nil, nil
+	}
+	end := start + limit
+	if end > len(desc) {
+		end = len(desc)
+	}
+	chunk := desc[start:end]
+	out := make([]domain.Message, len(chunk))
+	for i := range chunk {
+		out[i] = chunk[len(chunk)-1-i]
+	}
+	return out, nil
 }
 
 // SendMessage appends a message, updates dialog summary, and optionally emits a demo reply + read receipt.
