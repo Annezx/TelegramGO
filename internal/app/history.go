@@ -775,7 +775,7 @@ func (m *AccountManager) MarkVisibleRead(peer domain.PeerKey, maxVisibleID int64
 	if atEnd && !hasNewer && dlg.LastMessageID > targetID {
 		targetID = dlg.LastMessageID
 	}
-	if targetID <= dlg.ReadInboxMaxID && !(atEnd && !hasNewer && dlg.UnreadCount > 0) {
+	if targetID <= dlg.ReadInboxMaxID && !(atEnd && !hasNewer && (dlg.UnreadCount > 0 || dlg.UnreadMark)) {
 		m.mu.Unlock()
 		return
 	}
@@ -787,6 +787,7 @@ func (m *AccountManager) MarkVisibleRead(peer domain.PeerKey, maxVisibleID int64
 
 	if atEnd && !hasNewer {
 		dlg.UnreadCount = 0
+		dlg.UnreadMark = false
 	} else if dlg.UnreadCount > 0 {
 		curMsgs := rt.Cache.Messages(peer)
 		if !hasNewer {

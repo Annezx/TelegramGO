@@ -208,6 +208,30 @@ func (c *Client) seedData() {
 				UnreadCount:     0,
 			},
 			demoBotDialog(now),
+			{
+				Peer:            domain.PeerKey{Type: domain.PeerChannel, ID: 2006},
+				Title:           "开源社区存档通知",
+				Username:        "oss_archive_log",
+				AvatarColor:     "#64748B",
+				FolderID:        domain.PeerFolderArchive,
+				IsMuted:         true,
+				MemberCount:     3280,
+				LastMessageID:   601,
+				LastMessageText: "每周发布归档：v1.0.0-beta.15 变更记录已归档",
+				LastMessageAt:   now.Add(-18 * time.Hour),
+				UnreadCount:     0,
+			},
+		}
+		c.messages[domain.PeerKey{Type: domain.PeerChannel, ID: 2006}.String()] = []domain.Message{
+			{
+				ID:         601,
+				Peer:       domain.PeerKey{Type: domain.PeerChannel, ID: 2006},
+				SenderName: "开源社区存档通知",
+				Outgoing:   false,
+				Date:       now.Add(-18 * time.Hour),
+				Text:       "每周发布归档：v1.0.0-beta.15 变更记录已归档，右键会话可随时移出归档。",
+				Status:     domain.StatusRead,
+			},
 		}
 
 		richMsg := "🚀 Milestone 3 已上线：纯 Go SQLite FTS5、UTF-16 富文本实体（如 go test -race ）、点击链接 https://mygo.run 与 隐藏彩蛋剧透 ！"
@@ -461,6 +485,7 @@ func (c *Client) Connect(ctx context.Context, onEvent func(domain.Event)) error 
 	c.mu.Unlock()
 
 	c.emit(domain.Event{Kind: domain.EventDialogsSynced, Dialogs: dialogs})
+	c.emit(domain.Event{Kind: domain.EventDialogFiltersSynced, DialogFilters: domain.DefaultDialogFilters()})
 	c.emit(domain.Event{Kind: domain.EventConnectionChanged, Connection: domain.ConnConnected})
 
 	<-runCtx.Done()
@@ -1138,19 +1163,119 @@ func (c *Client) refreshDialogSummaryLocked(peer domain.PeerKey) {
 	}
 }
 
-// MarkRead clears unread count on the mock dialog.
+// MarkRead clears unread count and manual unread mark on the mock dialog.
 func (c *Client) MarkRead(_ context.Context, peer domain.PeerKey, maxID int64) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for i := range c.dialogs {
 		if c.dialogs[i].Peer == peer {
 			c.dialogs[i].UnreadCount = 0
+			c.dialogs[i].UnreadMark = false
 			if maxID > c.dialogs[i].ReadInboxMaxID {
 				c.dialogs[i].ReadInboxMaxID = maxID
 			}
 			break
 		}
 	}
+	return nil
+}
+
+// LoadDialogFilters returns default macOS Telegram-style folder tabs for mock mode.
+func (c *Client) LoadDialogFilters(_ context.Context) ([]domain.DialogFilter, error) {
+	return domain.DefaultDialogFilters(), nil
+}
+
+// SetDialogArchived moves a mock dialog between main (0) and archive (1) folders.
+func (c *Client) SetDialogArchived(_ context.Context, peer domain.PeerKey, archived bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	folderID := domain.PeerFolderMain
+	if archived {
+		folderID = domain.PeerFolderArchive
+	}
+	for i := range c.dialogs {
+		if c.dialogs[i].Peer == peer {
+			c.dialogs[i].FolderID = folderID
+			if archived {
+				c.dialogs[i].IsPinned = false
+				c.dialogs[i].PinnedOrder = 0
+			}
+			break
+		}
+	}
+	return nil
+}
+
+// ToggleDialogPin updates the pinned state of a mock dialog.
+func (c *Client) ToggleDialogPin(_ context.Context, peer domain.PeerKey, pinned bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	maxOrder := 0
+	for _, d := range c.dialogs {
+		if d.IsPinned && d.PinnedOrder > maxOrder {
+			maxOrder = d.PinnedOrder
+		}
+	}
+	for i := range c.dialogs {
+		if c.dialogs[i].Peer == peer {
+			c.dialogs[i].IsPinned = pinned
+			if pinned {
+				c.dialogs[i].PinnedOrder = maxOrder + 1
+			} else {
+				c.dialogs[i].PinnedOrder = 0
+			}
+			break
+		}
+	}
+	return nil
+}
+
+// SetDialogMuted updates the muted notification flag of a mock dialog.
+func (c *Client) SetDialogMuted(_ context.Context, peer domain.PeerKey, muted bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i := range c.dialogs {
+		if c.dialogs[i].Peer == peer {
+			c.dialogs[i].IsMuted = muted
+			break
+		}
+	}
+	return nil
+}
+
+// MarkDialogUnread toggles the manual unread marker of a mock dialog.
+func (c *Client) MarkDialogUnread(_ context.Context, peer domain.PeerKey, unread bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i := range c.dialogs {
+		if c.dialogs[i].Peer == peer {
+			c.dialogs[i].UnreadMark = unread
+			if !unread {
+				c.dialogs[i].UnreadCount = 0
+			}
+			break
+		}
+	}
+	return nil
+}
+
+// ClearDialogHistory empties cached messages in a mock dialog while retaining the dialog row.
+func (c *Client) ClearDialogHistory(_ context.Context, peer domain.PeerKey, _ bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.messages, peer.String())
+	c.refreshDialogSummaryLocked(peer)
+	return nil
+}
+
+// DeleteOrLeaveDialog removes a mock dialog and its messages.
+func (c *Client) DeleteOrLeaveDialog(_ context.Context, peer domain.PeerKey, _ bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.messages, peer.String())
+	c.dialogs = slices.DeleteFunc(c.dialogs, func(d domain.Dialog) bool {
+		return d.Peer == peer
+	})
 	return nil
 }
 

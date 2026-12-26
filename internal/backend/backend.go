@@ -87,6 +87,27 @@ type Backend interface {
 
 	// MarkRead marks messages up to maxID as read in the given peer.
 	MarkRead(ctx context.Context, peer domain.PeerKey, maxID int64) error
+
+	// LoadDialogFilters fetches the user's custom Telegram chat folder tabs (messages.getDialogFilters).
+	LoadDialogFilters(ctx context.Context) ([]domain.DialogFilter, error)
+
+	// SetDialogArchived moves a dialog into (folder_id=1) or out of (folder_id=0) Archived Chats.
+	SetDialogArchived(ctx context.Context, peer domain.PeerKey, archived bool) error
+
+	// ToggleDialogPin pins or unpins a dialog in its current folder.
+	ToggleDialogPin(ctx context.Context, peer domain.PeerKey, pinned bool) error
+
+	// SetDialogMuted mutes or unmutes notifications for a dialog.
+	SetDialogMuted(ctx context.Context, peer domain.PeerKey, muted bool) error
+
+	// MarkDialogUnread sets or clears the manual unread mark on a dialog.
+	MarkDialogUnread(ctx context.Context, peer domain.PeerKey, unread bool) error
+
+	// ClearDialogHistory clears message history inside a dialog without deleting the chat entry.
+	ClearDialogHistory(ctx context.Context, peer domain.PeerKey, revoke bool) error
+
+	// DeleteOrLeaveDialog deletes a direct/basic chat or leaves a channel/supergroup.
+	DeleteOrLeaveDialog(ctx context.Context, peer domain.PeerKey, revoke bool) error
 }
 
 // Config passes per-account runtime dependencies to a Backend Factory.

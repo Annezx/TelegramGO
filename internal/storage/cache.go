@@ -460,6 +460,42 @@ func (c *AccountCache) SaveLastPeer(peer domain.PeerKey) error {
 	return err
 }
 
+// DialogFilters returns cached Telegram chat folders for this account (nil if none saved).
+func (c *AccountCache) DialogFilters() []domain.DialogFilter {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.db == nil {
+		return nil
+	}
+	var raw string
+	if err := c.db.QueryRow(`SELECT value FROM account_meta WHERE key = 'dialog_filters'`).Scan(&raw); err != nil || raw == "" {
+		return nil
+	}
+	var filters []domain.DialogFilter
+	if err := json.Unmarshal([]byte(raw), &filters); err != nil {
+		return nil
+	}
+	return filters
+}
+
+// SaveDialogFilters persists synced Telegram chat folders in SQLite for instant hydration on switch/restart.
+func (c *AccountCache) SaveDialogFilters(filters []domain.DialogFilter) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.db == nil {
+		return nil
+	}
+	raw, err := json.Marshal(filters)
+	if err != nil {
+		return err
+	}
+	_, err = c.db.Exec(
+		`INSERT INTO account_meta(key, value) VALUES ('dialog_filters', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		string(raw),
+	)
+	return err
+}
+
 // PeerAccessHash returns a cached AccessHash for a peer (0 if unknown).
 func (c *AccountCache) PeerAccessHash(peer domain.PeerKey) int64 {
 	c.mu.Lock()

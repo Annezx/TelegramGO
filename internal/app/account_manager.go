@@ -342,9 +342,13 @@ func (m *AccountManager) SwitchAccount(targetID domain.AccountID) {
 	}
 
 	cachedDialogs := target.Cache.Dialogs()
+	cachedFilters := target.Cache.DialogFilters()
+	if len(cachedFilters) == 0 {
+		cachedFilters = domain.DefaultDialogFilters()
+	}
 	lastPeer := target.Cache.LastPeer()
 	if lastPeer.IsZero() && len(cachedDialogs) > 0 {
-		lastPeer = cachedDialogs[0].Peer
+		lastPeer = firstPreferredPeer(cachedDialogs)
 	}
 	cachedMsgs := target.Cache.Messages(lastPeer)
 	savedDraft := target.Cache.Draft(lastPeer)
@@ -389,6 +393,8 @@ func (m *AccountManager) SwitchAccount(targetID domain.AccountID) {
 			m.State.StatusBanner.Set("")
 		}
 		m.State.Dialogs.Set(cachedDialogs)
+		m.State.DialogFilters.Set(cachedFilters)
+		m.State.ViewingArchive.Set(false)
 		m.State.ActivePeer.Set(lastPeer)
 		m.State.Messages.Set(cachedMsgs)
 		m.State.UnreadFirstMsgID.Set(firstUnread)
@@ -573,7 +579,7 @@ func (m *AccountManager) handleBackendEvent(ev domain.Event) {
 		})
 		selectedPeer := rt.Cache.LastPeer()
 		if selectedPeer.IsZero() && len(dialogs) > 0 {
-			selectedPeer = dialogs[0].Peer
+			selectedPeer = firstPreferredPeer(dialogs)
 			_ = rt.Cache.SaveLastPeer(selectedPeer)
 		}
 		var selectedDlg domain.Dialog
@@ -617,6 +623,22 @@ func (m *AccountManager) handleBackendEvent(ev domain.Event) {
 				m.loadHistoryAsync(ev.AccountID, selectedPeer)
 				m.loadBotInfoAsync(ev.AccountID, selectedPeer)
 			}
+		}
+
+	case domain.EventDialogFiltersSynced:
+		filters := append([]domain.DialogFilter(nil), ev.DialogFilters...)
+		if len(filters) == 0 {
+			filters = domain.DefaultDialogFilters()
+		}
+		_ = rt.Cache.SaveDialogFilters(filters)
+		m.mu.Unlock()
+		if isActive {
+			m.post(func() {
+				m.State.DialogFilters.Set(filters)
+				if idx := m.State.FolderIndex.Peek(); idx < 0 || idx >= len(filters) {
+					m.State.FolderIndex.Set(0)
+				}
+			})
 		}
 
 	case domain.EventNewMessage:
@@ -1671,11 +1693,28 @@ func sortDialogs(ds []domain.Dialog) {
 func sumUnread(ds []domain.Dialog) int {
 	total := 0
 	for _, d := range ds {
-		if !d.IsMuted {
+		if d.IsArchived() || d.IsMuted {
+			continue
+		}
+		if d.UnreadCount > 0 {
 			total += d.UnreadCount
+		} else if d.UnreadMark {
+			total++
 		}
 	}
 	return total
+}
+
+func firstPreferredPeer(ds []domain.Dialog) domain.PeerKey {
+	for _, d := range ds {
+		if !d.IsArchived() {
+			return d.Peer
+		}
+	}
+	if len(ds) > 0 {
+		return ds[0].Peer
+	}
+	return domain.PeerKey{}
 }
 
 func appendUniqueMessage(list []domain.Message, msg domain.Message) []domain.Message {

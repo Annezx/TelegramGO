@@ -62,6 +62,18 @@ var (
 	// Grouped Apple card inside Info / Settings sheets.
 	colorGroupedCardBg     = s.LightDark(s.RGBA(255, 255, 255, 0.58), s.RGBA(255, 255, 255, 0.06))
 	colorGroupedCardBorder = s.LightDark(s.RGBA(15, 23, 42, 0.06), s.RGBA(255, 255, 255, 0.08))
+
+	// macOS Telegram sidebar pill search box & flat underline folder tabs.
+	colorSearchPillBg          = s.LightDark(s.RGBA(255, 255, 255, 0.94), s.RGBA(255, 255, 255, 0.08))
+	colorSearchPillBorder      = s.LightDark(s.RGBA(15, 23, 42, 0.11), s.RGBA(255, 255, 255, 0.13))
+	colorSearchPillIcon        = s.LightDark(s.Hex("#9AAEC4"), s.Hex("#7E8FA6"))
+	colorSearchPillPlaceholder = s.LightDark(s.Hex("#8E9299"), s.Hex("#7E8FA6"))
+	colorTabInactive           = s.LightDark(s.Hex("#8E8E93"), s.Hex("#8E9DB2"))
+	colorTabBadgeBg            = s.LightDark(s.Hex("#2481CC"), s.Hex("#0A84FF"))
+	colorTabBadgeMutedBg       = s.LightDark(s.Hex("#B8C0CC"), s.Hex("#475569"))
+	colorArchiveAvatarBg       = s.LightDark(s.Hex("#9AA5B4"), s.Hex("#4B5565"))
+	colorContextMenuBg         = s.LightDark(s.RGBA(252, 253, 255, 0.96), s.RGBA(28, 37, 51, 0.96))
+	colorContextMenuBorder     = s.LightDark(s.RGBA(15, 23, 42, 0.10), s.RGBA(255, 255, 255, 0.14))
 )
 
 // Reusable Apple Liquid Glass & frosted backdrop materials.

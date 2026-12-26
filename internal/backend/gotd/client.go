@@ -156,6 +156,9 @@ func (c *Client) Connect(ctx context.Context, onEvent func(domain.Event)) error 
 			if dialogs, derr := c.LoadDialogs(ctx, 50); derr == nil {
 				c.emit(domain.Event{Kind: domain.EventDialogsSynced, Dialogs: dialogs})
 			}
+			if filters, ferr := c.LoadDialogFilters(ctx); ferr == nil && len(filters) > 0 {
+				c.emit(domain.Event{Kind: domain.EventDialogFiltersSynced, DialogFilters: filters})
+			}
 		}
 
 		c.emit(domain.Event{Kind: domain.EventConnectionChanged, Connection: domain.ConnConnected})
@@ -340,7 +343,7 @@ func (c *Client) LogOut(ctx context.Context) error {
 	return c.Disconnect()
 }
 
-// LoadDialogs fetches recent dialogs and caches peer access hashes for subsequent RPCs.
+// LoadDialogs fetches recent main and archived dialogs and caches peer access hashes for subsequent RPCs.
 func (c *Client) LoadDialogs(ctx context.Context, limit int) ([]domain.Dialog, error) {
 	api, err := c.waitReady(ctx)
 	if err != nil {
@@ -349,10 +352,40 @@ func (c *Client) LoadDialogs(ctx context.Context, limit int) ([]domain.Dialog, e
 	if limit <= 0 {
 		limit = 50
 	}
-	resp, err := api.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{
+
+	mainDialogs, err := c.loadDialogsByFolder(ctx, api, domain.PeerFolderMain, limit)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[domain.PeerKey]bool, len(mainDialogs))
+	out := make([]domain.Dialog, 0, len(mainDialogs)+16)
+	for _, d := range mainDialogs {
+		seen[d.Peer] = true
+		out = append(out, d)
+	}
+
+	// Also fetch archived dialogs (folder_id=1) best-effort so "已归档聊天" is immediately populated.
+	archiveLimit := min(limit, 50)
+	if archived, aerr := c.loadDialogsByFolder(ctx, api, domain.PeerFolderArchive, archiveLimit); aerr == nil {
+		for _, d := range archived {
+			if seen[d.Peer] {
+				continue
+			}
+			d.FolderID = domain.PeerFolderArchive
+			seen[d.Peer] = true
+			out = append(out, d)
+		}
+	}
+	return out, nil
+}
+
+func (c *Client) loadDialogsByFolder(ctx context.Context, api *tg.Client, folderID int, limit int) ([]domain.Dialog, error) {
+	req := &tg.MessagesGetDialogsRequest{
 		OffsetPeer: &tg.InputPeerEmpty{},
 		Limit:      limit,
-	})
+	}
+	req.SetFolderID(folderID)
+	resp, err := api.MessagesGetDialogs(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -399,6 +432,7 @@ func (c *Client) LoadDialogs(ctx context.Context, limit int) ([]domain.Dialog, e
 		}
 	}
 
+	nowUnix := int(time.Now().Unix())
 	var out []domain.Dialog
 	pinnedIdx := 0
 	for _, d := range rawDialogs {
@@ -410,10 +444,21 @@ func (c *Client) LoadDialogs(ctx context.Context, limit int) ([]domain.Dialog, e
 		if peer.IsZero() {
 			continue
 		}
+		muted := dlg.NotifySettings.Silent
+		if muteUntil, ok := dlg.NotifySettings.GetMuteUntil(); ok && muteUntil > nowUnix {
+			muted = true
+		}
+		itemFolderID := folderID
+		if fid, ok := dlg.GetFolderID(); ok {
+			itemFolderID = fid
+		}
 		item := domain.Dialog{
 			Peer:            peer,
+			FolderID:        itemFolderID,
+			IsMuted:         muted,
 			IsPinned:        dlg.Pinned,
 			UnreadCount:     dlg.UnreadCount,
+			UnreadMark:      dlg.UnreadMark,
 			ReadInboxMaxID:  int64(dlg.ReadInboxMaxID),
 			ReadOutboxMaxID: int64(dlg.ReadOutboxMaxID),
 			LastMessageID:   int64(dlg.TopMessage),

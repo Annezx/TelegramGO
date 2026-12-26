@@ -634,7 +634,14 @@ func TestDialogListAvatarsAndSelectedRowContrast(t *testing.T) {
 	if err := tester.Click("Egoist"); err != nil {
 		t.Fatalf("click dialog row 'Egoist': %v", err)
 	}
-	tester.Frame()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tester.Frame()
+		if tester.HasText("MyGo 1.0 的 RichText") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if !tester.HasText("MyGo 1.0 的 RichText") {
 		t.Fatalf("expected Egoist conversation messages after clicking selected row")
 	}
@@ -1540,6 +1547,196 @@ func TestUnreadJumpScrollUpHistoryPaginationAndJumpButtonUI(t *testing.T) {
 	}
 	if !tester.HasText("历史消息 #89") {
 		t.Fatalf("expected clicking '跳到最新消息' to reveal latest messages (#89/#90)")
+	}
+
+	if disposed := tester.DisposedMemos(); len(disposed) > 0 {
+		t.Fatalf("found disposed memos still referenced: %v", disposed)
+	}
+}
+
+func TestSidebarSearchPillFolderTabsArchiveAndContextMenuUI(t *testing.T) {
+	reg, err := storage.OpenRegistry(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenRegistry: %v", err)
+	}
+
+	mgr, err := app.NewAccountManager(app.ManagerOptions{
+		Registry:        reg,
+		Factory:         mock.NewFactory(mock.WithSyncDelay(0), mock.WithAutoReply(false)),
+		DisconnectGrace: 0,
+		SeedAccounts:    mock.SeedAccounts(),
+		MockMode:        true,
+	})
+	if err != nil {
+		t.Fatalf("NewAccountManager: %v", err)
+	}
+	defer mgr.Close()
+
+	tester := ui.NewTester(tgview.RootView(mgr), 1120, 720)
+	defer tester.Close()
+
+	mgr.Start()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tester.Frame()
+		if tester.HasText("TelegramGO 核心开发组") && tester.HasText("所有聊天") && tester.HasText("已归档聊天") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 1. Verify macOS pill search bar + flat underline folder tabs ("所有聊天", "未读", "机器人") + "已归档聊天" entry row.
+	if _, ok := tester.Find("会话搜索栏"); !ok {
+		t.Fatalf("expected rounded pill search container '会话搜索栏'")
+	}
+	if !tester.HasText("搜索 (Ctrl+K)") && !tester.HasText("搜索 (⌘K)") {
+		t.Fatalf("expected centered shortcut search placeholder '搜索 (Ctrl+K)' or '搜索 (⌘K)'")
+	}
+	if _, ok := tester.Find("分组 所有聊天"); !ok {
+		t.Fatalf("expected folder tab '分组 所有聊天'")
+	}
+	if _, ok := tester.Find("分组 未读"); !ok {
+		t.Fatalf("expected folder tab '分组 未读'")
+	}
+	if _, ok := tester.Find("分组 机器人"); !ok {
+		t.Fatalf("expected folder tab '分组 机器人'")
+	}
+	if _, ok := tester.Find("已归档聊天入口"); !ok {
+		t.Fatalf("expected '已归档聊天入口' row at top of 所有聊天")
+	}
+
+	snapDir := os.Getenv("TELEGRAMGO_SNAPSHOT_DIR")
+	saveSnap := func(name string, snap image.Image) {
+		if snapDir == "" {
+			return
+		}
+		_ = os.MkdirAll(snapDir, 0o755)
+		f, err := os.Create(filepath.Join(snapDir, name))
+		if err != nil {
+			t.Fatalf("create snapshot %s: %v", name, err)
+		}
+		defer f.Close()
+		if err := png.Encode(f, snap); err != nil {
+			t.Fatalf("encode snapshot %s: %v", name, err)
+		}
+	}
+	saveSnap("light_sidebar_tabs.png", tester.Image())
+
+	// 2. Test folder tab switching ("机器人" shows bot dialog only; "未读" shows unread dialogs; back to "所有聊天").
+	if err := tester.Click("分组 机器人"); err != nil {
+		t.Fatalf("click bot folder tab: %v", err)
+	}
+	tester.Frame()
+	if !tester.HasText("TelegramGO 助手 Bot") || tester.HasText("Saved Messages") {
+		t.Fatalf("expected '机器人' tab to filter only bot dialogs")
+	}
+
+	if err := tester.Click("分组 未读"); err != nil {
+		t.Fatalf("click unread folder tab: %v", err)
+	}
+	tester.Frame()
+	if !tester.HasText("Egoist") || tester.HasText("Saved Messages") {
+		t.Fatalf("expected '未读' tab to show unread dialogs and hide read Saved Messages")
+	}
+
+	if err := tester.Click("分组 所有聊天"); err != nil {
+		t.Fatalf("click all chats folder tab: %v", err)
+	}
+	tester.Frame()
+
+	// 3. Test Cmd/Ctrl+K shortcut focuses pill search input and searches across both main & archived chats.
+	tester.Key(ui.Cmd, ui.KeyK)
+	tester.Frame()
+	tester.Type("存档")
+	tester.Frame()
+	if !tester.HasText("开源社区存档通知") || !tester.HasText("已归档") {
+		t.Fatalf("expected Cmd/Ctrl+K search to find archived dialog '开源社区存档通知' with '已归档' badge")
+	}
+	if err := tester.Click("清除搜索"); err != nil {
+		t.Fatalf("click clear search button: %v", err)
+	}
+	tester.Frame()
+	if mgr.State.SearchQuery.Peek() != "" {
+		t.Fatalf("expected search query cleared")
+	}
+
+	// 4. Right-click dialog row "Egoist" -> verify full macOS PopoverMenu opens cleanly.
+	egoistRect, ok := tester.Find("Egoist")
+	if !ok {
+		t.Fatalf("expected dialog row 'Egoist'")
+	}
+	tester.RightClickAt(egoistRect.Center())
+	tester.Frame()
+	for _, want := range []string{"置顶会话", "标记为已读", "关闭通知", "归档会话", "查看会话详情", "清空聊天记录", "删除会话"} {
+		if !tester.HasText(want) {
+			t.Fatalf("expected right-click context menu to show %q", want)
+		}
+	}
+	saveSnap("light_sidebar_menu.png", tester.Image())
+
+	// Capture Dark Mode render with open right-click context menu and new sidebar header.
+	tester.SetDark(true)
+	tester.Frame()
+	saveSnap("dark_sidebar_menu.png", tester.Image())
+	tester.SetDark(false)
+	tester.Frame()
+
+	// 5. Choose "归档会话" from the open context menu -> Egoist moves out of main list into Archived Chats.
+	if err := tester.Click("归档会话"); err != nil {
+		t.Fatalf("click '归档会话' in context menu: %v", err)
+	}
+	tester.Frame()
+	if _, stillInMain := tester.Find("Egoist"); stillInMain {
+		t.Fatalf("expected Egoist to leave main '所有聊天' list after archiving")
+	}
+
+	// 6. Click "已归档聊天入口" -> verify dedicated archive view shows Egoist and seeded archived channel.
+	if err := tester.Click("已归档聊天入口"); err != nil {
+		t.Fatalf("click archived chats entry: %v", err)
+	}
+	tester.Frame()
+	if _, ok := tester.Find("已归档聊天顶栏"); !ok {
+		t.Fatalf("expected archive navigation header bar")
+	}
+	if !tester.HasText("Egoist") || !tester.HasText("开源社区存档通知") {
+		t.Fatalf("expected both 'Egoist' and '开源社区存档通知' inside archive view")
+	}
+	saveSnap("light_archive_view.png", tester.Image())
+
+	// 7. Right-click "Egoist" inside archive view -> verify "移出归档" restores it back to main list.
+	archEgoistRect, ok := tester.Find("Egoist")
+	if !ok {
+		t.Fatalf("expected 'Egoist' inside archive view")
+	}
+	tester.RightClickAt(archEgoistRect.Center())
+	tester.Frame()
+	if !tester.HasText("移出归档") {
+		t.Fatalf("expected archived dialog context menu to show '移出归档'")
+	}
+	if err := tester.Click("移出归档"); err != nil {
+		t.Fatalf("click '移出归档': %v", err)
+	}
+	tester.Frame()
+
+	if err := tester.Click("退出归档列表"); err != nil {
+		t.Fatalf("click back from archive view: %v", err)
+	}
+	tester.Frame()
+	if _, ok := tester.Find("Egoist"); !ok {
+		t.Fatalf("expected 'Egoist' restored in main '所有聊天' list after unarchiving")
+	}
+
+	// 8. Verify right-click Pin & Mute toggle updates dialog row state cleanly.
+	egoistRect, _ = tester.Find("Egoist")
+	tester.RightClickAt(egoistRect.Center())
+	tester.Frame()
+	if err := tester.Click("置顶会话"); err != nil {
+		t.Fatalf("click '置顶会话': %v", err)
+	}
+	tester.Frame()
+	if !tester.HasText("📌 Egoist") {
+		t.Fatalf("expected pinned prefix '📌 Egoist' after pinning via context menu")
 	}
 
 	if disposed := tester.DisposedMemos(); len(disposed) > 0 {

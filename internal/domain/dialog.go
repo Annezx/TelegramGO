@@ -35,7 +35,7 @@ func (k PeerKey) IsZero() bool {
 	return k.Type == "" || k.ID == 0
 }
 
-// DialogFolder filters dialogs in the sidebar tabs.
+// DialogFolder filters dialogs in the sidebar tabs (kept for legacy compatibility).
 type DialogFolder string
 
 const (
@@ -44,7 +44,132 @@ const (
 	FolderGroups   DialogFolder = "groups"
 	FolderChannels DialogFolder = "channels"
 	FolderUnread   DialogFolder = "unread"
+	FolderBots     DialogFolder = "bots"
 )
+
+// MTProto peer folder IDs (0 = Main chat list, 1 = Archived chats).
+const (
+	PeerFolderMain    = 0
+	PeerFolderArchive = 1
+)
+
+// DialogFilter represents a Telegram chat folder tab (either built-in default or synced via messages.getDialogFilters).
+type DialogFilter struct {
+	ID              int       `json:"id"`
+	Title           string    `json:"title"`
+	Emoticon        string    `json:"emoticon,omitempty"`
+	IsDefaultAll    bool      `json:"is_default_all,omitempty"`
+	Contacts        bool      `json:"contacts,omitempty"`
+	NonContacts     bool      `json:"non_contacts,omitempty"`
+	Groups          bool      `json:"groups,omitempty"`
+	Broadcasts      bool      `json:"broadcasts,omitempty"`
+	Bots            bool      `json:"bots,omitempty"`
+	ExcludeMuted    bool      `json:"exclude_muted,omitempty"`
+	ExcludeRead     bool      `json:"exclude_read,omitempty"`
+	ExcludeArchived bool      `json:"exclude_archived,omitempty"`
+	PinnedPeers     []PeerKey `json:"pinned_peers,omitempty"`
+	IncludePeers    []PeerKey `json:"include_peers,omitempty"`
+	ExcludePeers    []PeerKey `json:"exclude_peers,omitempty"`
+}
+
+// DefaultDialogFilters returns the macOS Telegram default sidebar folder tabs when the account
+// has no custom MTProto dialog filters configured (or before online sync completes).
+func DefaultDialogFilters() []DialogFilter {
+	return []DialogFilter{
+		{
+			ID:              0,
+			Title:           "所有聊天",
+			IsDefaultAll:    true,
+			ExcludeArchived: true,
+		},
+		{
+			ID:              -1,
+			Title:           "未读",
+			Contacts:        true,
+			NonContacts:     true,
+			Groups:          true,
+			Broadcasts:      true,
+			Bots:            true,
+			ExcludeRead:     true,
+			ExcludeArchived: true,
+		},
+		{
+			ID:              -2,
+			Title:           "机器人",
+			Bots:            true,
+			ExcludeArchived: true,
+		},
+	}
+}
+
+// Matches reports whether dialog d belongs to this folder filter following Telegram's folder rules.
+func (f DialogFilter) Matches(d Dialog) bool {
+	if f.IsDefaultAll {
+		return !d.IsArchived()
+	}
+	for _, ex := range f.ExcludePeers {
+		if ex == d.Peer {
+			return false
+		}
+	}
+	for _, inc := range f.IncludePeers {
+		if inc == d.Peer {
+			return true
+		}
+	}
+	for _, pin := range f.PinnedPeers {
+		if pin == d.Peer {
+			return true
+		}
+	}
+	if f.ExcludeArchived && d.IsArchived() {
+		return false
+	}
+	if f.ExcludeMuted && d.IsMuted {
+		return false
+	}
+	if f.ExcludeRead && !d.IsUnread() {
+		return false
+	}
+
+	// Category inclusion matching.
+	hasCategoryFlag := f.Contacts || f.NonContacts || f.Groups || f.Broadcasts || f.Bots
+	if !hasCategoryFlag {
+		return false
+	}
+	if d.IsBot {
+		return f.Bots
+	}
+	switch d.Peer.Type {
+	case PeerUser:
+		return f.Contacts || f.NonContacts
+	case PeerChat:
+		return f.Groups
+	case PeerChannel:
+		// Channels & supergroups match Broadcasts or Groups.
+		return f.Broadcasts || f.Groups
+	default:
+		return false
+	}
+}
+
+// UnreadSummary computes the unread dialog badge count for this folder tab and whether any
+// unread dialog inside it is unmuted (unmuted => vibrant blue badge; all muted => muted grey badge).
+func (f DialogFilter) UnreadSummary(dialogs []Dialog) (unreadChats int, hasUnmuted bool) {
+	if f.IsDefaultAll {
+		return 0, false
+	}
+	for _, d := range dialogs {
+		if !f.Matches(d) || !d.IsUnread() {
+			continue
+		}
+		unreadChats++
+		if !d.IsMuted {
+			hasUnmuted = true
+		}
+	}
+	return unreadChats, hasUnmuted
+}
 
 // Dialog represents a single conversation entry in an account's chat list.
 type Dialog struct {
@@ -57,6 +182,7 @@ type Dialog struct {
 	AvatarDCID        int       `json:"avatar_dc_id,omitempty"`
 	AvatarFileKey     string    `json:"avatar_file_key,omitempty"`
 	AvatarLocalPath   string    `json:"avatar_local_path,omitempty"`
+	FolderID          int       `json:"folder_id,omitempty"`
 	IsBot             bool      `json:"is_bot,omitempty"`
 	IsVerified        bool      `json:"is_verified,omitempty"`
 	IsMuted           bool      `json:"is_muted,omitempty"`
@@ -69,9 +195,20 @@ type Dialog struct {
 	LastMessageText   string    `json:"last_message_text,omitempty"`
 	LastMessageAt     time.Time `json:"last_message_at"`
 	UnreadCount       int       `json:"unread_count,omitempty"`
+	UnreadMark        bool      `json:"unread_mark,omitempty"`
 	ReadInboxMaxID    int64     `json:"read_inbox_max_id,omitempty"`
 	ReadOutboxMaxID   int64     `json:"read_outbox_max_id,omitempty"`
 	Draft             string    `json:"draft,omitempty"`
+}
+
+// IsArchived reports whether this dialog lives in Telegram's Archived Chats folder (folder_id=1).
+func (d Dialog) IsArchived() bool {
+	return d.FolderID == PeerFolderArchive
+}
+
+// IsUnread reports whether this dialog has unread messages or was manually marked unread.
+func (d Dialog) IsUnread() bool {
+	return d.UnreadCount > 0 || d.UnreadMark
 }
 
 // Initials returns up to two leading runes for avatar display.
@@ -88,17 +225,22 @@ func (d Dialog) Initials() string {
 	return strings.ToUpper(string(r1) + string(r2))
 }
 
-// MatchesFolder reports whether the dialog belongs to the selected folder tab.
+// MatchesFolder reports whether the dialog belongs to the selected legacy folder enum.
 func (d Dialog) MatchesFolder(folder DialogFolder) bool {
+	if d.IsArchived() {
+		return false
+	}
 	switch folder {
 	case FolderDirect:
-		return d.Peer.Type == PeerUser
+		return d.Peer.Type == PeerUser && !d.IsBot
 	case FolderGroups:
 		return d.Peer.Type == PeerChat
 	case FolderChannels:
 		return d.Peer.Type == PeerChannel
 	case FolderUnread:
-		return d.UnreadCount > 0
+		return d.IsUnread()
+	case FolderBots:
+		return d.IsBot
 	default:
 		return true
 	}

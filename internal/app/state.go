@@ -66,7 +66,9 @@ type RootState struct {
 	HasNewerHistory     *ui.Signal[bool]
 	ChatScrollReq       *ui.Signal[ChatScrollRequest]
 	SearchQuery         *ui.Signal[string]
+	DialogFilters       *ui.Signal[[]domain.DialogFilter]
 	FolderIndex         *ui.Signal[int]
+	ViewingArchive      *ui.Signal[bool]
 	Draft               *ui.Signal[string]
 	ReplyToID           *ui.Signal[int64]
 	ReplyPreview        *ui.Signal[string]
@@ -163,7 +165,9 @@ func NewRootState() *RootState {
 		HasNewerHistory:     ui.NewSignal(false),
 		ChatScrollReq:       ui.NewSignal(ChatScrollRequest{}),
 		SearchQuery:         ui.NewSignal(""),
+		DialogFilters:       ui.NewSignalFunc(domain.DefaultDialogFilters(), nil),
 		FolderIndex:         ui.NewSignal(0),
+		ViewingArchive:      ui.NewSignal(false),
 		Draft:               ui.NewSignal(""),
 		ReplyToID:           ui.NewSignal(int64(0)),
 		ReplyPreview:        ui.NewSignal(""),

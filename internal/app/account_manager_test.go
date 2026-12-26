@@ -1176,3 +1176,120 @@ func TestUnreadAnchorPositioningAndBidirectionalHistoryPagination(t *testing.T) 
 		return mgr.State.ActivePeer.Peek() == longPeer && len(msgs) == 120 && msgs[0].ID == 1 && msgs[len(msgs)-1].ID == 120
 	}, "re-entering dialog preserved all 120 contiguous cached messages without overwriting older history")
 }
+
+func TestDialogArchiveContextActionsAndFolderFilters(t *testing.T) {
+	reg, err := storage.OpenRegistry(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenRegistry: %v", err)
+	}
+	disp := newQueueDispatcher()
+
+	mgr, err := app.NewAccountManager(app.ManagerOptions{
+		Registry:        reg,
+		Factory:         mock.NewFactory(mock.WithSyncDelay(0), mock.WithAutoReply(false)),
+		Dispatcher:      disp,
+		DisconnectGrace: 0,
+		SeedAccounts:    mock.SeedAccounts(),
+		MockMode:        true,
+	})
+	if err != nil {
+		t.Fatalf("NewAccountManager: %v", err)
+	}
+	defer mgr.Close()
+
+	mgr.Start()
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		return len(mgr.State.Dialogs.Peek()) >= 5 && len(mgr.State.DialogFilters.Peek()) >= 3
+	}, "dialogs and default folder filters synced")
+
+	findDlg := func(peer domain.PeerKey) (domain.Dialog, bool) {
+		for _, d := range mgr.State.Dialogs.Peek() {
+			if d.Peer == peer {
+				return d, true
+			}
+		}
+		return domain.Dialog{}, false
+	}
+
+	// Verify default macOS Telegram folders match expected dialogs & unread badge summaries.
+	filters := mgr.State.DialogFilters.Peek()
+	if filters[0].Title != "所有聊天" || filters[1].Title != "未读" || filters[2].Title != "机器人" {
+		t.Fatalf("unexpected default folder titles: %+v", filters)
+	}
+	dialogs := mgr.State.Dialogs.Peek()
+	unreadChats, hasUnmuted := filters[1].UnreadSummary(dialogs)
+	if unreadChats < 2 || !hasUnmuted {
+		t.Fatalf("expected unread folder to have >=2 unmuted unread chats, got count=%d hasUnmuted=%v", unreadChats, hasUnmuted)
+	}
+	botUnread, _ := filters[2].UnreadSummary(dialogs)
+	if botUnread != 1 {
+		t.Fatalf("expected bot folder to have 1 unread bot chat, got %d", botUnread)
+	}
+
+	egoistPeer := domain.PeerKey{Type: domain.PeerUser, ID: 2002}
+	savedPeer := domain.PeerKey{Type: domain.PeerUser, ID: 2004}
+
+	// 1. Archive & Unarchive dialog.
+	mgr.SetDialogArchived(egoistPeer, true)
+	disp.Drain()
+	d, ok := findDlg(egoistPeer)
+	if !ok || !d.IsArchived() {
+		t.Fatalf("expected Egoist to be archived, got ok=%v dlg=%+v", ok, d)
+	}
+	if filters[0].Matches(d) {
+		t.Fatalf("archived dialog must not match '所有聊天'")
+	}
+
+	mgr.SetDialogArchived(egoistPeer, false)
+	disp.Drain()
+	d, ok = findDlg(egoistPeer)
+	if !ok || d.IsArchived() {
+		t.Fatalf("expected Egoist to be unarchived, got ok=%v dlg=%+v", ok, d)
+	}
+
+	// 2. Pin, Mute, Mark Read / Unread.
+	mgr.ToggleDialogPin(egoistPeer)
+	disp.Drain()
+	if d, _ := findDlg(egoistPeer); !d.IsPinned {
+		t.Fatalf("expected Egoist to be pinned")
+	}
+
+	mgr.ToggleDialogMute(egoistPeer)
+	disp.Drain()
+	if d, _ := findDlg(egoistPeer); !d.IsMuted {
+		t.Fatalf("expected Egoist to be muted")
+	}
+
+	// Egoist starts unread -> ToggleDialogUnread marks read, second call marks manually unread.
+	mgr.ToggleDialogUnread(egoistPeer)
+	disp.Drain()
+	if d, _ := findDlg(egoistPeer); d.IsUnread() {
+		t.Fatalf("expected Egoist to be marked read, got unread=%d mark=%v", d.UnreadCount, d.UnreadMark)
+	}
+	mgr.ToggleDialogUnread(egoistPeer)
+	disp.Drain()
+	if d, _ := findDlg(egoistPeer); !d.UnreadMark || !d.IsUnread() {
+		t.Fatalf("expected Egoist to have UnreadMark=true, got %+v", d)
+	}
+
+	// 3. Clear history & Delete dialog.
+	mgr.SelectPeer(savedPeer)
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		return mgr.State.ActivePeer.Peek() == savedPeer && len(mgr.State.Messages.Peek()) > 0
+	}, "savedPeer history loaded")
+
+	mgr.ClearDialogHistory(savedPeer)
+	disp.Drain()
+	if len(mgr.State.Messages.Peek()) != 0 {
+		t.Fatalf("expected savedPeer messages cleared, got %d", len(mgr.State.Messages.Peek()))
+	}
+
+	mgr.DeleteOrLeaveDialog(savedPeer)
+	disp.Drain()
+	if _, stillExists := findDlg(savedPeer); stillExists {
+		t.Fatalf("expected savedPeer removed after DeleteOrLeaveDialog")
+	}
+	if mgr.State.ActivePeer.Peek() == savedPeer {
+		t.Fatalf("expected ActivePeer to advance away from deleted savedPeer")
+	}
+}
