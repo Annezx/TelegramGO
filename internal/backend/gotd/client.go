@@ -398,6 +398,7 @@ func (c *Client) LoadDialogs(ctx context.Context, limit int) ([]domain.Dialog, e
 				item.AccessHash = u.AccessHash
 				item.Title = formatUserName(u)
 				item.Username = u.Username
+				item.IsBot = u.Bot
 				item.IsVerified = u.Verified
 				if _, online := u.Status.(*tg.UserStatusOnline); online {
 					item.IsOnline = true
@@ -1023,18 +1024,19 @@ func (c *Client) convertMessage(peer domain.PeerKey, msg *tg.Message, names map[
 		text = "[媒体消息]"
 	}
 	return domain.Message{
-		ID:         int64(msg.ID),
-		Peer:       peer,
-		SenderID:   senderID,
-		SenderName: senderName,
-		Outgoing:   msg.Out,
-		Date:       time.Unix(int64(msg.Date), 0),
-		EditDate:   editDate,
-		ReplyToID:  replyID,
-		Text:       text,
-		Entities:   convertEntities(msg.Entities),
-		Media:      media,
-		Status:     domain.StatusSent,
+		ID:          int64(msg.ID),
+		Peer:        peer,
+		SenderID:    senderID,
+		SenderName:  senderName,
+		Outgoing:    msg.Out,
+		Date:        time.Unix(int64(msg.Date), 0),
+		EditDate:    editDate,
+		ReplyToID:   replyID,
+		Text:        text,
+		Entities:    convertEntities(msg.Entities),
+		Media:       media,
+		ReplyMarkup: convertReplyMarkup(msg.ReplyMarkup),
+		Status:      domain.StatusSent,
 	}
 }
 
@@ -1061,6 +1063,8 @@ func convertEntities(raw []tg.MessageEntityClass) []domain.TextEntity {
 			out = append(out, domain.TextEntity{Type: domain.EntityURL, Offset: v.Offset, Length: v.Length, URL: v.URL})
 		case *tg.MessageEntityMention:
 			out = append(out, domain.TextEntity{Type: domain.EntityMention, Offset: v.Offset, Length: v.Length})
+		case *tg.MessageEntityBotCommand:
+			out = append(out, domain.TextEntity{Type: domain.EntityBotCommand, Offset: v.Offset, Length: v.Length})
 		case *tg.MessageEntitySpoiler:
 			out = append(out, domain.TextEntity{Type: domain.EntitySpoiler, Offset: v.Offset, Length: v.Length})
 		case *tg.MessageEntityBlockquote:

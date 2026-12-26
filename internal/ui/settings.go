@@ -1,6 +1,7 @@
 package tgview
 
 import (
+	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
@@ -8,13 +9,15 @@ import (
 	"github.com/Annezx/TelegramGO/internal/domain"
 )
 
-// settingsDialog configures Telegram API credentials, proxy settings, and logged-in accounts.
+// settingsDialog configures Telegram API credentials, proxy settings, tg:// URL scheme, and logged-in accounts.
 func settingsDialog(mgr *app.AccountManager) {
 	hasStatus := ui.NewMemo(func() bool {
 		return mgr.State.SettingsMessage.Get() != ""
 	})
 
 	ui.Dialog(mgr.State.ShowSettings, func(panel ui.Element) {
+		tgSchemeRegistered := ui.NewSignal(mygo.App.IsURLSchemeRegistered("tg"))
+
 		panel.Style(s.Of(
 			s.Width(480),
 			s.Padding(22),
@@ -91,6 +94,43 @@ func settingsDialog(mgr *app.AccountManager) {
 			ui.Spacer()
 			ui.PrimaryButton("保存配置").OnClick(func() {
 				mgr.SaveSettings()
+			})
+		})
+
+		ui.Divider()
+
+		// System tg:// deep-link protocol handler registration.
+		ui.Row().Style(s.Of(s.Width(s.Fill), s.Align(s.Center), s.Gap(8))).Children(func() {
+			ui.Column().Style(s.Of(s.Grow(1), s.Gap(2))).Children(func() {
+				ui.Text("系统 tg:// 短链协议关联").Style(s.Of(s.FontSize(13), s.FontWeight(s.Semibold)))
+				ui.Text(func() string {
+					if tgSchemeRegistered.Get() {
+						return "已注册：浏览器点击 tg:// 链接时直接唤起 TelegramGO"
+					}
+					return "未注册：点击右侧按钮可将 TelegramGO 设为系统 tg:// 处理程序"
+				}).Style(s.Of(s.FontSize(11), s.TextColor(s.Palette.TextMuted)))
+			})
+			ui.Button(func() string {
+				if tgSchemeRegistered.Get() {
+					return "取消关联"
+				}
+				return "注册 tg://"
+			}).Label("切换 tg 协议关联").OnClick(func() {
+				if tgSchemeRegistered.Peek() {
+					if err := mygo.App.UnregisterURLScheme("tg"); err != nil {
+						mgr.State.SettingsMessage.Set("取消 tg:// 协议关联失败：" + err.Error())
+					} else {
+						tgSchemeRegistered.Set(false)
+						mgr.State.SettingsMessage.Set("已取消系统 tg:// 协议关联")
+					}
+					return
+				}
+				if err := mygo.App.RegisterURLScheme("tg"); err != nil {
+					mgr.State.SettingsMessage.Set("注册 tg:// 协议失败：" + err.Error())
+				} else {
+					tgSchemeRegistered.Set(true)
+					mgr.State.SettingsMessage.Set("已注册系统 tg:// 短链协议")
+				}
 			})
 		})
 

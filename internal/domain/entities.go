@@ -129,6 +129,10 @@ func ParseRichSegments(text string, entities []TextEntity) []TextSegment {
 					if handle != "" {
 						seg.URL = "https://t.me/" + handle
 					}
+				case EntityBotCommand:
+					if seg.Type == EntityPlain {
+						seg.Type = EntityBotCommand
+					}
 				}
 			}
 		}
@@ -139,7 +143,98 @@ func ParseRichSegments(text string, entities []TextEntity) []TextSegment {
 		}
 		segments = append(segments, seg)
 	}
-	return segments
+	return autoLinkifyPlainSegments(segments)
+}
+
+// ParseRichText converts text + entities into renderable segments, also detecting inline tg:// and t.me/ short links
+// even when entities is empty.
+func ParseRichText(text string, entities []TextEntity) []TextSegment {
+	if len(entities) == 0 {
+		if text == "" {
+			return nil
+		}
+		return autoLinkifyPlainSegments([]TextSegment{{Text: text, Type: EntityPlain}})
+	}
+	return ParseRichSegments(text, entities)
+}
+
+func autoLinkifyPlainSegments(in []TextSegment) []TextSegment {
+	out := make([]TextSegment, 0, len(in))
+	for _, seg := range in {
+		if seg.Type != EntityPlain || seg.Code || seg.Spoiler {
+			out = append(out, seg)
+			continue
+		}
+		out = append(out, splitPlainTGLinks(seg)...)
+	}
+	return out
+}
+
+func splitPlainTGLinks(seg TextSegment) []TextSegment {
+	s := seg.Text
+	if !strings.Contains(s, "tg://") &&
+		!strings.Contains(s, "t.me/") &&
+		!strings.Contains(s, "telegram.me/") &&
+		!strings.Contains(s, "telegram.dog/") {
+		return []TextSegment{seg}
+	}
+
+	var out []TextSegment
+	pos := 0
+	for pos < len(s) {
+		nextIdx := -1
+		for _, marker := range []string{"tg://", "https://t.me/", "http://t.me/", "https://telegram.me/", "http://telegram.me/", "https://telegram.dog/", "t.me/", "telegram.me/", "telegram.dog/"} {
+			if idx := strings.Index(s[pos:], marker); idx >= 0 {
+				abs := pos + idx
+				// Avoid matching "t.me/" inside "https://t.me/" or "foo.t.me/".
+				if marker == "t.me/" || marker == "telegram.me/" || marker == "telegram.dog/" {
+					if abs > 0 {
+						prev := s[abs-1]
+						if (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') || prev == '/' || prev == '.' {
+							continue
+						}
+					}
+				}
+				if nextIdx < 0 || abs < nextIdx {
+					nextIdx = abs
+				}
+			}
+		}
+		if nextIdx < 0 {
+			tail := seg
+			tail.Text = s[pos:]
+			out = append(out, tail)
+			break
+		}
+		if nextIdx > pos {
+			head := seg
+			head.Text = s[pos:nextIdx]
+			out = append(out, head)
+		}
+		end := nextIdx
+		for end < len(s) {
+			ch := s[end]
+			if ch <= ' ' || ch == '"' || ch == '\'' || ch == '<' || ch == '>' || ch >= 0x80 {
+				break
+			}
+			end++
+		}
+		token := strings.TrimRight(s[nextIdx:end], ".,;:!?)]}")
+		end = nextIdx + len(token)
+		if _, ok := ParseTGLink(token); ok {
+			linkSeg := seg
+			linkSeg.Type = EntityURL
+			linkSeg.Text = token
+			linkSeg.URL = normalizeURL(token)
+			out = append(out, linkSeg)
+		} else {
+			plain := seg
+			plain.Text = s[nextIdx:end]
+			out = append(out, plain)
+		}
+		pos = end
+	}
+	return out
 }
 
 func canMerge(a, b TextSegment) bool {

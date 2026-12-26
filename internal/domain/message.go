@@ -16,16 +16,17 @@ const (
 type EntityType string
 
 const (
-	EntityPlain   EntityType = "plain"
-	EntityBold    EntityType = "bold"
-	EntityItalic  EntityType = "italic"
-	EntityCode    EntityType = "code"
-	EntityPre     EntityType = "pre"
-	EntityURL     EntityType = "url"
-	EntityMention EntityType = "mention"
-	EntitySpoiler EntityType = "spoiler"
-	EntityQuote   EntityType = "quote"
-	EntityStrike  EntityType = "strike"
+	EntityPlain      EntityType = "plain"
+	EntityBold       EntityType = "bold"
+	EntityItalic     EntityType = "italic"
+	EntityCode       EntityType = "code"
+	EntityPre        EntityType = "pre"
+	EntityURL        EntityType = "url"
+	EntityMention    EntityType = "mention"
+	EntityBotCommand EntityType = "bot_command"
+	EntitySpoiler    EntityType = "spoiler"
+	EntityQuote      EntityType = "quote"
+	EntityStrike     EntityType = "strike"
 )
 
 // TextEntity describes a UTF-16 offset/length formatting span inside a message.
@@ -100,6 +101,7 @@ type Message struct {
 	Text         string           `json:"text"`
 	Entities     []TextEntity     `json:"entities,omitempty"`
 	Media        *MediaAttachment `json:"media,omitempty"`
+	ReplyMarkup  *ReplyMarkup     `json:"reply_markup,omitempty"`
 	Status       SendStatus       `json:"status"`
 	RandomID     int64            `json:"random_id,omitempty"`
 }

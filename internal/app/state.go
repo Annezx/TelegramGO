@@ -68,6 +68,18 @@ type RootState struct {
 	ShowInfoDrawer      *ui.Signal[bool]
 	ShowChatSearch      *ui.Signal[bool]
 	ChatSearchQuery     *ui.Signal[string]
+	HighlightedMsgID    *ui.Signal[int64]
+	ActiveBotInfo       *ui.Signal[*domain.BotInfo]
+	ReplyKeyboard       *ui.Signal[*domain.ReplyMarkup]
+	ShowReplyKeyboard   *ui.Signal[bool]
+	BotNotice           *ui.Signal[string]
+	BotNoticeSeq        *ui.Signal[int]
+	BotAlertOpen        *ui.Signal[bool]
+	BotAlertText        *ui.Signal[string]
+	InviteModalOpen     *ui.Signal[bool]
+	InviteInfo          *ui.Signal[*domain.ChatInviteInfo]
+	InviteLoading       *ui.Signal[bool]
+	InviteError         *ui.Signal[string]
 	LightboxOpen        *ui.Signal[bool]
 	LightboxKind        *ui.Signal[domain.MediaKind]
 	LightboxPath        *ui.Signal[string]
@@ -136,6 +148,18 @@ func NewRootState() *RootState {
 		ShowInfoDrawer:      ui.NewSignal(false),
 		ShowChatSearch:      ui.NewSignal(false),
 		ChatSearchQuery:     ui.NewSignal(""),
+		HighlightedMsgID:    ui.NewSignal(int64(0)),
+		ActiveBotInfo:       ui.NewSignal[*domain.BotInfo](nil),
+		ReplyKeyboard:       ui.NewSignal[*domain.ReplyMarkup](nil),
+		ShowReplyKeyboard:   ui.NewSignal(false),
+		BotNotice:           ui.NewSignal(""),
+		BotNoticeSeq:        ui.NewSignal(0),
+		BotAlertOpen:        ui.NewSignal(false),
+		BotAlertText:        ui.NewSignal(""),
+		InviteModalOpen:     ui.NewSignal(false),
+		InviteInfo:          ui.NewSignal[*domain.ChatInviteInfo](nil),
+		InviteLoading:       ui.NewSignal(false),
+		InviteError:         ui.NewSignal(""),
 		LightboxOpen:        ui.NewSignal(false),
 		LightboxKind:        ui.NewSignal(domain.MediaPhoto),
 		LightboxPath:        ui.NewSignal(""),

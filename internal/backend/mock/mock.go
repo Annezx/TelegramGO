@@ -194,6 +194,7 @@ func (c *Client) seedData() {
 				LastMessageAt:   now.Add(-6 * time.Hour),
 				UnreadCount:     0,
 			},
+			demoBotDialog(now),
 		}
 
 		richMsg := "🚀 Milestone 3 已上线：纯 Go SQLite FTS5、UTF-16 富文本实体（如 go test -race ）、点击链接 https://mygo.run 与 隐藏彩蛋剧透 ！"
@@ -303,6 +304,8 @@ func (c *Client) seedData() {
 		c.messages[p4.String()] = []domain.Message{
 			{ID: 401, Peer: p4, SenderName: "Alex Chen", Outgoing: true, Date: now.Add(-6 * time.Hour), Text: "TODO: 测试拖拽图片发送、编辑消息与本地 SQLite FTS5 搜索", Status: domain.StatusRead},
 		}
+		botPeer := domain.PeerKey{Type: domain.PeerUser, ID: demoBotPeerID}
+		c.messages[botPeer.String()] = demoBotMessages(now)
 
 	case "acc_personal":
 		p1 := domain.PeerKey{Type: domain.PeerUser, ID: 3001}
@@ -581,7 +584,9 @@ func (c *Client) SendMessage(_ context.Context, peer domain.PeerKey, text string
 	connected := c.connected
 	c.mu.Unlock()
 
-	if autoReply && connected && peer.Type != domain.PeerChannel {
+	if connected && peer.Type == domain.PeerUser && peer.ID == demoBotPeerID {
+		go c.emitDemoBotReply(peer, text)
+	} else if autoReply && connected && peer.Type != domain.PeerChannel {
 		go c.simulateReply(peer, msg.ID, text)
 	}
 	return &msg, nil

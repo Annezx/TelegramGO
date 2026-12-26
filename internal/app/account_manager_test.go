@@ -6,6 +6,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -426,4 +427,209 @@ func TestImageAndVideoPreviewPrefetchLightboxAndGallery(t *testing.T) {
 	waitUntil(t, disp, 2*time.Second, func() bool {
 		return mgr.State.PendingFileIsVideo.Peek() && mgr.State.PendingFileThumb.Peek() != ""
 	}, "staged video thumbnail extracted asynchronously")
+}
+
+func TestBotMenuCallbacksAndTGShortLinks(t *testing.T) {
+	reg, err := storage.OpenRegistry(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenRegistry: %v", err)
+	}
+	disp := newQueueDispatcher()
+
+	mgr, err := app.NewAccountManager(app.ManagerOptions{
+		Registry:        reg,
+		Factory:         mock.NewFactory(mock.WithSyncDelay(5*time.Millisecond), mock.WithAutoReply(false)),
+		Dispatcher:      disp,
+		DisconnectGrace: 10 * time.Millisecond,
+		SeedAccounts:    mock.SeedAccounts(),
+		MockMode:        true,
+	})
+	if err != nil {
+		t.Fatalf("NewAccountManager: %v", err)
+	}
+	defer mgr.Close()
+
+	mgr.Start()
+
+	botPeer := domain.PeerKey{Type: domain.PeerUser, ID: 2005}
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		for _, d := range mgr.State.Dialogs.Peek() {
+			if d.Peer == botPeer && d.IsBot {
+				return true
+			}
+		}
+		return false
+	}, "seeded demo bot dialog synced")
+
+	// Select demo bot and verify BotInfo (7 commands + WebView menu button) and ReplyKeyboard load.
+	mgr.SelectPeer(botPeer)
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		bi := mgr.State.ActiveBotInfo.Peek()
+		kb := mgr.State.ReplyKeyboard.Peek()
+		return bi != nil &&
+			len(bi.Commands) >= 7 &&
+			bi.MenuButton != nil &&
+			bi.MenuButton.Kind == domain.BotMenuWebView &&
+			kb != nil &&
+			len(kb.Rows) == 2 &&
+			mgr.State.ShowReplyKeyboard.Peek()
+	}, "bot info and reply keyboard loaded")
+
+	// Find message 501 with inline keyboard markup.
+	var inlineMsg domain.Message
+	for _, m := range mgr.State.Messages.Peek() {
+		if m.ID == 501 {
+			inlineMsg = m
+			break
+		}
+	}
+	if inlineMsg.ID == 0 || inlineMsg.ReplyMarkup == nil || inlineMsg.ReplyMarkup.Kind != domain.MarkupInline {
+		t.Fatalf("expected seeded bot inline keyboard message 501")
+	}
+
+	// 1. Inline callback ("status") -> BotNotice toast.
+	mgr.PressInlineButton(inlineMsg, inlineMsg.ReplyMarkup.Rows[0][0], nil, nil)
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		return strings.Contains(mgr.State.BotNotice.Peek(), "DC5 在线")
+	}, "status callback answer notice")
+
+	// 2. Inline callback ("checkin") -> bot sends new reply message.
+	mgr.PressInlineButton(inlineMsg, inlineMsg.ReplyMarkup.Rows[0][1], nil, nil)
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		for _, m := range mgr.State.Messages.Peek() {
+			if strings.Contains(m.Text, "签到成功") {
+				return true
+			}
+		}
+		return false
+	}, "checkin callback bot reply")
+
+	// 3. Inline Copy button -> copies invitation code.
+	var copied string
+	mgr.PressInlineButton(inlineMsg, inlineMsg.ReplyMarkup.Rows[1][1], nil, func(text string) {
+		copied = text
+	})
+	disp.Drain()
+	if copied != "TG-GO-2026" {
+		t.Fatalf("expected inline copy button to copy 'TG-GO-2026', got %q", copied)
+	}
+
+	// 4. Inline SwitchInline button -> prefills composer draft.
+	mgr.PressInlineButton(inlineMsg, inlineMsg.ReplyMarkup.Rows[2][1], nil, nil)
+	disp.Drain()
+	if got := mgr.State.Draft.Peek(); got != "@telegramgo_bot status " {
+		t.Fatalf("expected SwitchInline draft '@telegramgo_bot status ', got %q", got)
+	}
+
+	// 5. /hide command hides bottom reply keyboard; /keyboard brings it back; toggle collapses/expands.
+	mgr.SendBotCommand("hide")
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		return mgr.State.ReplyKeyboard.Peek() == nil && !mgr.State.ShowReplyKeyboard.Peek()
+	}, "/hide removes reply keyboard")
+
+	mgr.SendBotCommand("keyboard")
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		return mgr.State.ReplyKeyboard.Peek() != nil && mgr.State.ShowReplyKeyboard.Peek()
+	}, "/keyboard restores reply keyboard")
+
+	mgr.ToggleReplyKeyboard()
+	disp.Drain()
+	if mgr.State.ShowReplyKeyboard.Peek() {
+		t.Fatalf("expected ToggleReplyKeyboard to collapse keyboard")
+	}
+	mgr.ToggleReplyKeyboard()
+	disp.Drain()
+	if !mgr.State.ShowReplyKeyboard.Peek() {
+		t.Fatalf("expected second ToggleReplyKeyboard to re-expand keyboard")
+	}
+
+	// 6. TG short link: t.me/<channel>/<postID> jumps and highlights target message.
+	if !mgr.OpenTGLink("https://t.me/go_mtproto_news/302") {
+		t.Fatalf("expected OpenTGLink to recognize t.me channel post URL")
+	}
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		return mgr.State.ActivePeer.Peek() == (domain.PeerKey{Type: domain.PeerChannel, ID: 2003}) &&
+			mgr.State.HighlightedMsgID.Peek() == 302
+	}, "jump to @go_mtproto_news post 302")
+
+	// 7. TG short link: t.me/<bot>?start=promo42 starts bot with deep-link parameter.
+	if !mgr.OpenTGLink("https://t.me/telegramgo_bot?start=promo42") {
+		t.Fatalf("expected OpenTGLink to recognize bot start link")
+	}
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		if mgr.State.ActivePeer.Peek() != botPeer {
+			return false
+		}
+		for _, m := range mgr.State.Messages.Peek() {
+			if strings.Contains(m.Text, "promo42") {
+				return true
+			}
+		}
+		return false
+	}, "bot deep-link start parameter processed")
+
+	// 8. TG short link: tg://join?invite=TelegramGO_VIP previews and joins private group.
+	if !mgr.OpenTGLink("tg://join?invite=TelegramGO_VIP") {
+		t.Fatalf("expected OpenTGLink to recognize tg://join invite")
+	}
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		info := mgr.State.InviteInfo.Peek()
+		return mgr.State.InviteModalOpen.Peek() &&
+			!mgr.State.InviteLoading.Peek() &&
+			info != nil &&
+			info.Title == "TelegramGO 内测交流群"
+	}, "invite preview modal populated")
+
+	mgr.ConfirmJoinInvite()
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		if mgr.State.InviteModalOpen.Peek() {
+			return false
+		}
+		active := mgr.State.ActivePeer.Peek()
+		for _, d := range mgr.State.Dialogs.Peek() {
+			if d.Peer == active && d.Title == "TelegramGO 内测交流群" {
+				return true
+			}
+		}
+		return false
+	}, "confirmed invite join and opened private group")
+
+	// 9. TG short link: tg://socks pre-fills proxy settings and opens Settings modal.
+	if !mgr.OpenTGLink("tg://socks?server=127.0.0.1&port=1080&user=demo&pass=secret") {
+		t.Fatalf("expected OpenTGLink to recognize tg://socks proxy link")
+	}
+	disp.Drain()
+	if !mgr.State.ShowSettings.Peek() ||
+		mgr.State.ProxyTypeInput.Peek() != string(domain.ProxySOCKS5) ||
+		mgr.State.ProxyHostInput.Peek() != "127.0.0.1" ||
+		mgr.State.ProxyPortInput.Peek() != "1080" ||
+		mgr.State.ProxyUserInput.Peek() != "demo" ||
+		mgr.State.ProxyPassInput.Peek() != "secret" {
+		t.Fatalf("unexpected proxy prefill state: open=%v type=%q host=%q port=%q user=%q",
+			mgr.State.ShowSettings.Peek(), mgr.State.ProxyTypeInput.Peek(),
+			mgr.State.ProxyHostInput.Peek(), mgr.State.ProxyPortInput.Peek(), mgr.State.ProxyUserInput.Peek())
+	}
+
+	// 10. TG short link: t.me/share/url fills composer draft.
+	if !mgr.OpenTGLink("https://t.me/share/url?url=https://mygo.run&text=Hi") {
+		t.Fatalf("expected OpenTGLink to recognize t.me/share/url")
+	}
+	disp.Drain()
+	if got := mgr.State.Draft.Peek(); got != "https://mygo.run Hi" {
+		t.Fatalf("expected share link draft 'https://mygo.run Hi', got %q", got)
+	}
+
+	// 11. TG short link: unknown username resolves via ResolveUsername and opens dialog.
+	if !mgr.OpenTGLink("t.me/go_native_ui") {
+		t.Fatalf("expected OpenTGLink to recognize bare t.me/username")
+	}
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		active := mgr.State.ActivePeer.Peek()
+		for _, d := range mgr.State.Dialogs.Peek() {
+			if d.Peer == active && d.Username == "go_native_ui" {
+				return true
+			}
+		}
+		return false
+	}, "resolved unknown t.me/go_native_ui username")
 }

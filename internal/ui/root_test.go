@@ -3,6 +3,7 @@ package tgview_test
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -654,6 +655,210 @@ func TestDialogListAvatarsAndSelectedRowContrast(t *testing.T) {
 	}
 	if darkTitlePixels < 20 {
 		t.Fatalf("expected crisp dark title text pixels on light selected dialog row, found only %d", darkTitlePixels)
+	}
+
+	if disposed := tester.DisposedMemos(); len(disposed) > 0 {
+		t.Fatalf("found disposed memos still referenced: %v", disposed)
+	}
+}
+
+func TestBotMenusKeyboardsAndTGShortLinksUI(t *testing.T) {
+	reg, err := storage.OpenRegistry(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenRegistry: %v", err)
+	}
+
+	mgr, err := app.NewAccountManager(app.ManagerOptions{
+		Registry:        reg,
+		Factory:         mock.NewFactory(mock.WithSyncDelay(0), mock.WithAutoReply(false)),
+		DisconnectGrace: 0,
+		SeedAccounts:    mock.SeedAccounts(),
+		MockMode:        true,
+	})
+	if err != nil {
+		t.Fatalf("NewAccountManager: %v", err)
+	}
+	defer mgr.Close()
+
+	tester := ui.NewTester(tgview.RootView(mgr), 1120, 720)
+	defer tester.Close()
+
+	mgr.Start()
+
+	// Wait until the demo bot dialog appears in the sidebar.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tester.Frame()
+		if tester.HasText("TelegramGO 助手 Bot") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !tester.HasText("TelegramGO 助手 Bot") {
+		t.Fatalf("expected seeded bot dialog 'TelegramGO 助手 Bot' in sidebar")
+	}
+
+	// Open the demo bot conversation.
+	if err := tester.Click("TelegramGO 助手 Bot"); err != nil {
+		t.Fatalf("click demo bot dialog: %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tester.Frame()
+		_, hasMenu := tester.Find("机器人菜单")
+		_, hasKB := tester.Find("机器人回复键盘")
+		_, hasInline := tester.Find("内联按钮 📊 查询节点状态")
+		if hasMenu && hasKB && hasInline {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, ok := tester.Find("机器人菜单"); !ok {
+		t.Fatalf("expected bot menu button '机器人菜单'")
+	}
+	if _, ok := tester.Find("机器人回复键盘"); !ok {
+		t.Fatalf("expected bottom bot reply keyboard panel '机器人回复键盘'")
+	}
+	if _, ok := tester.Find("内联按钮 📊 查询节点状态"); !ok {
+		t.Fatalf("expected inline keyboard button '内联按钮 📊 查询节点状态'")
+	}
+
+	// Verify bottom account bar and right composer bar stay strictly bottom-aligned even with bot reply keyboard open.
+	barRect, ok := tester.Find("账号切换栏")
+	if !ok {
+		t.Fatalf("expected bottom account bar")
+	}
+	composerRect, ok := tester.Find("消息输入栏")
+	if !ok {
+		t.Fatalf("expected composer bar")
+	}
+	if barRect.Y != composerRect.Y || barRect.H != composerRect.H {
+		t.Fatalf("expected aligned bottom bars with bot reply keyboard open: left=%+v right=%+v", barRect, composerRect)
+	}
+
+	// 1. Click inline callback button and verify callback notice arrives.
+	if err := tester.Click("内联按钮 📊 查询节点状态"); err != nil {
+		t.Fatalf("click inline status callback button: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tester.Frame()
+		if strings.Contains(mgr.State.BotNotice.Peek(), "DC5 在线") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !strings.Contains(mgr.State.BotNotice.Peek(), "DC5 在线") {
+		t.Fatalf("expected callback notice containing 'DC5 在线', got %q", mgr.State.BotNotice.Peek())
+	}
+
+	// 2. Collapse & re-expand bottom reply keyboard via composer pill keyboard toggle button.
+	if err := tester.Click("切换回复键盘"); err != nil {
+		t.Fatalf("click reply keyboard toggle to collapse: %v", err)
+	}
+	tester.Frame()
+	if _, stillOpen := tester.Find("机器人回复键盘"); stillOpen {
+		t.Fatalf("expected reply keyboard panel to collapse after clicking toggle")
+	}
+	if err := tester.Click("切换回复键盘"); err != nil {
+		t.Fatalf("click reply keyboard toggle to re-expand: %v", err)
+	}
+	tester.Frame()
+	if _, ok := tester.Find("机器人回复键盘"); !ok {
+		t.Fatalf("expected reply keyboard panel to re-expand after clicking toggle again")
+	}
+
+	// 3. Open upward bot command menu popover and execute /status.
+	if err := tester.Click("机器人菜单"); err != nil {
+		t.Fatalf("click bot menu button: %v", err)
+	}
+	tester.Frame()
+	if !tester.HasText("机器人指令菜单") {
+		t.Fatalf("expected upward bot command menu popover")
+	}
+	if _, ok := tester.Find("机器人网页应用 打开控制面板"); !ok {
+		t.Fatalf("expected bot Mini App webview entry inside command popover")
+	}
+	if err := tester.Click("机器人命令 /status"); err != nil {
+		t.Fatalf("click /status inside bot menu popover: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tester.Frame()
+		if tester.HasText("活跃账号直连正常") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !tester.HasText("活跃账号直连正常") {
+		t.Fatalf("expected bot reply to /status command")
+	}
+
+	// 4. Test inline slash-command autocomplete bar (/li -> /links) and click auto-linkified t.me post link in message bubble.
+	mgr.State.Draft.Set("/li")
+	tester.Frame()
+	if _, ok := tester.Find("补全命令 /links"); !ok {
+		t.Fatalf("expected slash autocomplete item '补全命令 /links'")
+	}
+	if err := tester.Click("补全命令 /links"); err != nil {
+		t.Fatalf("click slash autocomplete /links: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tester.Frame()
+		if _, ok := tester.Find("打开短链 https://t.me/go_mtproto_news/302"); ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := tester.Click("打开短链 https://t.me/go_mtproto_news/302"); err != nil {
+		t.Fatalf("click in-message t.me short link: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tester.Frame()
+		if mgr.State.HighlightedMsgID.Peek() == 302 && tester.HasText("pure-Go SQLite FTS5 + gotd/td 离线缓存实战指南") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if mgr.State.HighlightedMsgID.Peek() != 302 {
+		t.Fatalf("expected highlighted message ID 302 after clicking t.me post link, got %d", mgr.State.HighlightedMsgID.Peek())
+	}
+
+	// 5. Enter tg://join?invite=TelegramGO_VIP in sidebar search box -> click quick-open banner -> join via invite modal.
+	mgr.State.SearchQuery.Set("tg://join?invite=TelegramGO_VIP")
+	tester.Frame()
+	if _, ok := tester.Find("打开 Telegram 短链"); !ok {
+		t.Fatalf("expected sidebar TG short-link quick-open button '打开 Telegram 短链'")
+	}
+	if err := tester.Click("打开 Telegram 短链"); err != nil {
+		t.Fatalf("click sidebar TG short-link quick-open button: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tester.Frame()
+		if tester.HasText("私密会话邀请") && tester.HasText("TelegramGO 内测交流群") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !tester.HasText("TelegramGO 内测交流群") {
+		t.Fatalf("expected invite preview modal displaying 'TelegramGO 内测交流群'")
+	}
+	if err := tester.Click("确认加入邀请会话"); err != nil {
+		t.Fatalf("click confirm join invite button: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tester.Frame()
+		if !tester.HasText("私密会话邀请") && tester.HasText("欢迎通过私密邀请短链加入本群！") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !tester.HasText("欢迎通过私密邀请短链加入本群！") {
+		t.Fatalf("expected joined private group welcome message after confirming invite")
 	}
 
 	if disposed := tester.DisposedMemos(); len(disposed) > 0 {

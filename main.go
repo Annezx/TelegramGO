@@ -74,11 +74,32 @@ func main() {
 	defer mgr.Close()
 
 	mygo.App.SetName("TelegramGO")
+	// Single-instance lock ensures tg:// links opened from the browser or OS shell forward to the running window.
+	if !mygo.App.RequestSingleInstanceLock() {
+		return
+	}
+
 	if mgr.State.DarkMode.Peek() {
 		mygo.Theme.SetSource(mygo.ThemeDark)
 	} else {
 		mygo.Theme.SetSource(mygo.ThemeSystem)
 	}
+
+	handleIncomingLink := func(raw string) {
+		if mgr.OpenTGLink(raw) {
+			mygo.App.Focus()
+		}
+	}
+	mygo.App.OnOpenURL(handleIncomingLink)
+	mygo.App.OnSecondInstance(func(args []string, _ string) {
+		for _, arg := range args {
+			if domain.IsTGLink(arg) {
+				handleIncomingLink(arg)
+				return
+			}
+		}
+		mygo.App.Focus()
+	})
 
 	mygo.App.WhenReady(func() {
 		win := mygo.NewWindow(mygo.WindowOptions{
@@ -108,6 +129,14 @@ func main() {
 		})
 
 		mgr.Start()
+
+		// Handle any tg:// or t.me/ link passed directly on command-line launch.
+		for _, arg := range flag.Args() {
+			if domain.IsTGLink(arg) {
+				mgr.OpenTGLink(arg)
+				break
+			}
+		}
 	})
 
 	if err := mygo.App.Run(); err != nil {

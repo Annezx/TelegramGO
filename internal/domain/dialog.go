@@ -57,6 +57,7 @@ type Dialog struct {
 	AvatarDCID        int       `json:"avatar_dc_id,omitempty"`
 	AvatarFileKey     string    `json:"avatar_file_key,omitempty"`
 	AvatarLocalPath   string    `json:"avatar_local_path,omitempty"`
+	IsBot             bool      `json:"is_bot,omitempty"`
 	IsVerified        bool      `json:"is_verified,omitempty"`
 	IsMuted           bool      `json:"is_muted,omitempty"`
 	IsPinned          bool      `json:"is_pinned,omitempty"`

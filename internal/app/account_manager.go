@@ -55,6 +55,7 @@ type AccountManager struct {
 	windowCtrl     WindowController
 	bitmaps        *storage.BitmapCache
 	avatarInFlight map[string]bool
+	pendingTGLink  string
 	nextLocalID    atomic.Int64
 	rootCtx        context.Context
 	rootCancel     context.CancelFunc
@@ -348,6 +349,12 @@ func (m *AccountManager) SwitchAccount(targetID domain.AccountID) {
 		m.State.PendingFileThumb.Set("")
 		m.State.LightboxOpen.Set(false)
 		m.State.LightboxMsgKey.Set(0)
+		m.State.HighlightedMsgID.Set(0)
+		m.State.ActiveBotInfo.Set(nil)
+		m.State.ReplyKeyboard.Set(nil)
+		m.State.ShowReplyKeyboard.Set(false)
+		m.State.InviteModalOpen.Set(false)
+		m.State.BotAlertOpen.Set(false)
 		m.State.SearchQuery.Set("")
 		m.State.ShowChatSearch.Set(false)
 		m.State.ChatSearchQuery.Set("")
@@ -359,6 +366,7 @@ func (m *AccountManager) SwitchAccount(targetID domain.AccountID) {
 		m.connectRuntime(targetID)
 	} else if !lastPeer.IsZero() {
 		m.loadHistoryAsync(targetID, lastPeer)
+		m.loadBotInfoAsync(targetID, lastPeer)
 	}
 }
 
@@ -506,6 +514,11 @@ func (m *AccountManager) handleBackendEvent(ev domain.Event) {
 			selectedPeer = dialogs[0].Peer
 			_ = rt.Cache.SaveLastPeer(selectedPeer)
 		}
+		pendingLink := ""
+		if isActive && m.pendingTGLink != "" {
+			pendingLink = m.pendingTGLink
+			m.pendingTGLink = ""
+		}
 		m.mu.Unlock()
 
 		m.refreshAccountListAsync()
@@ -517,8 +530,11 @@ func (m *AccountManager) handleBackendEvent(ev domain.Event) {
 				}
 			})
 			m.autoPrefetchDialogAvatars(ev.AccountID, dialogs)
-			if !selectedPeer.IsZero() {
+			if pendingLink != "" {
+				m.OpenTGLink(pendingLink)
+			} else if !selectedPeer.IsZero() {
 				m.loadHistoryAsync(ev.AccountID, selectedPeer)
+				m.loadBotInfoAsync(ev.AccountID, selectedPeer)
 			}
 		}
 
@@ -568,6 +584,9 @@ func (m *AccountManager) handleBackendEvent(ev domain.Event) {
 					m.State.Messages.Set(msgs)
 				}
 			})
+			if msg.ReplyMarkup != nil {
+				m.syncReplyKeyboard(msg.Peer, msgs)
+			}
 			if msg.Media != nil {
 				m.autoPrefetchMedia(ev.AccountID, msg.Peer, []domain.Message{msg})
 			}
@@ -736,12 +755,17 @@ func (m *AccountManager) SelectPeer(peer domain.PeerKey) {
 	b := rt.Backend
 	m.mu.Unlock()
 
+	kb := latestReplyKeyboard(cachedMsgs)
 	m.post(func() {
 		m.State.ActivePeer.Set(peer)
 		m.State.Messages.Set(cachedMsgs)
 		m.State.Draft.Set(draft)
 		m.State.ReplyToID.Set(0)
 		m.State.ReplyPreview.Set("")
+		m.State.HighlightedMsgID.Set(0)
+		m.State.ActiveBotInfo.Set(nil)
+		m.State.ReplyKeyboard.Set(kb)
+		m.State.ShowReplyKeyboard.Set(kb != nil)
 		m.State.ShowChatSearch.Set(false)
 		m.State.ChatSearchQuery.Set("")
 		if changed {
@@ -759,6 +783,7 @@ func (m *AccountManager) SelectPeer(peer domain.PeerKey) {
 		}
 	}
 	m.loadHistoryAsync(id, peer)
+	m.loadBotInfoAsync(id, peer)
 }
 
 func (m *AccountManager) loadHistoryAsync(id domain.AccountID, peer domain.PeerKey) {
@@ -801,6 +826,31 @@ func (m *AccountManager) loadHistoryAsync(id domain.AccountID, peer domain.PeerK
 				}
 			}
 		}
+		// Preserve in-flight optimistic messages or newer live messages that arrived while LoadHistory ran.
+		var maxFetchedID int64
+		fetchedIDs := make(map[int64]bool, len(msgs))
+		fetchedRandom := make(map[int64]bool, len(msgs))
+		for _, m := range msgs {
+			if m.ID > 0 {
+				fetchedIDs[m.ID] = true
+				if m.ID > maxFetchedID {
+					maxFetchedID = m.ID
+				}
+			}
+			if m.RandomID != 0 {
+				fetchedRandom[m.RandomID] = true
+			}
+		}
+		for _, ex := range rt.Cache.Messages(peer) {
+			if ex.ID < 0 {
+				if ex.RandomID != 0 && fetchedRandom[ex.RandomID] {
+					continue
+				}
+				msgs = append(msgs, ex)
+			} else if ex.ID > maxFetchedID && !fetchedIDs[ex.ID] {
+				msgs = append(msgs, ex)
+			}
+		}
 		_ = rt.Cache.SaveMessages(peer, msgs)
 		stillActive := m.activeID == id
 		m.mu.Unlock()
@@ -811,6 +861,7 @@ func (m *AccountManager) loadHistoryAsync(id domain.AccountID, peer domain.PeerK
 					m.State.Messages.Set(msgs)
 				}
 			})
+			m.syncReplyKeyboard(peer, msgs)
 			m.autoPrefetchMedia(id, peer, msgs)
 		}
 	})

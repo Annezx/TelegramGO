@@ -77,7 +77,7 @@ func dialogSidebar(mgr *app.AccountManager) {
 			})
 		})
 
-		// Search box & folder segmented tabs.
+		// Search box, TG short-link quick-open banner, & folder segmented tabs.
 		ui.Column().Style(s.Of(
 			s.Width(s.Fill),
 			s.Padding(10, 12),
@@ -86,9 +86,53 @@ func dialogSidebar(mgr *app.AccountManager) {
 			s.BorderWidth(s.Pad(0, 0, 1, 0)),
 		)).Children(func() {
 			ui.SearchField(mgr.State.SearchQuery).
-				Placeholder("搜索会话、用户名或消息…").
+				Placeholder("搜索会话、@用户名 或 t.me / tg:// 短链…").
+				OnSubmit(func() {
+					q := strings.TrimSpace(mgr.State.SearchQuery.Peek())
+					if q != "" && mgr.OpenTGLink(q) {
+						mgr.State.SearchQuery.Set("")
+					}
+				}).
 				Label("搜索会话").
 				Style(s.Width(s.Fill))
+
+			isQueryTGLink := ui.NewMemo(func() bool {
+				return domain.IsTGLink(mgr.State.SearchQuery.Get())
+			})
+			ui.Show(isQueryTGLink, func() {
+				ui.ButtonBase().
+					Label("打开 Telegram 短链").
+					Tooltip("在 TelegramGO 中直接解析并打开该短链").
+					Style(s.Of(
+						s.Width(s.Fill),
+						s.Padding(7, 10),
+						s.Radius(8),
+						s.Background(colorInfoBannerBg),
+						s.TextColor(colorBrand),
+						s.Align(s.Center),
+						s.Gap(8),
+						s.Hover(s.Background(colorRowSelected)),
+					)).
+					OnClick(func() {
+						q := strings.TrimSpace(mgr.State.SearchQuery.Peek())
+						if q != "" && mgr.OpenTGLink(q) {
+							mgr.State.SearchQuery.Set("")
+						}
+					}).
+					Children(func() {
+						ui.Icon(svgLinkChain).Style(s.Of(s.Size(15, 15), s.NoShrink(true)))
+						ui.Text(func() string {
+							return "打开短链：" + strings.TrimSpace(mgr.State.SearchQuery.Get())
+						}).Style(s.Of(
+							s.Grow(1),
+							s.MinWidth(0),
+							s.FontSize(12),
+							s.FontWeight(s.Semibold),
+							s.SingleLine(true),
+							s.Ellipsis("…"),
+						))
+					})
+			})
 
 			ui.Segmented(mgr.State.FolderIndex, "全部", "私聊", "群组", "频道", "未读").
 				Style(s.Width(s.Fill))
@@ -162,6 +206,17 @@ func dialogRow(mgr *app.AccountManager, d domain.Dialog, r ui.ListRow) {
 							return s.TextColor(colorBubbleText)
 						}),
 					))
+					if d.IsBot {
+						ui.Text("BOT").Style(s.Of(
+							s.NoShrink(true),
+							s.FontSize(9),
+							s.FontWeight(s.Bold),
+							s.Padding(1, 4),
+							s.Radius(4),
+							s.Background(colorInlinePrimaryBg),
+							s.TextColor(colorInlinePrimaryTxt),
+						))
+					}
 					ui.Text(formatShortTime(d.LastMessageAt)).Style(s.Of(
 						s.NoShrink(true),
 						s.FontSize(11),

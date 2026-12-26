@@ -705,8 +705,17 @@ func (m *AccountManager) updateDialogAvatarPath(id domain.AccountID, peer domain
 
 	if changed && stillActive {
 		m.post(func() {
-			if m.State.ActiveAccountID.Peek() == id {
-				m.State.Dialogs.Set(dialogs)
+			if m.State.ActiveAccountID.Peek() != id {
+				return
+			}
+			m.mu.Lock()
+			var latest []domain.Dialog
+			if rt, ok := m.runtimes[id]; ok && m.activeID == id && rt.Cache != nil {
+				latest = rt.Cache.Dialogs()
+			}
+			m.mu.Unlock()
+			if latest != nil {
+				m.State.Dialogs.Set(latest)
 			}
 		})
 	}
@@ -746,7 +755,15 @@ func (m *AccountManager) updateMessageThumbPath(id domain.AccountID, peer domain
 	if changed && stillActive {
 		m.post(func() {
 			if m.State.ActivePeer.Peek() == peer {
-				m.State.Messages.Set(msgs)
+				m.mu.Lock()
+				var latest []domain.Message
+				if rt, ok := m.runtimes[id]; ok && m.activeID == id && rt.Cache != nil {
+					latest = rt.Cache.Messages(peer)
+				}
+				m.mu.Unlock()
+				if latest != nil {
+					m.State.Messages.Set(latest)
+				}
 			}
 			if m.State.LightboxOpen.Peek() && m.State.LightboxMsgKey.Peek() == stableKey && m.State.LightboxThumbPath.Peek() == "" {
 				m.State.LightboxThumbPath.Set(thumbPath)
@@ -788,7 +805,15 @@ func (m *AccountManager) updateMessageMediaProgress(id domain.AccountID, peer do
 	if changed && stillActive {
 		m.post(func() {
 			if m.State.ActivePeer.Peek() == peer {
-				m.State.Messages.Set(msgs)
+				m.mu.Lock()
+				var latest []domain.Message
+				if rt, ok := m.runtimes[id]; ok && m.activeID == id && rt.Cache != nil {
+					latest = rt.Cache.Messages(peer)
+				}
+				m.mu.Unlock()
+				if latest != nil {
+					m.State.Messages.Set(latest)
+				}
 			}
 			if m.State.LightboxOpen.Peek() && m.State.LightboxMsgKey.Peek() == stableKey {
 				m.State.LightboxDownloading.Set(downloading)

@@ -128,6 +128,12 @@ func chatPane(mgr *app.AccountManager) {
 							case domain.PeerChat:
 								return fmt.Sprintf("群组 · %d 位成员", d.MemberCount)
 							default:
+								if d.IsBot {
+									if d.Username != "" {
+										return "机器人 · @" + d.Username
+									}
+									return "机器人"
+								}
 								if d.IsOnline {
 									return "在线"
 								}
@@ -266,6 +272,9 @@ func chatPane(mgr *app.AccountManager) {
 					))
 				})
 			})
+
+			// Non-blocking bot callback / TG short-link notice banner at top of chat pane.
+			botNoticeBanner(mgr)
 
 			// Chat body + optional right info drawer underneath the top header.
 			ui.Row().Style(s.Of(s.Width(s.Fill), s.Grow(1), s.MinHeight(0))).Children(func() {
@@ -440,8 +449,14 @@ func chatPane(mgr *app.AccountManager) {
 							})
 						})
 
+						// Inline slash-command autocomplete bar when typing "/...".
+						slashCommandSuggestionsBar(mgr)
+
+						// Collapsible custom ReplyKeyboardMarkup panel above the 62-DIP composer bar.
+						botReplyKeyboardPanel(mgr)
+
 						// Composer bar (aligned 62 DIP height with left bottom account bar):
-						// [Circular Paperclip]  ( [Borderless TextInput]  [Smiley Emoji] )  [Circular Mic / Send]
+						// [Circular Paperclip] [Bot Menu?] ( [Borderless TextInput] [BotKB?] [Smiley Emoji] ) [Circular Mic / Send]
 						ui.Row().Style(styleComposerBar).Label("消息输入栏").Children(func() {
 							c := ui.Current()
 							emojiOpen := ui.NewSignal(false)
@@ -460,7 +475,10 @@ func chatPane(mgr *app.AccountManager) {
 									ui.Icon(svgPaperclip).Style(s.Size(20, 20))
 								})
 
-							// Center rounded capsule input box containing borderless TextInput + inline Emoji button.
+							// Optional Telegram Bot command menu button & upward command popover.
+							botMenuButtonAndPopover(mgr)
+
+							// Center rounded capsule input box containing borderless TextInput + optional ReplyKB toggle + inline Emoji button.
 							ui.Row().Style(styleComposerPill).Label("胶囊消息框").Children(func() {
 								inputEl = ui.TextInputBase(mgr.State.Draft).
 									Placeholder(func() string {
@@ -469,6 +487,9 @@ func chatPane(mgr *app.AccountManager) {
 										}
 										if mgr.State.PendingFilePath.Get() != "" {
 											return "添加图片/文件说明..."
+										}
+										if kb := mgr.State.ReplyKeyboard.Get(); kb != nil && kb.Placeholder != "" {
+											return kb.Placeholder
 										}
 										return "输入消息..."
 									}).
@@ -489,6 +510,49 @@ func chatPane(mgr *app.AccountManager) {
 										s.PlaceholderColor(colorComposerPlaceholder),
 										s.CaretColor(colorBrand),
 									))
+
+								hasReplyKB := ui.NewMemo(func() bool {
+									kb := mgr.State.ReplyKeyboard.Get()
+									return kb != nil && len(kb.Rows) > 0
+								})
+								ui.Show(hasReplyKB, func() {
+									ui.ButtonBase().
+										Label("切换回复键盘").
+										Tooltip(func() string {
+											if mgr.State.ShowReplyKeyboard.Get() {
+												return "收起机器人快捷键盘"
+											}
+											return "展开机器人快捷键盘"
+										}).
+										Style(s.Of(
+											s.Size(32, 32),
+											s.NoShrink(true),
+											s.Radius(16),
+											s.Align(s.Center),
+											s.Justify(s.Center),
+											s.Dynamic(func() s.Attr {
+												if mgr.State.ShowReplyKeyboard.Get() {
+													return s.Of(
+														s.Background(colorHeaderBtnActive),
+														s.TextColor(colorBrand),
+													)
+												}
+												return s.Of(
+													s.TextColor(colorComposerPlaceholder),
+													s.Hover(s.Of(
+														s.Background(colorComposerPillHover),
+														s.TextColor(colorComposerIcon),
+													)),
+												)
+											}),
+										)).
+										OnClick(func() {
+											mgr.ToggleReplyKeyboard()
+										}).
+										Children(func() {
+											ui.Icon(svgBotKeyboard).Style(s.Size(20, 20))
+										})
+								})
 
 								ui.ButtonBase().
 									Ref(&emojiAnchor).
@@ -613,10 +677,19 @@ func chatPane(mgr *app.AccountManager) {
 func messageBubbleRow(mgr *app.AccountManager, m domain.Message) {
 	c := ui.Current()
 	justify := s.Start
+	colAlign := s.Start
 	bubbleBg := colorBubbleIn
 	if m.Outgoing {
 		justify = s.End
+		colAlign = s.End
 		bubbleBg = colorBubbleOut
+	}
+	hasInline := m.ReplyMarkup != nil && m.ReplyMarkup.Kind == domain.MarkupInline && len(m.ReplyMarkup.Rows) > 0
+	wrapperAttrs := []s.Attr{s.MaxWidth(540)}
+	if hasInline {
+		wrapperAttrs = append(wrapperAttrs, s.MinWidth(280), s.Align(s.Stretch))
+	} else {
+		wrapperAttrs = append(wrapperAttrs, s.Align(colAlign))
 	}
 
 	ui.Row().Style(s.Of(
@@ -624,97 +697,107 @@ func messageBubbleRow(mgr *app.AccountManager, m domain.Message) {
 		s.Justify(justify),
 		s.PaddingY(4),
 	)).Children(func() {
-		ui.Column().
-			Style(s.Of(
-				s.MaxWidth(540),
-				s.Background(bubbleBg),
-				s.Radius(14),
-				s.Padding(8, 12),
-				s.Gap(6),
-			)).
-			ContextMenu(func(menu *ui.Menu) {
-				menu.Item("回复").OnClick(func() {
-					mgr.SetReply(m)
-				})
-				if m.Outgoing && m.ID > 0 {
-					menu.Item("编辑消息").OnClick(func() {
-						mgr.StartEdit(m)
+		ui.Column().Style(s.Of(wrapperAttrs...)).Children(func() {
+			ui.Column().
+				Style(s.Of(
+					s.MaxWidth(540),
+					s.Background(bubbleBg),
+					s.Radius(14),
+					s.Padding(8, 12),
+					s.Gap(6),
+					s.Dynamic(func() s.Attr {
+						if m.ID > 0 && mgr.State.HighlightedMsgID.Get() == m.ID {
+							return s.Of(s.BorderColor(colorHighlightRing), s.BorderWidth(2))
+						}
+						return s.Of()
+					}),
+				)).
+				ContextMenu(func(menu *ui.Menu) {
+					menu.Item("回复").OnClick(func() {
+						mgr.SetReply(m)
 					})
-				}
-				if m.Text != "" {
-					menu.Item("复制文本").OnClick(func() {
-						c.WriteClipboard(m.Text)
-						c.Toast("已复制消息")
-					})
-				}
-				if m.Media != nil && m.Media.IsPreviewableImage() {
-					menu.Item("预览图片").OnClick(func() {
-						mgr.OpenMediaLightbox(m)
-					})
-				}
-				if m.Media != nil && m.Media.IsPreviewableVideo() {
-					menu.Item("播放视频预览").OnClick(func() {
-						mgr.OpenMediaLightbox(m)
-					})
-				}
-				if m.Media != nil && m.Media.LocalPath == "" {
-					menu.Item("下载媒体").OnClick(func() {
-						mgr.DownloadMessageMedia(m)
-					})
-				}
-				menu.Separator()
-				menu.Item("删除消息").Danger().OnClick(func() {
-					mgr.DeleteMessage(m)
-				})
-			}).
-			Children(func() {
-				if !m.Outgoing && m.SenderName != "" {
-					ui.Text(m.SenderName).Style(s.Of(
-						s.FontSize(12),
-						s.FontWeight(s.Semibold),
-						s.TextColor(colorBrand),
-					))
-				}
-				if m.ReplyPreview != "" {
-					ui.Row().Style(s.Of(
-						s.Padding(4, 8),
-						s.Radius(6),
-						s.Background(s.Palette.SurfaceHover),
-						s.Gap(6),
-					)).Children(func() {
-						ui.Box().Style(s.Of(s.Width(2), s.Height(16), s.Background(colorBrand)))
-						ui.Text(m.ReplyPreview).Style(s.Of(
-							s.FontSize(11),
-							s.TextColor(colorBubbleMuted),
-							s.SingleLine(true),
-							s.Ellipsis("…"),
-						))
-					})
-				}
-
-				mediaBubbleContent(mgr, m)
-				richMessageBody(m.Text, m.Entities)
-
-				ui.Row().Style(s.Of(s.Justify(s.End), s.Align(s.Center), s.Gap(4))).Children(func() {
-					if m.Edited() {
-						ui.Text("已编辑").Style(s.Of(
-							s.FontSize(10),
-							s.Italic(true),
-							s.TextColor(colorBubbleMuted),
-						))
+					if m.Outgoing && m.ID > 0 {
+						menu.Item("编辑消息").OnClick(func() {
+							mgr.StartEdit(m)
+						})
 					}
-					ui.Text(m.Date.Format("15:04")).Style(s.Of(
-						s.FontSize(10),
-						s.TextColor(colorBubbleMuted),
-					))
-					if m.Outgoing {
-						ui.Text(statusGlyph(m.Status)).Style(s.Of(
-							s.FontSize(10),
+					if m.Text != "" {
+						menu.Item("复制文本").OnClick(func() {
+							c.WriteClipboard(m.Text)
+							c.Toast("已复制消息")
+						})
+					}
+					if m.Media != nil && m.Media.IsPreviewableImage() {
+						menu.Item("预览图片").OnClick(func() {
+							mgr.OpenMediaLightbox(m)
+						})
+					}
+					if m.Media != nil && m.Media.IsPreviewableVideo() {
+						menu.Item("播放视频预览").OnClick(func() {
+							mgr.OpenMediaLightbox(m)
+						})
+					}
+					if m.Media != nil && m.Media.LocalPath == "" {
+						menu.Item("下载媒体").OnClick(func() {
+							mgr.DownloadMessageMedia(m)
+						})
+					}
+					menu.Separator()
+					menu.Item("删除消息").Danger().OnClick(func() {
+						mgr.DeleteMessage(m)
+					})
+				}).
+				Children(func() {
+					if !m.Outgoing && m.SenderName != "" {
+						ui.Text(m.SenderName).Style(s.Of(
+							s.FontSize(12),
+							s.FontWeight(s.Semibold),
 							s.TextColor(colorBrand),
 						))
 					}
+					if m.ReplyPreview != "" {
+						ui.Row().Style(s.Of(
+							s.Padding(4, 8),
+							s.Radius(6),
+							s.Background(s.Palette.SurfaceHover),
+							s.Gap(6),
+						)).Children(func() {
+							ui.Box().Style(s.Of(s.Width(2), s.Height(16), s.Background(colorBrand)))
+							ui.Text(m.ReplyPreview).Style(s.Of(
+								s.FontSize(11),
+								s.TextColor(colorBubbleMuted),
+								s.SingleLine(true),
+								s.Ellipsis("…"),
+							))
+						})
+					}
+
+					mediaBubbleContent(mgr, m)
+					richMessageBody(mgr, m.Text, m.Entities)
+
+					ui.Row().Style(s.Of(s.Justify(s.End), s.Align(s.Center), s.Gap(4))).Children(func() {
+						if m.Edited() {
+							ui.Text("已编辑").Style(s.Of(
+								s.FontSize(10),
+								s.Italic(true),
+								s.TextColor(colorBubbleMuted),
+							))
+						}
+						ui.Text(m.Date.Format("15:04")).Style(s.Of(
+							s.FontSize(10),
+							s.TextColor(colorBubbleMuted),
+						))
+						if m.Outgoing {
+							ui.Text(statusGlyph(m.Status)).Style(s.Of(
+								s.FontSize(10),
+								s.TextColor(colorBrand),
+							))
+						}
+					})
 				})
-			})
+
+			inlineKeyboardMarkup(mgr, m)
+		})
 	})
 }
 

@@ -59,6 +59,24 @@ type Backend interface {
 	// DownloadPeerAvatar downloads a peer's profile photo (small square JPEG/PNG) to destPath.
 	DownloadPeerAvatar(ctx context.Context, peer domain.PeerKey, photoID int64, dcID int, destPath string) (string, error)
 
+	// LoadBotInfo fetches bot slash commands and menu button info for a bot user or group/channel with bots.
+	LoadBotInfo(ctx context.Context, peer domain.PeerKey) (*domain.BotInfo, error)
+
+	// PressInlineCallback invokes messages.getBotCallbackAnswer for an inline keyboard callback button.
+	PressInlineCallback(ctx context.Context, peer domain.PeerKey, msgID int64, data []byte) (*domain.BotCallbackResult, error)
+
+	// StartBot launches a bot conversation with an optional deep-link start parameter.
+	StartBot(ctx context.Context, botPeer domain.PeerKey, startParam string) error
+
+	// ResolveUsername resolves a public @username or t.me/<username> into a Dialog.
+	ResolveUsername(ctx context.Context, username string) (*domain.Dialog, error)
+
+	// CheckChatInvite inspects a private chat/channel invite link hash (t.me/+hash or tg://join).
+	CheckChatInvite(ctx context.Context, hash string) (*domain.ChatInviteInfo, error)
+
+	// ImportChatInvite joins a private chat/channel using its invite hash and returns the joined Dialog.
+	ImportChatInvite(ctx context.Context, hash string) (*domain.Dialog, error)
+
 	// MarkRead marks messages up to maxID as read in the given peer.
 	MarkRead(ctx context.Context, peer domain.PeerKey, maxID int64) error
 }

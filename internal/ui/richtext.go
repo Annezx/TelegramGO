@@ -6,6 +6,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/Annezx/TelegramGO/internal/app"
 	"github.com/Annezx/TelegramGO/internal/domain"
 )
 
@@ -16,19 +17,19 @@ var (
 	colorSpoilerMask = s.LightDark(s.Hex("#CBD5E1"), s.Hex("#334155"))
 )
 
-// richMessageBody renders Telegram UTF-16 message entities using MyGo RichText, Links,
-// inline code chips, clickable spoiler reveals, quotes, and copyable code blocks.
-func richMessageBody(text string, entities []domain.TextEntity) {
+// richMessageBody renders Telegram UTF-16 message entities using MyGo RichText, clickable bot commands,
+// in-app tg:// & t.me/ short links, external links, inline code chips, spoilers, quotes, and code blocks.
+func richMessageBody(mgr *app.AccountManager, text string, entities []domain.TextEntity) {
 	if text == "" {
 		return
 	}
-	if len(entities) == 0 {
+
+	segs := domain.ParseRichText(text, entities)
+	if len(segs) == 0 {
 		ui.Text(text).Style(s.Of(s.FontSize(14), s.TextColor(colorBubbleText)))
 		return
 	}
-
-	segs := domain.ParseRichSegments(text, entities)
-	if len(segs) == 0 {
+	if len(segs) == 1 && segs[0].Type == domain.EntityPlain && !segs[0].Bold && !segs[0].Italic && !segs[0].Strike && !segs[0].Code && !segs[0].Spoiler {
 		ui.Text(text).Style(s.Of(s.FontSize(14), s.TextColor(colorBubbleText)))
 		return
 	}
@@ -43,7 +44,7 @@ func richMessageBody(text string, entities []domain.TextEntity) {
 		inlineBuf = inlineBuf[:0]
 		ui.RichText(func() {
 			for _, seg := range runs {
-				renderInlineSegment(seg)
+				renderInlineSegment(mgr, seg)
 			}
 		}).Style(s.Of(s.FontSize(14), s.TextColor(colorBubbleText)))
 	}
@@ -63,9 +64,35 @@ func richMessageBody(text string, entities []domain.TextEntity) {
 	flushInline()
 }
 
-func renderInlineSegment(seg domain.TextSegment) {
+func renderInlineSegment(mgr *app.AccountManager, seg domain.TextSegment) {
 	switch {
+	case seg.Type == domain.EntityBotCommand:
+		cmd := seg.Text
+		ui.Text(seg.Text).
+			Label("消息命令 " + seg.Text).
+			Tooltip("点击发送机器人指令 " + seg.Text).
+			Style(s.Of(s.TextColor(colorBrand), s.Cursor(s.CursorPointer))).
+			OnClick(func() {
+				if mgr != nil {
+					mgr.SendBotCommand(cmd)
+				}
+			})
+
 	case seg.Type == domain.EntityURL || seg.Type == domain.EntityMention:
+		target := seg.URL
+		if target == "" {
+			target = seg.Text
+		}
+		if mgr != nil && domain.IsTGLink(target) {
+			ui.Text(seg.Text).
+				Label("打开短链 " + seg.Text).
+				Tooltip("在 TelegramGO 中打开：" + target).
+				Style(s.Of(s.TextColor(colorBrand), s.Underline(true), s.Cursor(s.CursorPointer))).
+				OnClick(func() {
+					mgr.OpenTGLink(target)
+				})
+			return
+		}
 		if seg.URL != "" {
 			ui.Link(seg.Text, seg.URL).Style(s.TextColor(colorBrand))
 			return
