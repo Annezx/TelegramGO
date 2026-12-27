@@ -3,6 +3,7 @@ module github.com/Annezx/TelegramGO
 go 1.27.3
 
 require (
+	github.com/cenkalti/backoff/v4 v4.3.0
 	github.com/egoist/mygo v1.0.0-beta.15
 	github.com/gen2brain/vpx v0.4.1
 	github.com/gotd/td v0.180.0
@@ -17,7 +18,6 @@ require (
 require (
 	github.com/ProtonMail/go-crypto v1.4.1 // indirect
 	github.com/andybalholm/brotli v1.2.1 // indirect
-	github.com/cenkalti/backoff/v4 v4.3.0 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/cloudflare/circl v1.6.2 // indirect
 	github.com/coder/websocket v1.8.15 // indirect

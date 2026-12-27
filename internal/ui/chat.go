@@ -54,6 +54,11 @@ func chatPane(mgr *app.AccountManager) {
 		return mgr.State.StatusBanner.Get() != ""
 	})
 
+	canManualReconnect := ui.NewMemo(func() bool {
+		st := mgr.State.Connection.Get()
+		return st == domain.ConnError || st == domain.ConnDisconnected || st == domain.ConnConnecting
+	})
+
 	hasReply := ui.NewMemo(func() bool {
 		return mgr.State.ReplyToID.Get() > 0
 	})
@@ -272,19 +277,47 @@ func chatPane(mgr *app.AccountManager) {
 				})
 			})
 
-			// Optional frosted connection / incremental sync status banner.
+			// Optional frosted connection / incremental sync status banner with one-click manual reconnect.
 			ui.Show(hasBanner, func() {
 				statusBar := ui.Row().Style(s.Of(
 					s.Width(s.Fill),
 					s.Padding(6, 16),
 					s.Align(s.Center),
-					s.Gap(8),
+					s.Gap(10),
 				))
 				applyFrostedSurface(statusBar, glassBlurPanel, colorInfoBannerBg, 0, false).Children(func() {
 					ui.Text(mgr.State.StatusBanner).Style(s.Of(
+						s.Grow(1),
+						s.MinWidth(0),
 						s.FontSize(12),
 						s.TextColor(colorBubbleText),
 					))
+					ui.Show(canManualReconnect, func() {
+						ui.ButtonBase().
+							Label("立即重连 MTProto").
+							Tooltip("立即取消重连等待并重新建立 MTProto 连接").
+							Style(s.Of(
+								s.Height(24),
+								s.PaddingX(10),
+								s.Radius(12),
+								s.NoShrink(true),
+								s.Align(s.Center),
+								s.Justify(s.Center),
+								s.Background(colorBrand),
+								s.Hover(s.Background(colorBrandHover)),
+								s.TextColor(s.Hex("#FFFFFF")),
+							)).
+							OnClick(func() {
+								mgr.ReconnectActiveAccount()
+							}).
+							Children(func() {
+								ui.Text("立即重连").Style(s.Of(
+									s.FontSize(11),
+									s.FontWeight(s.Semibold),
+									s.TextColor(s.Hex("#FFFFFF")),
+								))
+							})
+					})
 				})
 			})
 

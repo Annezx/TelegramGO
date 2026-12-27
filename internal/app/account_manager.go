@@ -27,6 +27,8 @@ type AccountRuntime struct {
 	Cancel          context.CancelFunc
 	DisconnectTimer *time.Timer
 	Connected       bool
+	everConnected   bool
+	connGen         uint64
 }
 
 // ManagerOptions configures AccountManager behavior.
@@ -35,6 +37,7 @@ type ManagerOptions struct {
 	Factory         backend.Factory
 	Dispatcher      Dispatcher
 	DisconnectGrace time.Duration
+	ReconnectDelay  time.Duration
 	SeedAccounts    []domain.AccountProfile
 	MockMode        bool
 	AudioBackend    audiocapture.Backend
@@ -50,6 +53,7 @@ type AccountManager struct {
 	factory         backend.Factory
 	dispatcher      Dispatcher
 	disconnectGrace time.Duration
+	reconnectDelay  time.Duration
 	mockMode        bool
 	audioBackend    audiocapture.Backend
 	downloadsDir    string
@@ -118,6 +122,10 @@ func NewAccountManager(opts ManagerOptions) (*AccountManager, error) {
 	if grace == 0 && !opts.MockMode {
 		grace = 3 * time.Second
 	}
+	reconnectDelay := opts.ReconnectDelay
+	if reconnectDelay <= 0 {
+		reconnectDelay = time.Second
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &AccountManager{
@@ -125,6 +133,7 @@ func NewAccountManager(opts ManagerOptions) (*AccountManager, error) {
 		factory:          opts.Factory,
 		dispatcher:       disp,
 		disconnectGrace:  grace,
+		reconnectDelay:   reconnectDelay,
 		mockMode:         opts.MockMode,
 		audioBackend:     opts.AudioBackend,
 		downloadsDir:     strings.TrimSpace(opts.DownloadsDir),
@@ -483,6 +492,7 @@ func (m *AccountManager) disconnectRuntimeLocked(rt *AccountRuntime) {
 		rt.DisconnectTimer.Stop()
 		rt.DisconnectTimer = nil
 	}
+	rt.connGen++
 	if rt.Cancel != nil {
 		rt.Cancel()
 		rt.Cancel = nil
@@ -491,53 +501,242 @@ func (m *AccountManager) disconnectRuntimeLocked(rt *AccountRuntime) {
 		_ = rt.Backend.Disconnect()
 	}
 	rt.Connected = false
+	rt.everConnected = false
 	rt.Profile.Connection = domain.ConnSleeping
+}
+
+// ReconnectActiveAccount cancels any stalled connection or backoff sleep for the active account,
+// rebuilds its backend with the latest proxy/API settings, and immediately reconnects.
+func (m *AccountManager) ReconnectActiveAccount() {
+	m.mu.Lock()
+	id := m.activeID
+	rt, ok := m.runtimes[id]
+	if !ok || m.closed {
+		m.mu.Unlock()
+		return
+	}
+	if rt.DisconnectTimer != nil {
+		rt.DisconnectTimer.Stop()
+		rt.DisconnectTimer = nil
+	}
+	rt.connGen++
+	if rt.Cancel != nil {
+		rt.Cancel()
+		rt.Cancel = nil
+	}
+	if rt.Backend != nil {
+		_ = rt.Backend.Disconnect()
+		// Clear backend so updated proxy or credential settings take effect cleanly.
+		rt.Backend = nil
+	}
+	rt.Connected = false
+	rt.everConnected = false
+	rt.Profile.Connection = domain.ConnConnecting
+	m.clearMediaFailedLocked(id)
+	m.mu.Unlock()
+
+	m.refreshAccountListAsync()
+	m.post(func() {
+		if m.State.ActiveAccountID.Peek() == id {
+			m.State.Connection.Set(domain.ConnConnecting)
+			m.State.StatusBanner.Set("正在重新建立 MTProto 连接…")
+		}
+	})
+	m.connectRuntime(id)
+}
+
+func (m *AccountManager) clearMediaFailedLocked(id domain.AccountID) {
+	prefix := string(id) + ":"
+	for k := range m.mediaFailed {
+		if strings.HasPrefix(k, prefix) {
+			delete(m.mediaFailed, k)
+		}
+	}
+}
+
+func isPermanentAuthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	upper := strings.ToUpper(msg)
+	for _, token := range []string{
+		"AUTH_KEY_UNREGISTERED",
+		"AUTH_KEY_DUPLICATED",
+		"SESSION_REVOKED",
+		"SESSION_EXPIRED",
+		"USER_DEACTIVATED",
+		"USER_DEACTIVATED_BAN",
+		"缺少 TELEGRAM API ID",
+	} {
+		if strings.Contains(upper, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func formatReconnectDelay(d time.Duration) string {
+	if d < time.Second {
+		return "1 秒"
+	}
+	return fmt.Sprintf("%d 秒", int(d.Round(time.Second)/time.Second))
 }
 
 func (m *AccountManager) connectRuntime(id domain.AccountID) {
 	m.mu.Lock()
 	rt, ok := m.runtimes[id]
+	if !ok || m.closed {
+		m.mu.Unlock()
+		return
+	}
+	if rt.Cancel != nil {
+		rt.Cancel()
+		rt.Cancel = nil
+	}
+	rt.connGen++
+	gen := rt.connGen
+	runCtx, cancel := context.WithCancel(m.rootCtx)
+	rt.Cancel = cancel
+	initialDelay := m.reconnectDelay
+	if initialDelay <= 0 {
+		initialDelay = time.Second
+	}
+	maxDelay := 30 * time.Second
+	if initialDelay < 200*time.Millisecond {
+		maxDelay = max(initialDelay*8, 100*time.Millisecond)
+	}
+	m.mu.Unlock()
+
+	m.goRun(func() {
+		delay := initialDelay
+		for {
+			m.mu.Lock()
+			rt, ok := m.runtimes[id]
+			if !ok || m.closed || m.activeID != id || rt.connGen != gen || runCtx.Err() != nil {
+				m.mu.Unlock()
+				return
+			}
+			if rt.Backend == nil {
+				cfg := m.registry.Snapshot()
+				b, err := m.factory(backend.Config{
+					Account:      rt.Profile,
+					GlobalProxy:  cfg.GlobalProxy,
+					Credentials:  cfg.Credentials,
+					SessionStore: rt.Session,
+					Cache:        rt.Cache,
+				})
+				if err != nil {
+					rt.Connected = false
+					rt.Profile.Connection = domain.ConnError
+					m.mu.Unlock()
+					m.refreshAccountListAsync()
+					m.post(func() {
+						if m.State.ActiveAccountID.Peek() == id && m.isCurrentGen(id, gen) {
+							m.State.Connection.Set(domain.ConnError)
+							m.State.StatusBanner.Set(err.Error())
+						}
+					})
+					if isPermanentAuthError(err) {
+						return
+					}
+					timer := time.NewTimer(delay)
+					select {
+					case <-timer.C:
+					case <-runCtx.Done():
+						timer.Stop()
+						return
+					}
+					delay = min(delay*2, maxDelay)
+					continue
+				}
+				rt.Backend = b
+			}
+			rt.everConnected = false
+			b := rt.Backend
+			m.mu.Unlock()
+
+			err := b.Connect(runCtx, func(ev domain.Event) {
+				m.handleBackendEventForGen(gen, ev)
+			})
+
+			if runCtx.Err() != nil {
+				return
+			}
+
+			m.mu.Lock()
+			rt, ok = m.runtimes[id]
+			if !ok || m.closed || m.activeID != id || rt.connGen != gen {
+				m.mu.Unlock()
+				return
+			}
+			wasHealthy := rt.everConnected
+			rt.Connected = false
+			rt.everConnected = false
+			if isPermanentAuthError(err) {
+				rt.Profile.Connection = domain.ConnError
+				m.mu.Unlock()
+				m.refreshAccountListAsync()
+				m.post(func() {
+					if m.State.ActiveAccountID.Peek() == id && m.isCurrentGen(id, gen) {
+						m.State.Connection.Set(domain.ConnError)
+						m.State.StatusBanner.Set("登录会话已失效，请重新登录：" + err.Error())
+					}
+				})
+				return
+			}
+			if wasHealthy {
+				delay = initialDelay
+			}
+			rt.Profile.Connection = domain.ConnConnecting
+			m.mu.Unlock()
+
+			m.refreshAccountListAsync()
+			bannerText := fmt.Sprintf("MTProto 连接已断开，将在 %s后自动重连…", formatReconnectDelay(delay))
+			if err != nil && strings.TrimSpace(err.Error()) != "" {
+				bannerText = fmt.Sprintf("MTProto 连接断开（%s），将在 %s后自动重连…", err.Error(), formatReconnectDelay(delay))
+			}
+			m.post(func() {
+				if m.State.ActiveAccountID.Peek() == id && m.isCurrentGen(id, gen) {
+					m.State.Connection.Set(domain.ConnConnecting)
+					m.State.StatusBanner.Set(bannerText)
+				}
+			})
+
+			timer := time.NewTimer(delay)
+			select {
+			case <-timer.C:
+			case <-runCtx.Done():
+				timer.Stop()
+				return
+			}
+			delay = min(delay*2, maxDelay)
+		}
+	})
+}
+
+func (m *AccountManager) isCurrentGen(id domain.AccountID, gen uint64) bool {
+	if gen == 0 {
+		return true
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rt, ok := m.runtimes[id]
+	return ok && !m.closed && m.activeID == id && rt.connGen == gen
+}
+
+func (m *AccountManager) handleBackendEvent(ev domain.Event) {
+	m.handleBackendEventForGen(0, ev)
+}
+
+func (m *AccountManager) handleBackendEventForGen(gen uint64, ev domain.Event) {
+	m.mu.Lock()
+	rt, ok := m.runtimes[ev.AccountID]
 	if !ok {
 		m.mu.Unlock()
 		return
 	}
-	if rt.Backend == nil {
-		cfg := m.registry.Snapshot()
-		b, err := m.factory(backend.Config{
-			Account:      rt.Profile,
-			GlobalProxy:  cfg.GlobalProxy,
-			Credentials:  cfg.Credentials,
-			SessionStore: rt.Session,
-			Cache:        rt.Cache,
-		})
-		if err != nil {
-			m.mu.Unlock()
-			m.post(func() {
-				if m.State.ActiveAccountID.Peek() == id {
-					m.State.Connection.Set(domain.ConnError)
-					m.State.StatusBanner.Set(err.Error())
-				}
-			})
-			return
-		}
-		rt.Backend = b
-	}
-	runCtx, cancel := context.WithCancel(m.rootCtx)
-	rt.Cancel = cancel
-	b := rt.Backend
-	m.mu.Unlock()
-
-	m.goRun(func() {
-		_ = b.Connect(runCtx, func(ev domain.Event) {
-			m.handleBackendEvent(ev)
-		})
-	})
-}
-
-func (m *AccountManager) handleBackendEvent(ev domain.Event) {
-	m.mu.Lock()
-	rt, ok := m.runtimes[ev.AccountID]
-	if !ok {
+	if gen != 0 && rt.connGen != gen {
 		m.mu.Unlock()
 		return
 	}
@@ -547,14 +746,25 @@ func (m *AccountManager) handleBackendEvent(ev domain.Event) {
 	case domain.EventConnectionChanged:
 		rt.Profile.Connection = ev.Connection
 		rt.Connected = ev.Connection == domain.ConnConnected
+		if ev.Connection == domain.ConnConnected {
+			rt.everConnected = true
+			m.clearMediaFailedLocked(ev.AccountID)
+		}
 		m.mu.Unlock()
 		m.refreshAccountListAsync()
 		if isActive {
 			m.post(func() {
+				if m.State.ActiveAccountID.Peek() != ev.AccountID || !m.isCurrentGen(ev.AccountID, gen) {
+					return
+				}
 				m.State.Connection.Set(ev.Connection)
 				switch ev.Connection {
 				case domain.ConnConnecting:
-					m.State.StatusBanner.Set("正在建立 MTProto 连接…")
+					if strings.TrimSpace(ev.ErrorText) != "" {
+						m.State.StatusBanner.Set(ev.ErrorText)
+					} else {
+						m.State.StatusBanner.Set("正在建立 MTProto 连接…")
+					}
 				case domain.ConnSyncing:
 					m.State.StatusBanner.Set("正在补齐离线消息差量…")
 				case domain.ConnConnected:
@@ -587,6 +797,12 @@ func (m *AccountManager) handleBackendEvent(ev domain.Event) {
 			}
 		})
 		selectedPeer := rt.Cache.LastPeer()
+		m.historyMu.Lock()
+		curActivePeer := m.activePeer
+		m.historyMu.Unlock()
+		if isActive && !curActivePeer.IsZero() {
+			selectedPeer = curActivePeer
+		}
 		if selectedPeer.IsZero() && len(dialogs) > 0 {
 			selectedPeer = firstPreferredPeer(dialogs)
 			_ = rt.Cache.SaveLastPeer(selectedPeer)
@@ -1619,9 +1835,12 @@ func (m *AccountManager) SaveSettings() {
 		if err != nil {
 			m.State.SettingsMessage.Set("保存失败：" + err.Error())
 		} else {
-			m.State.SettingsMessage.Set("已保存配置，重新连接后生效")
+			m.State.SettingsMessage.Set("已保存配置，正在重新连接…")
 		}
 	})
+	if err == nil && !m.mockMode && m.State.ActiveAccountID.Peek() != "" {
+		m.ReconnectActiveAccount()
+	}
 }
 
 func (m *AccountManager) ensureRuntimeLocked(profile domain.AccountProfile) (*AccountRuntime, error) {

@@ -19,6 +19,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cenkalti/backoff/v4"
+	"github.com/gotd/td/bin"
 	"github.com/gotd/td/session"
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/auth"
@@ -37,6 +39,19 @@ import (
 	"github.com/Annezx/TelegramGO/internal/storage"
 )
 
+const (
+	mtprotoDialTimeout        = 15 * time.Second
+	mtprotoKeepAlive          = 15 * time.Second
+	mtprotoPingInterval       = 25 * time.Second
+	mtprotoPingTimeout        = 10 * time.Second
+	mtprotoExchangeTimeout    = 15 * time.Second
+	mtprotoReadReqTimeout     = 20 * time.Second
+	mtprotoWatchdogTick       = 20 * time.Second
+	mtprotoActivePingEvery    = 45 * time.Second
+	mtprotoStuckDisconnectMax = 35 * time.Second
+	mtprotoSleepJumpThreshold = 30 * time.Second
+)
+
 // NewFactory returns a backend.Factory backed by real gotd/td MTProto clients.
 func NewFactory() backend.Factory {
 	return func(cfg backend.Config) (backend.Backend, error) {
@@ -45,6 +60,9 @@ func NewFactory() backend.Factory {
 }
 
 // Client wraps a single account's gotd/td MTProto client and peer access-hash cache.
+// Because telegram.Client.Run is single-use, Connect constructs a fresh telegram.Client
+// each time so account switches, network drops, proxy restarts, and sleep/wake cycles
+// recover cleanly without restarting the application.
 type Client struct {
 	mu           sync.RWMutex
 	cfg          backend.Config
@@ -58,15 +76,19 @@ type Client struct {
 	readyClosed  bool
 	connectErr   error
 	connected    bool
+	authorized   bool
 	accessHashes map[domain.PeerKey]int64
 	peerTitles   map[domain.PeerKey]string
 	selfID       int64
 }
 
-// NewClient prepares a gotd/td MTProto client for one account without dialing until Connect is called.
+// NewClient validates credentials and proxy configuration for one account without dialing until Connect is called.
 func NewClient(cfg backend.Config) (*Client, error) {
 	if !cfg.Credentials.Valid() {
 		return nil, errors.New("缺少 Telegram API ID / API Hash，请先在设置或环境变量 TELEGRAM_API_ID / TELEGRAM_API_HASH 中配置")
+	}
+	if _, err := buildResolver(cfg.EffectiveProxy()); err != nil {
+		return nil, err
 	}
 
 	c := &Client{
@@ -78,10 +100,59 @@ func NewClient(cfg backend.Config) (*Client, error) {
 	}
 	c.qrSignal = qrlogin.OnLoginToken(c.dispatcher)
 	c.registerUpdateHandlers()
+	return c, nil
+}
 
+func mtprotoReconnectBackoff() backoff.BackOff {
+	b := backoff.NewExponentialBackOff()
+	b.InitialInterval = 500 * time.Millisecond
+	b.MaxInterval = 10 * time.Second
+	b.MaxElapsedTime = 0
+	return b
+}
+
+// requestTimeoutFor sets a bounded per-request deadline on safe read/sync RPCs so gotd/td
+// detects half-dead connections and retries on a fresh socket, while leaving mutation/send RPCs
+// at 0 so messages are never accidentally duplicated.
+func requestTimeoutFor(input bin.Encoder) time.Duration {
+	switch input.(type) {
+	case *tg.MessagesGetDialogsRequest,
+		*tg.MessagesGetHistoryRequest,
+		*tg.MessagesGetMessagesRequest,
+		*tg.ChannelsGetMessagesRequest,
+		*tg.MessagesGetDialogFiltersRequest,
+		*tg.UpdatesGetStateRequest,
+		*tg.UpdatesGetDifferenceRequest,
+		*tg.UploadGetFileRequest,
+		*tg.UsersGetUsersRequest,
+		*tg.UsersGetFullUserRequest,
+		*tg.MessagesGetFullChatRequest,
+		*tg.ChannelsGetFullChannelRequest,
+		*tg.ContactsResolveUsernameRequest,
+		*tg.MessagesCheckChatInviteRequest,
+		*tg.AccountGetPasswordRequest,
+		*tg.HelpGetConfigRequest:
+		return mtprotoReadReqTimeout
+	default:
+		return 0
+	}
+}
+
+func (c *Client) newTelegramClient(
+	onState func(telegram.ConnectionStateEvent),
+	onDead func(telegram.ConnDeadEvent),
+) (*telegram.Client, error) {
 	opts := telegram.Options{
-		SessionStorage: &sessionAdapter{store: cfg.SessionStore},
-		UpdateHandler:  c.dispatcher,
+		SessionStorage:         &sessionAdapter{store: c.cfg.SessionStore},
+		UpdateHandler:          c.dispatcher,
+		DialTimeout:            mtprotoDialTimeout,
+		ExchangeTimeout:        mtprotoExchangeTimeout,
+		PingInterval:           mtprotoPingInterval,
+		PingTimeout:            mtprotoPingTimeout,
+		RequestTimeout:         requestTimeoutFor,
+		ReconnectionBackoff:    mtprotoReconnectBackoff,
+		OnConnectionStateEvent: onState,
+		OnConnDead:             onDead,
 		Device: telegram.DeviceConfig{
 			DeviceModel:    "TelegramGO Desktop",
 			SystemVersion:  "Pure Go / MyGo",
@@ -91,19 +162,56 @@ func NewClient(cfg backend.Config) (*Client, error) {
 		},
 	}
 
-	if resolver, err := buildResolver(cfg.EffectiveProxy()); err != nil {
+	resolver, err := buildResolver(c.cfg.EffectiveProxy())
+	if err != nil {
 		return nil, err
-	} else if resolver != nil {
+	}
+	if resolver != nil {
 		opts.Resolver = resolver
 	}
-
-	c.client = telegram.NewClient(cfg.Credentials.APIID, cfg.Credentials.APIHash, opts)
-	return c, nil
+	return telegram.NewClient(c.cfg.Credentials.APIID, c.cfg.Credentials.APIHash, opts), nil
 }
 
-// Connect establishes the MTProto session and blocks until ctx is canceled or Disconnect is called.
+// detectWallClockSleep reports whether OS sleep/hibernate/suspend occurred between watchdog ticks.
+// It covers both POSIX systems where monotonic clocks pause during suspend (wallElapsed - monoElapsed >= threshold)
+// and Windows S3/Modern Standby where QueryPerformanceCounter keeps ticking (monoElapsed >= tickInterval + threshold).
+func detectWallClockSleep(lastWall, lastMono, now time.Time, tickInterval, threshold time.Duration) bool {
+	if threshold <= 0 {
+		threshold = mtprotoSleepJumpThreshold
+	}
+	if tickInterval <= 0 {
+		tickInterval = mtprotoWatchdogTick
+	}
+	wallElapsed := now.Round(0).Sub(lastWall.Round(0))
+	monoElapsed := now.Sub(lastMono)
+	if wallElapsed-monoElapsed >= threshold {
+		return true
+	}
+	return monoElapsed >= tickInterval+threshold
+}
+
+func (c *Client) markAuthorized(userID int64) {
+	c.mu.Lock()
+	c.authorized = true
+	if userID != 0 {
+		c.selfID = userID
+	}
+	c.mu.Unlock()
+}
+
+func (c *Client) isAuthorized() bool {
+	c.mu.RLock()
+	ok := c.authorized
+	c.mu.RUnlock()
+	return ok
+}
+
+// Connect establishes a fresh MTProto session, monitors live connection health and OS sleep/wake
+// transitions, re-syncs dialogs/updates after any disconnect, and blocks until ctx is canceled,
+// Disconnect is called, or a fatal/wedged connection triggers supervisor rebuild.
 func (c *Client) Connect(ctx context.Context, onEvent func(domain.Event)) error {
 	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	c.mu.Lock()
 	if c.readyCh == nil || c.readyClosed {
@@ -118,9 +226,56 @@ func (c *Client) Connect(ctx context.Context, onEvent func(domain.Event)) error 
 
 	c.emit(domain.Event{Kind: domain.EventConnectionChanged, Connection: domain.ConnConnecting})
 
-	err := c.client.Run(runCtx, func(ctx context.Context) error {
+	stateCh := make(chan telegram.ConnectionState, 16)
+	var (
+		deadMu       sync.Mutex
+		lastDeadText string
+	)
+
+	tgClient, err := c.newTelegramClient(
+		func(ev telegram.ConnectionStateEvent) {
+			select {
+			case stateCh <- ev.State:
+			default:
+				// Drop oldest queued state to keep latest transition without ever blocking gotd.
+				select {
+				case <-stateCh:
+				default:
+				}
+				select {
+				case stateCh <- ev.State:
+				default:
+				}
+			}
+		},
+		func(ev telegram.ConnDeadEvent) {
+			if ev.Kind == telegram.ConnKindPrimary && ev.Err != nil {
+				deadMu.Lock()
+				lastDeadText = ev.Err.Error()
+				deadMu.Unlock()
+			}
+		},
+	)
+	if err != nil {
 		c.mu.Lock()
-		c.api = c.client.API()
+		c.connectErr = err
+		if !c.readyClosed && c.readyCh == ready {
+			close(ready)
+			c.readyClosed = true
+		}
+		c.mu.Unlock()
+		c.emit(domain.Event{Kind: domain.EventConnectionChanged, Connection: domain.ConnError, ErrorText: err.Error()})
+		return err
+	}
+
+	c.mu.Lock()
+	c.client = tgClient
+	c.mu.Unlock()
+
+	err = tgClient.Run(runCtx, func(ctx context.Context) error {
+		c.mu.Lock()
+		c.client = tgClient
+		c.api = tgClient.API()
 		c.connected = true
 		c.connectErr = nil
 		if !c.readyClosed && c.readyCh == ready {
@@ -129,48 +284,154 @@ func (c *Client) Connect(ctx context.Context, onEvent func(domain.Event)) error 
 		}
 		c.mu.Unlock()
 
-		status, err := c.client.Auth().Status(ctx)
+		authCtx, authCancel := context.WithTimeout(ctx, 20*time.Second)
+		status, err := tgClient.Auth().Status(authCtx)
+		authCancel()
 		if err != nil {
 			c.emit(domain.Event{Kind: domain.EventConnectionChanged, Connection: domain.ConnError, ErrorText: err.Error()})
 			return err
 		}
 
 		if status.Authorized {
+			var uid int64
+			if status.User != nil {
+				uid = status.User.ID
+			}
+			c.markAuthorized(uid)
 			c.emit(domain.Event{Kind: domain.EventConnectionChanged, Connection: domain.ConnSyncing})
 			if status.User != nil {
 				profile := userToProfile(c.cfg.Account.ID, status.User, c.cfg.Account.Proxy)
-				c.mu.Lock()
-				c.selfID = status.User.ID
-				c.mu.Unlock()
 				c.emit(domain.Event{Kind: domain.EventProfileUpdated, Profile: &profile})
 			}
-			// Persist latest MTProto update state checkpoint into SQLite for offline gap recovery.
-			if c.cfg.Cache != nil {
-				if st, serr := c.api.UpdatesGetState(ctx); serr == nil {
-					_ = c.cfg.Cache.SaveUpdateState("global", storage.UpdateState{
-						PTS:  st.Pts,
-						QTS:  st.Qts,
-						Date: st.Date,
-						Seq:  st.Seq,
-					})
-				}
-			}
-			if dialogs, derr := c.LoadDialogs(ctx, 50); derr == nil {
-				c.emit(domain.Event{Kind: domain.EventDialogsSynced, Dialogs: dialogs})
-			}
-			if filters, ferr := c.LoadDialogFilters(ctx); ferr == nil && len(filters) > 0 {
-				c.emit(domain.Event{Kind: domain.EventDialogFiltersSynced, DialogFilters: filters})
-			}
+			c.syncAuthorizedSnapshot(ctx, tgClient.API())
 		}
 
 		c.emit(domain.Event{Kind: domain.EventConnectionChanged, Connection: domain.ConnConnected})
-		<-ctx.Done()
-		return ctx.Err()
+
+		// Drain any initial connecting/ready events produced during startup before entering watchdog loop.
+		for {
+			select {
+			case <-stateCh:
+				continue
+			default:
+			}
+			break
+		}
+
+		watchdog := time.NewTicker(mtprotoWatchdogTick)
+		defer watchdog.Stop()
+
+		lastWall := time.Now().Round(0)
+		lastMono := time.Now()
+		lastHealthyAt := time.Now()
+		var disconnectedAt time.Time
+		hadDisconnect := false
+		consecutivePingFails := 0
+
+		for {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+
+			case st := <-stateCh:
+				switch st {
+				case telegram.ConnectionStateDisconnected:
+					if disconnectedAt.IsZero() {
+						disconnectedAt = time.Now()
+					}
+					hadDisconnect = true
+					c.mu.Lock()
+					c.connected = false
+					c.mu.Unlock()
+					deadMu.Lock()
+					reason := lastDeadText
+					deadMu.Unlock()
+					msg := "MTProto 连接已断开，正在自动重连…"
+					if reason != "" {
+						msg = "MTProto 连接已断开，正在自动重连（" + reason + "）"
+					}
+					c.emit(domain.Event{
+						Kind:       domain.EventConnectionChanged,
+						Connection: domain.ConnConnecting,
+						ErrorText:  msg,
+					})
+
+				case telegram.ConnectionStateReady:
+					disconnectedAt = time.Time{}
+					consecutivePingFails = 0
+					lastHealthyAt = time.Now()
+					c.mu.Lock()
+					c.connected = true
+					c.mu.Unlock()
+					if hadDisconnect {
+						hadDisconnect = false
+						if c.isAuthorized() {
+							c.emit(domain.Event{Kind: domain.EventConnectionChanged, Connection: domain.ConnSyncing})
+							c.syncAuthorizedSnapshot(ctx, tgClient.API())
+						}
+						c.emit(domain.Event{Kind: domain.EventConnectionChanged, Connection: domain.ConnConnected})
+					}
+				}
+
+			case <-watchdog.C:
+				now := time.Now()
+				slept := detectWallClockSleep(lastWall, lastMono, now, mtprotoWatchdogTick, mtprotoSleepJumpThreshold)
+				lastWall = now.Round(0)
+				lastMono = now
+
+				if slept {
+					// OS woke from Sleep/Hibernate: immediately probe liveness and force a clean rebuild
+					// if the old TCP socket or proxy tunnel died while suspended.
+					pingCtx, pingCancel := context.WithTimeout(ctx, 8*time.Second)
+					perr := tgClient.Ping(pingCtx)
+					pingCancel()
+					if perr != nil {
+						if ctx.Err() != nil {
+							return ctx.Err()
+						}
+						return fmt.Errorf("检测到系统休眠唤醒后连接失效，正在重建连接: %w", perr)
+					}
+					lastHealthyAt = time.Now()
+					consecutivePingFails = 0
+					if c.isAuthorized() {
+						c.emit(domain.Event{Kind: domain.EventConnectionChanged, Connection: domain.ConnSyncing})
+						c.syncAuthorizedSnapshot(ctx, tgClient.API())
+						c.emit(domain.Event{Kind: domain.EventConnectionChanged, Connection: domain.ConnConnected})
+					}
+					continue
+				}
+
+				// Escape hatch: if gotd stayed stuck disconnected/reconnecting continuously past threshold
+				// (e.g. wedged socket, broken proxy, or stale salt), exit Run so supervisor creates a pristine client.
+				if !disconnectedAt.IsZero() && time.Since(disconnectedAt) >= mtprotoStuckDisconnectMax {
+					return errors.New("MTProto 重连超时，正在重建全新连接")
+				}
+
+				// Active idle keepalive probe: catches silent blackholed NAT/proxy connections.
+				if disconnectedAt.IsZero() && time.Since(lastHealthyAt) >= mtprotoActivePingEvery {
+					pingCtx, pingCancel := context.WithTimeout(ctx, mtprotoPingTimeout)
+					perr := tgClient.Ping(pingCtx)
+					pingCancel()
+					if perr == nil {
+						lastHealthyAt = time.Now()
+						consecutivePingFails = 0
+					} else if ctx.Err() == nil {
+						consecutivePingFails++
+						if consecutivePingFails >= 2 {
+							return fmt.Errorf("MTProto 心跳连续超时，正在重建连接: %w", perr)
+						}
+					}
+				}
+			}
+		}
 	})
 
 	c.mu.Lock()
-	c.connected = false
-	c.api = nil
+	if c.client == tgClient {
+		c.connected = false
+		c.api = nil
+		c.client = nil
+	}
 	if !c.readyClosed && c.readyCh == ready {
 		if err != nil && !errors.Is(err, context.Canceled) {
 			c.connectErr = err
@@ -190,6 +451,32 @@ func (c *Client) Connect(ctx context.Context, onEvent func(domain.Event)) error 
 	return err
 }
 
+func (c *Client) syncAuthorizedSnapshot(ctx context.Context, api *tg.Client) {
+	if api == nil {
+		return
+	}
+	syncCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+
+	// Persist latest MTProto update state checkpoint into SQLite for offline gap recovery.
+	if c.cfg.Cache != nil {
+		if st, serr := api.UpdatesGetState(syncCtx); serr == nil {
+			_ = c.cfg.Cache.SaveUpdateState("global", storage.UpdateState{
+				PTS:  st.Pts,
+				QTS:  st.Qts,
+				Date: st.Date,
+				Seq:  st.Seq,
+			})
+		}
+	}
+	if dialogs, derr := c.LoadDialogs(syncCtx, 50); derr == nil {
+		c.emit(domain.Event{Kind: domain.EventDialogsSynced, Dialogs: dialogs})
+	}
+	if filters, ferr := c.LoadDialogFilters(syncCtx); ferr == nil && len(filters) > 0 {
+		c.emit(domain.Event{Kind: domain.EventDialogFiltersSynced, DialogFilters: filters})
+	}
+}
+
 // Disconnect cleanly stops this account's MTProto transport.
 func (c *Client) Disconnect() error {
 	c.mu.Lock()
@@ -202,39 +489,46 @@ func (c *Client) Disconnect() error {
 	return nil
 }
 
-func (c *Client) waitReady(ctx context.Context) (*tg.Client, error) {
+func (c *Client) waitReadyClient(ctx context.Context) (*telegram.Client, *tg.Client, error) {
 	c.mu.RLock()
+	cli := c.client
 	api := c.api
 	ready := c.readyCh
 	c.mu.RUnlock()
-	if api != nil {
-		return api, nil
+	if cli != nil && api != nil {
+		return cli, api, nil
 	}
 	if ready == nil {
-		return nil, errors.New("MTProto 客户端尚未连接")
+		return nil, nil, errors.New("MTProto 客户端尚未连接")
 	}
 	select {
 	case <-ready:
 		c.mu.RLock()
 		defer c.mu.RUnlock()
-		if c.api != nil {
-			return c.api, nil
+		if c.client != nil && c.api != nil {
+			return c.client, c.api, nil
 		}
 		if c.connectErr != nil {
-			return nil, fmt.Errorf("MTProto 连接失败: %w", c.connectErr)
+			return nil, nil, fmt.Errorf("MTProto 连接失败: %w", c.connectErr)
 		}
-		return nil, errors.New("MTProto 客户端已断开")
+		return nil, nil, errors.New("MTProto 客户端已断开，正在重连")
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, nil, ctx.Err()
 	}
+}
+
+func (c *Client) waitReady(ctx context.Context) (*tg.Client, error) {
+	_, api, err := c.waitReadyClient(ctx)
+	return api, err
 }
 
 // SendCode triggers Telegram auth.sendCode for the provided phone number.
 func (c *Client) SendCode(ctx context.Context, phone string) (domain.SentCodeInfo, error) {
-	if _, err := c.waitReady(ctx); err != nil {
+	cli, _, err := c.waitReadyClient(ctx)
+	if err != nil {
 		return domain.SentCodeInfo{}, err
 	}
-	sent, err := c.client.Auth().SendCode(ctx, strings.TrimSpace(phone), auth.SendCodeOptions{})
+	sent, err := cli.Auth().SendCode(ctx, strings.TrimSpace(phone), auth.SendCodeOptions{})
 	if err != nil {
 		return domain.SentCodeInfo{}, err
 	}
@@ -276,11 +570,11 @@ func describeSentCodeType(t tg.AuthSentCodeTypeClass) string {
 
 // SignInCode submits the verification code and detects 2FA password requirements.
 func (c *Client) SignInCode(ctx context.Context, phone, phoneCodeHash, code string) (bool, string, *domain.AccountProfile, error) {
-	api, err := c.waitReady(ctx)
+	cli, api, err := c.waitReadyClient(ctx)
 	if err != nil {
 		return false, "", nil, err
 	}
-	res, err := c.client.Auth().SignIn(ctx, strings.TrimSpace(phone), strings.TrimSpace(code), phoneCodeHash)
+	res, err := cli.Auth().SignIn(ctx, strings.TrimSpace(phone), strings.TrimSpace(code), phoneCodeHash)
 	if errors.Is(err, auth.ErrPasswordAuthNeeded) {
 		hint := ""
 		if pwd, perr := api.AccountGetPassword(ctx); perr == nil {
@@ -292,30 +586,33 @@ func (c *Client) SignInCode(ctx context.Context, phone, phoneCodeHash, code stri
 		return false, "", nil, err
 	}
 	profile := authToProfile(c.cfg.Account.ID, res, c.cfg.Account.Proxy)
+	c.markAuthorizedFromAuth(res)
 	return false, "", &profile, nil
 }
 
 // SignInPassword verifies the Telegram 2FA SRP password.
 func (c *Client) SignInPassword(ctx context.Context, password string) (*domain.AccountProfile, error) {
-	if _, err := c.waitReady(ctx); err != nil {
+	cli, _, err := c.waitReadyClient(ctx)
+	if err != nil {
 		return nil, err
 	}
-	res, err := c.client.Auth().Password(ctx, password)
+	res, err := cli.Auth().Password(ctx, password)
 	if err != nil {
 		return nil, err
 	}
 	profile := authToProfile(c.cfg.Account.ID, res, c.cfg.Account.Proxy)
+	c.markAuthorizedFromAuth(res)
 	return &profile, nil
 }
 
 // StartQRLogin runs Telegram's QR login flow, handling cross-DC migration, token refresh, and 2FA password challenges.
 func (c *Client) StartQRLogin(ctx context.Context, onToken func(url string, expiresAt time.Time)) (bool, string, *domain.AccountProfile, error) {
-	api, err := c.waitReady(ctx)
+	cli, api, err := c.waitReadyClient(ctx)
 	if err != nil {
 		return false, "", nil, err
 	}
 	qr := qrlogin.NewQR(api, c.cfg.Credentials.APIID, c.cfg.Credentials.APIHash, qrlogin.Options{
-		Migrate: c.client.MigrateTo,
+		Migrate: cli.MigrateTo,
 	})
 	res, err := qr.Auth(ctx, c.qrSignal, func(ctx context.Context, token qrlogin.Token) error {
 		if onToken != nil {
@@ -334,7 +631,18 @@ func (c *Client) StartQRLogin(ctx context.Context, onToken func(url string, expi
 		return false, "", nil, err
 	}
 	profile := authToProfile(c.cfg.Account.ID, res, c.cfg.Account.Proxy)
+	c.markAuthorizedFromAuth(res)
 	return false, "", &profile, nil
+}
+
+func (c *Client) markAuthorizedFromAuth(res *tg.AuthAuthorization) {
+	var uid int64
+	if res != nil {
+		if u, ok := res.User.(*tg.User); ok {
+			uid = u.ID
+		}
+	}
+	c.markAuthorized(uid)
 }
 
 // LogOut revokes the server-side MTProto session and disconnects.
@@ -342,6 +650,10 @@ func (c *Client) LogOut(ctx context.Context) error {
 	if api, err := c.waitReady(ctx); err == nil {
 		_, _ = api.AuthLogOut(ctx)
 	}
+	c.mu.Lock()
+	c.authorized = false
+	c.selfID = 0
+	c.mu.Unlock()
 	return c.Disconnect()
 }
 
@@ -971,12 +1283,12 @@ func (c *Client) DownloadPeerAvatar(ctx context.Context, peer domain.PeerKey, ph
 }
 
 func (c *Client) fileAPI(ctx context.Context, dcID int) (*tg.Client, error) {
-	baseAPI, err := c.waitReady(ctx)
+	cli, baseAPI, err := c.waitReadyClient(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if dcID > 0 && c.client != nil {
-		if inv, dcErr := c.client.FileDC(ctx, dcID); dcErr == nil && inv != nil {
+	if dcID > 0 && cli != nil {
+		if inv, dcErr := cli.FileDC(ctx, dcID); dcErr == nil && inv != nil {
 			return tg.NewClient(inv), nil
 		}
 	}
@@ -1019,9 +1331,11 @@ func (c *Client) downloadLocation(ctx context.Context, loc tg.InputFileLocationC
 
 	if err := runDownload(api); err != nil {
 		// Handle FILE_MIGRATE_X automatically if the initial DC didn't match.
-		if rpcErr, ok := tgerr.AsType(err, "FILE_MIGRATE"); ok && rpcErr.Argument > 0 && c.client != nil {
-			if inv, dcErr := c.client.FileDC(ctx, rpcErr.Argument); dcErr == nil && inv != nil {
-				err = runDownload(tg.NewClient(inv))
+		if rpcErr, ok := tgerr.AsType(err, "FILE_MIGRATE"); ok && rpcErr.Argument > 0 {
+			if cli, _, cerr := c.waitReadyClient(ctx); cerr == nil && cli != nil {
+				if inv, dcErr := cli.FileDC(ctx, rpcErr.Argument); dcErr == nil && inv != nil {
+					err = runDownload(tg.NewClient(inv))
+				}
 			}
 		}
 		if err != nil {
@@ -1609,10 +1923,36 @@ func (s *sessionAdapter) StoreSession(ctx context.Context, data []byte) error {
 	return s.store.StoreSession(ctx, data)
 }
 
+func newBaseDialer() *net.Dialer {
+	return &net.Dialer{
+		Timeout:   mtprotoDialTimeout,
+		KeepAlive: mtprotoKeepAlive,
+	}
+}
+
+func configureTCPKeepAlive(conn net.Conn) {
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(mtprotoKeepAlive)
+	}
+}
+
 func buildResolver(cfg domain.ProxyConfig) (dcs.Resolver, error) {
+	baseDialer := newBaseDialer()
 	switch cfg.Type {
 	case "", domain.ProxyNone:
-		return nil, nil
+		return dcs.Plain(dcs.PlainOptions{
+			Rand: rand.Reader,
+			Dial: func(ctx context.Context, network, target string) (net.Conn, error) {
+				dctx, cancel := context.WithTimeout(ctx, mtprotoDialTimeout)
+				defer cancel()
+				conn, err := baseDialer.DialContext(dctx, network, target)
+				if err == nil {
+					configureTCPKeepAlive(conn)
+				}
+				return conn, err
+			},
+		}), nil
 	case domain.ProxySOCKS5:
 		addr := cfg.Address()
 		if addr == "" {
@@ -1622,16 +1962,28 @@ func buildResolver(cfg domain.ProxyConfig) (dcs.Resolver, error) {
 		if cfg.Username != "" || cfg.Password != "" {
 			proxyAuth = &xproxy.Auth{User: cfg.Username, Password: cfg.Password}
 		}
-		dialer, err := xproxy.SOCKS5("tcp", addr, proxyAuth, xproxy.Direct)
+		dialer, err := xproxy.SOCKS5("tcp", addr, proxyAuth, baseDialer)
 		if err != nil {
 			return nil, err
 		}
 		return dcs.Plain(dcs.PlainOptions{
+			Rand: rand.Reader,
 			Dial: func(ctx context.Context, network, target string) (net.Conn, error) {
+				dctx, cancel := context.WithTimeout(ctx, mtprotoDialTimeout)
+				defer cancel()
+				var (
+					conn net.Conn
+					derr error
+				)
 				if cd, ok := dialer.(xproxy.ContextDialer); ok {
-					return cd.DialContext(ctx, network, target)
+					conn, derr = cd.DialContext(dctx, network, target)
+				} else {
+					conn, derr = dialer.Dial(network, target)
 				}
-				return dialer.Dial(network, target)
+				if derr == nil {
+					configureTCPKeepAlive(conn)
+				}
+				return conn, derr
 			},
 		}), nil
 	case domain.ProxyHTTP:
@@ -1640,21 +1992,46 @@ func buildResolver(cfg domain.ProxyConfig) (dcs.Resolver, error) {
 			return nil, errors.New("HTTP 代理地址或端口为空")
 		}
 		return dcs.Plain(dcs.PlainOptions{
+			Rand: rand.Reader,
 			Dial: func(ctx context.Context, network, target string) (net.Conn, error) {
 				return dialHTTPConnect(ctx, addr, target, cfg.Username, cfg.Password)
 			},
 		}), nil
 	default:
-		return dcs.Plain(dcs.PlainOptions{Rand: rand.Reader}), nil
+		return dcs.Plain(dcs.PlainOptions{
+			Rand: rand.Reader,
+			Dial: baseDialer.DialContext,
+		}), nil
 	}
 }
 
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) {
+	return c.r.Read(p)
+}
+
 func dialHTTPConnect(ctx context.Context, proxyAddr, target, user, pass string) (net.Conn, error) {
-	var d net.Dialer
-	conn, err := d.DialContext(ctx, "tcp", proxyAddr)
+	dctx, cancel := context.WithTimeout(ctx, mtprotoDialTimeout)
+	defer cancel()
+
+	d := newBaseDialer()
+	conn, err := d.DialContext(dctx, "tcp", proxyAddr)
 	if err != nil {
 		return nil, err
 	}
+	configureTCPKeepAlive(conn)
+
+	// Bound the HTTP CONNECT write/response handshake so a hung proxy can never wedge reconnect forever.
+	deadline := time.Now().Add(mtprotoDialTimeout)
+	if ctxDeadline, ok := dctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	_ = conn.SetDeadline(deadline)
+
 	req := &http.Request{
 		Method: http.MethodConnect,
 		URL:    &url.URL{Opaque: target},
@@ -1669,7 +2046,8 @@ func dialHTTPConnect(ctx context.Context, proxyAddr, target, user, pass string) 
 		_ = conn.Close()
 		return nil, err
 	}
-	resp, err := http.ReadResponse(bufio.NewReader(conn), req)
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, req)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -1678,6 +2056,10 @@ func dialHTTPConnect(ctx context.Context, proxyAddr, target, user, pass string) 
 	if resp.StatusCode != http.StatusOK {
 		_ = conn.Close()
 		return nil, fmt.Errorf("HTTP 代理 CONNECT 失败: %s", resp.Status)
+	}
+	_ = conn.SetDeadline(time.Time{})
+	if br.Buffered() > 0 {
+		return &bufferedConn{Conn: conn, r: br}, nil
 	}
 	return conn, nil
 }
