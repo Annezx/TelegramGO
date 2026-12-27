@@ -166,6 +166,10 @@ func preserveCachedMedia(prev, next domain.Message) domain.Message {
 		cp.LocalPath = prev.Media.LocalPath
 		cp.Progress = 1
 	}
+	if cp.SavedPath == "" && prev.Media.SavedPath != "" &&
+		(cp.FileKey == "" || cp.FileKey == prev.Media.FileKey) {
+		cp.SavedPath = prev.Media.SavedPath
+	}
 	if cp.ThumbLocalPath == "" && prev.Media.ThumbLocalPath != "" &&
 		(cp.ThumbFileKey == "" || cp.ThumbFileKey == prev.Media.ThumbFileKey) {
 		cp.ThumbLocalPath = prev.Media.ThumbLocalPath
@@ -411,7 +415,7 @@ func (m *AccountManager) loadHistoryAsync(id domain.AccountID, peer domain.PeerK
 			}
 		})
 		m.syncReplyKeyboard(peer, merged)
-		m.autoPrefetchMedia(id, peer, msgs)
+		m.autoPrefetchMedia(id, peer, merged)
 	})
 }
 
@@ -740,7 +744,7 @@ func (m *AccountManager) JumpToLatest() {
 			m.MarkVisibleRead(peer, maxID, true)
 		}
 		m.syncReplyKeyboard(peer, merged)
-		m.autoPrefetchMedia(id, peer, msgs)
+		m.autoPrefetchMedia(id, peer, merged)
 	})
 }
 

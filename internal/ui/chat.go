@@ -1092,9 +1092,9 @@ func messageBubbleRow(mgr *app.AccountManager, m domain.Message) {
 								mgr.TogglePlayVoice(m)
 							})
 						}
-						if m.Media != nil && m.Media.LocalPath == "" {
-							menu.Item("下载媒体").OnClick(func() {
-								mgr.DownloadMessageMedia(m)
+						if m.Media != nil {
+							menu.Item("保存到下载文件夹").OnClick(func() {
+								mgr.DownloadFileToDownloads(m)
 							})
 						}
 						menu.Separator()

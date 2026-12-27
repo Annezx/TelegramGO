@@ -16,6 +16,7 @@ import (
 
 	"github.com/Annezx/TelegramGO/internal/app"
 	"github.com/Annezx/TelegramGO/internal/domain"
+	"github.com/Annezx/TelegramGO/internal/mediax"
 )
 
 var (
@@ -41,19 +42,25 @@ type lightboxStageKey struct {
 	Path string
 }
 
-// mediaBubbleContent renders photo previews, video preview cards (with poster & play overlay),
-// and document attachment cards with live progress bars.
+// mediaBubbleContent renders photo previews, WebP/WebM stickers, video preview cards (with poster & play overlay),
+// voice bubbles, and document attachment cards with live progress bars.
 func mediaBubbleContent(mgr *app.AccountManager, msg domain.Message) {
 	if msg.Media == nil {
 		return
 	}
-	switch msg.Media.Kind {
-	case domain.MediaPhoto:
+	switch {
+	case msg.Media.Kind == domain.MediaSticker:
+		renderStickerBubble(mgr, msg)
+	case msg.Media.Kind == domain.MediaPhoto:
 		renderPhotoBubble(mgr, msg)
-	case domain.MediaVideo:
+	case msg.Media.Kind == domain.MediaVideo:
 		renderVideoBubble(mgr, msg)
-	case domain.MediaVoice:
+	case msg.Media.Kind == domain.MediaVoice:
 		renderVoiceBubble(mgr, msg)
+	case msg.Media.IsPreviewableImage():
+		renderPhotoBubble(mgr, msg)
+	case msg.Media.IsPreviewableVideo():
+		renderVideoBubble(mgr, msg)
 	default:
 		renderDocumentBubble(mgr, msg)
 	}
@@ -61,97 +68,322 @@ func mediaBubbleContent(mgr *app.AccountManager, msg domain.Message) {
 
 func renderPhotoBubble(mgr *app.AccountManager, msg domain.Message) {
 	media := *msg.Media
-	if media.LocalPath != "" {
-		if bmp, err := mgr.LoadBitmap(media.LocalPath, 480); err == nil && bmp != nil {
-			bw, bh := bmp.Size()
-			if bw <= 0 || bh <= 0 {
-				bw, bh = media.Width, media.Height
-			}
-			dw, dh := fitMediaPreviewSize(bw, bh, 300, 185, 260, 165)
-			badge := formatPhotoBadge(media, bw, bh)
 
+	var (
+		bmp       *ui.Bitmap
+		usingFull bool
+	)
+	if media.LocalPath != "" {
+		if b, err := mgr.LoadBitmap(media.LocalPath, 480); err == nil && b != nil {
+			bmp = b
+			usingFull = true
+		}
+	}
+	if bmp == nil && media.ThumbLocalPath != "" {
+		if b, err := mgr.LoadBitmap(media.ThumbLocalPath, 480); err == nil && b != nil {
+			bmp = b
+		}
+	}
+
+	// Lazily ensure full image downloads automatically for every visible photo without requiring a button click.
+	if !usingFull && media.Error == "" {
+		mgr.EnsureMediaPreview(msg)
+	}
+
+	if bmp != nil {
+		bw, bh := bmp.Size()
+		if !usingFull && media.Width > 0 && media.Height > 0 {
+			bw, bh = media.Width, media.Height
+		}
+		if bw <= 0 || bh <= 0 {
+			bw, bh = media.Width, media.Height
+		}
+		dw, dh := fitMediaPreviewSize(bw, bh, 300, 185, 260, 165)
+		badge := formatPhotoBadge(media, bw, bh)
+		if usingFull && mediax.IsAnimatedWebPFile(media.LocalPath) {
+			if badge != "" {
+				badge = "WebP 动图 · " + badge
+			} else {
+				badge = "WebP 动图"
+			}
+		}
+
+		ui.ButtonBase().
+			Label("预览图片 " + media.FileName).
+			Tooltip("点击打开图片预览").
+			Style(s.Of(
+				s.Width(dw),
+				s.Height(dh),
+				s.Radius(12),
+				s.Overflow(s.Clip),
+				s.Background(colorMediaStageBg),
+			)).
+			OnClick(func() {
+				mgr.OpenMediaLightbox(msg)
+			}).
+			Children(func() {
+				ui.Image(bmp).
+					Fit(ui.Cover).
+					Style(s.Of(s.Width(s.Fill), s.Height(s.Fill)))
+
+				if badge != "" {
+					ui.Row().Style(s.Of(
+						s.Position(s.Absolute),
+						s.Top(8),
+						s.Left(8),
+						s.Padding(3, 8),
+						s.Radius(10),
+						s.Background(colorMediaGlassBadge),
+					)).Children(func() {
+						ui.Text(badge).Style(s.Of(
+							s.FontSize(10),
+							s.FontWeight(s.Semibold),
+							s.TextColor(s.Hex("#F8FAFC")),
+						))
+					})
+				}
+
+				if !usingFull || media.Downloading {
+					ui.Row().Style(s.Of(
+						s.Position(s.Absolute),
+						s.Right(8),
+						s.Top(8),
+						s.Padding(3, 8),
+						s.Radius(10),
+						s.Background(colorMediaGlassBadge),
+					)).Children(func() {
+						pct := int(math.Round(media.Progress * 100))
+						label := "加载原图中…"
+						if pct > 0 && pct < 100 {
+							label = fmt.Sprintf("加载中 %d%%", pct)
+						}
+						ui.Text(label).Style(s.Of(
+							s.FontSize(10),
+							s.FontWeight(s.Semibold),
+							s.TextColor(s.Hex("#F8FAFC")),
+						))
+					})
+					ui.Box().Style(s.Of(
+						s.Position(s.Absolute),
+						s.Left(10),
+						s.Right(10),
+						s.Bottom(10),
+					)).Children(func() {
+						prog := media.Progress
+						if prog <= 0 {
+							prog = 0.12
+						}
+						ui.ProgressBar(prog).Style(s.Of(s.Width(s.Fill), s.Height(5), s.TextColor(colorBrand)))
+					})
+				}
+			})
+		if media.Error != "" {
+			ui.Row().Style(s.Of(s.Align(s.Center), s.Gap(8))).Children(func() {
+				ui.Text("传输失败：" + media.Error).Style(s.Of(s.FontSize(11), s.TextColor(s.Palette.Danger)))
+				ui.Button("重试加载").OnClick(func() {
+					mgr.RetryMediaPreview(msg)
+				})
+			})
+		}
+		return
+	}
+
+	// Automatic loading placeholder before thumbnail/full photo arrives (no manual "预览图片" gate needed).
+	dw, dh := fitMediaPreviewSize(media.Width, media.Height, 300, 185, 240, 148)
+	ui.Column().Style(s.Gap(6)).Children(func() {
+		ui.ButtonBase().
+			Label("加载图片 " + media.FileName).
+			Tooltip("正在自动加载图片，点击可打开预览").
+			Style(s.Of(
+				s.Width(dw),
+				s.Height(dh),
+				s.Padding(12),
+				s.Radius(12),
+				s.Background(colorCodeBg),
+				s.BorderColor(colorCodeBorder),
+				s.BorderWidth(1),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+			)).
+			OnClick(func() {
+				if media.Error != "" {
+					mgr.RetryMediaPreview(msg)
+					return
+				}
+				mgr.OpenMediaLightbox(msg)
+			}).
+			Children(func() {
+				ui.Column().Style(s.Of(s.Width(s.Fill), s.Align(s.Center), s.Gap(8))).Children(func() {
+					ui.Icon(svgPhoto).Style(s.Of(s.Size(24, 24), s.TextColor(colorBrand)))
+					statusText := "正在加载图片…"
+					if media.Error != "" {
+						statusText = "图片加载失败"
+					} else if pct := int(math.Round(media.Progress * 100)); pct > 0 && pct < 100 {
+						statusText = fmt.Sprintf("正在加载图片… %d%%", pct)
+					}
+					ui.Text(statusText).Style(s.Of(s.FontSize(12), s.FontWeight(s.Semibold)))
+					if media.SizeBytes > 0 {
+						ui.Text(formatByteSize(media.SizeBytes)).Style(s.Of(s.FontSize(11), s.TextColor(colorBubbleMuted)))
+					}
+					if media.Error == "" {
+						prog := media.Progress
+						if prog <= 0 {
+							prog = 0.15
+						}
+						ui.ProgressBar(prog).Style(s.Of(s.Width(s.Fill), s.Height(5), s.TextColor(colorBrand)))
+					}
+				})
+			})
+		if media.Error != "" {
+			ui.Row().Style(s.Of(s.Align(s.Center), s.Gap(8))).Children(func() {
+				ui.Text("下载失败：" + media.Error).Style(s.Of(s.FontSize(11), s.TextColor(s.Palette.Danger)))
+				ui.Button("重试加载").OnClick(func() {
+					mgr.RetryMediaPreview(msg)
+				})
+			})
+		}
+	})
+}
+
+// renderStickerBubble renders static WebP/PNG stickers and animated WebM/WebP stickers inline
+// with transparent canvas support and click-to-lightbox preview.
+func renderStickerBubble(mgr *app.AccountManager, msg domain.Message) {
+	media := *msg.Media
+	if media.Error == "" && (media.LocalPath == "" || media.ThumbLocalPath == "") {
+		mgr.EnsureMediaPreview(msg)
+	}
+
+	// Try live looped inline playback for downloaded WebM video stickers and animated WebP stickers.
+	if media.LocalPath != "" && (media.IsVideoSticker() || mediax.IsAnimatedWebPFile(media.LocalPath)) {
+		if player, err := openStickerInlinePlayer(media.LocalPath); err == nil && player != nil {
+			ui.OnCleanup(func() {
+				player.Close()
+			})
+			dw, dh := fitStickerPreviewSize(media.Width, media.Height, 184, 184)
 			ui.ButtonBase().
-				Label("预览图片 " + media.FileName).
-				Tooltip("点击打开图片预览").
+				Label("预览贴纸 " + media.FileName).
+				Tooltip("点击打开贴纸预览").
 				Style(s.Of(
 					s.Width(dw),
 					s.Height(dh),
 					s.Radius(12),
 					s.Overflow(s.Clip),
-					s.Background(colorMediaStageBg),
+					s.Align(s.Center),
+					s.Justify(s.Center),
 				)).
 				OnClick(func() {
 					mgr.OpenMediaLightbox(msg)
 				}).
 				Children(func() {
-					ui.Image(bmp).
-						Fit(ui.Cover).
+					ui.Video(player).
+						Fit(ui.Contain).
 						Style(s.Of(s.Width(s.Fill), s.Height(s.Fill)))
-
-					if badge != "" {
-						ui.Row().Style(s.Of(
-							s.Position(s.Absolute),
-							s.Top(8),
-							s.Left(8),
-							s.Padding(3, 8),
-							s.Radius(10),
-							s.Background(colorMediaGlassBadge),
-						)).Children(func() {
-							ui.Text(badge).Style(s.Of(
-								s.FontSize(10),
-								s.FontWeight(s.Semibold),
-								s.TextColor(s.Hex("#F8FAFC")),
-							))
-						})
-					}
-
-					if media.Downloading {
-						ui.Box().Style(s.Of(
-							s.Position(s.Absolute),
-							s.Left(10),
-							s.Right(10),
-							s.Bottom(10),
-						)).Children(func() {
-							ui.ProgressBar(media.Progress).Style(s.Of(s.Width(s.Fill), s.Height(5), s.TextColor(colorBrand)))
-						})
-					}
 				})
-			if media.Error != "" {
-				ui.Text("传输失败：" + media.Error).Style(s.Of(s.FontSize(11), s.TextColor(s.Palette.Danger)))
-			}
 			return
 		}
 	}
 
-	// Photo placeholder / downloading state before full image arrives.
+	var bmp *ui.Bitmap
+	if media.LocalPath != "" && !media.IsTGS() {
+		if b, err := mgr.LoadBitmap(media.LocalPath, 384); err == nil && b != nil {
+			bmp = b
+		}
+	}
+	if bmp == nil && media.ThumbLocalPath != "" {
+		if b, err := mgr.LoadBitmap(media.ThumbLocalPath, 384); err == nil && b != nil {
+			bmp = b
+		}
+	}
+
+	w, h := media.Width, media.Height
+	if (w <= 0 || h <= 0) && bmp != nil {
+		w, h = bmp.Size()
+	}
+	dw, dh := fitStickerPreviewSize(w, h, 184, 184)
+
+	if bmp != nil {
+		ui.ButtonBase().
+			Label("预览贴纸 " + media.FileName).
+			Tooltip("点击打开贴纸预览").
+			Style(s.Of(
+				s.Width(dw),
+				s.Height(dh),
+				s.Radius(12),
+				s.Overflow(s.Clip),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+			)).
+			OnClick(func() {
+				mgr.OpenMediaLightbox(msg)
+			}).
+			Children(func() {
+				ui.Image(bmp).
+					Fit(ui.Contain).
+					Style(s.Of(s.Width(s.Fill), s.Height(s.Fill)))
+			})
+		return
+	}
+
+	// Clean loading placeholder while sticker downloads automatically.
 	ui.Column().Style(s.Of(
-		s.Width(280),
+		s.Width(148),
+		s.Height(148),
 		s.Padding(12),
-		s.Radius(12),
+		s.Radius(14),
 		s.Background(colorCodeBg),
 		s.BorderColor(colorCodeBorder),
 		s.BorderWidth(1),
+		s.Align(s.Center),
+		s.Justify(s.Center),
 		s.Gap(8),
 	)).Children(func() {
-		ui.Row().Style(s.Of(s.Width(s.Fill), s.Align(s.Center), s.Gap(8))).Children(func() {
-			ui.Icon(svgPhoto).Style(s.Of(s.Size(20, 20), s.TextColor(colorBrand)))
-			ui.Column().Style(s.Of(s.Grow(1), s.MinWidth(0), s.Gap(2))).Children(func() {
-				ui.Text(media.FileName).Style(s.Of(s.FontSize(12), s.FontWeight(s.Semibold), s.SingleLine(true), s.Ellipsis("…")))
-				ui.Text(formatByteSize(media.SizeBytes)).Style(s.Of(s.FontSize(11), s.TextColor(colorBubbleMuted)))
-			})
-			if !media.Downloading {
-				ui.Button("预览图片").OnClick(func() {
-					mgr.OpenMediaLightbox(msg)
-				})
-			}
-		})
-		if media.Downloading {
-			ui.ProgressBar(media.Progress).Style(s.Of(s.Width(s.Fill), s.Height(5), s.TextColor(colorBrand)))
+		ui.Icon(svgPhoto).Style(s.Of(s.Size(24, 24), s.TextColor(colorBrand)))
+		label := "正在加载贴纸…"
+		if media.IsTGS() {
+			label = "动态贴纸 (.tgs)"
+		} else if media.Error != "" {
+			label = "贴纸加载失败"
 		}
+		ui.Text(label).Style(s.Of(s.FontSize(11), s.TextColor(colorBubbleMuted)))
 		if media.Error != "" {
-			ui.Text("下载失败：" + media.Error).Style(s.Of(s.FontSize(11), s.TextColor(s.Palette.Danger)))
+			ui.Button("重试加载").OnClick(func() {
+				mgr.RetryMediaPreview(msg)
+			})
 		}
 	})
+}
+
+func openStickerInlinePlayer(path string) (*ui.VideoPlayer, error) {
+	if mediax.IsWebMFile(path) {
+		dec, err := mediax.NewWebMDecoder(path)
+		if err != nil {
+			return nil, err
+		}
+		p, err := ui.NewVideoPlayer(dec)
+		if err != nil {
+			if c, ok := dec.(interface{ Close() error }); ok {
+				_ = c.Close()
+			}
+			return nil, err
+		}
+		return p.SetLoop(true).SetMuted(true), nil
+	}
+	if mediax.IsAnimatedWebPFile(path) {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		dec, err := mediax.NewAnimatedWebPDecoder(raw)
+		if err != nil {
+			return nil, err
+		}
+		p, err := ui.NewVideoPlayer(dec)
+		if err != nil {
+			return nil, err
+		}
+		return p.SetLoop(true).SetMuted(true), nil
+	}
+	return nil, fmt.Errorf("not an inline sticker animation")
 }
 
 func renderVideoBubble(mgr *app.AccountManager, msg domain.Message) {
@@ -159,6 +391,12 @@ func renderVideoBubble(mgr *app.AccountManager, msg domain.Message) {
 	var thumbBmp *ui.Bitmap
 	if media.ThumbLocalPath != "" {
 		thumbBmp, _ = mgr.LoadBitmap(media.ThumbLocalPath, 480)
+	}
+	if thumbBmp == nil && media.LocalPath != "" && (media.IsWebM() || media.IsWebP()) {
+		thumbBmp, _ = mgr.LoadBitmap(media.LocalPath, 480)
+	}
+	if (thumbBmp == nil || strings.Contains(filepath.Base(media.ThumbLocalPath), "_stripped")) && media.Error == "" {
+		mgr.EnsureMediaPreview(msg)
 	}
 	w, h := media.Width, media.Height
 	if (w <= 0 || h <= 0) && thumbBmp != nil {
@@ -295,6 +533,17 @@ func renderVideoBubble(mgr *app.AccountManager, msg domain.Message) {
 
 func renderDocumentBubble(mgr *app.AccountManager, msg domain.Message) {
 	media := *msg.Media
+	savedPath := media.SavedPath
+	if savedPath != "" {
+		if info, err := os.Stat(savedPath); err != nil || info.IsDir() {
+			savedPath = ""
+		}
+	}
+	openPath := savedPath
+	if openPath == "" {
+		openPath = media.LocalPath
+	}
+
 	ui.Column().Style(s.Of(
 		s.Width(300),
 		s.Padding(10, 12),
@@ -323,8 +572,12 @@ func renderDocumentBubble(mgr *app.AccountManager, msg domain.Message) {
 				}
 				ui.Text(name).Style(s.Of(s.FontSize(13), s.FontWeight(s.Semibold), s.SingleLine(true), s.Ellipsis("…")))
 				meta := formatByteSize(media.SizeBytes)
-				if media.LocalPath != "" && !media.Downloading {
-					meta += " · 已缓存"
+				if !media.Downloading {
+					if savedPath != "" {
+						meta += " · 已保存到下载文件夹"
+					} else if media.LocalPath != "" {
+						meta += " · 已缓存"
+					}
 				}
 				ui.Text(meta).Style(s.Of(s.FontSize(11), s.TextColor(colorBubbleMuted)))
 			})
@@ -332,20 +585,25 @@ func renderDocumentBubble(mgr *app.AccountManager, msg domain.Message) {
 
 		if media.Downloading {
 			ui.ProgressBar(media.Progress).Style(s.Of(s.Width(s.Fill), s.Height(5), s.TextColor(colorBrand)))
-		} else if media.LocalPath != "" {
-			localPath := media.LocalPath
+		} else if openPath != "" {
+			targetPath := openPath
 			ui.Row().Style(s.Of(s.Width(s.Fill), s.Gap(6))).Children(func() {
 				ui.Button("打开文件").OnClick(func() {
-					_ = mygo.Shell.OpenPath(localPath)
+					_ = mygo.Shell.OpenPath(targetPath)
 				})
 				ui.Button("定位文件").OnClick(func() {
-					_ = mygo.Shell.RevealItem(localPath)
+					_ = mygo.Shell.RevealItem(targetPath)
 				})
+				if savedPath == "" {
+					ui.Button("保存到下载").OnClick(func() {
+						mgr.DownloadFileToDownloads(msg)
+					})
+				}
 			})
 		} else {
 			ui.Row().Style(s.Of(s.Width(s.Fill), s.Justify(s.End))).Children(func() {
 				ui.Button("下载文件").OnClick(func() {
-					mgr.DownloadMessageMedia(msg)
+					mgr.DownloadFileToDownloads(msg)
 				})
 			})
 		}
@@ -378,7 +636,7 @@ func imageLightboxDialog(mgr *app.AccountManager) {
 				s.Gap(12),
 			))
 
-		// Top toolbar: title, gallery nav, zoom controls (for images), external open, close.
+		// Top toolbar: title, gallery nav, zoom controls (for images), save to Downloads, external open, close.
 		ui.Row().Style(s.Of(s.Width(s.Fill), s.Align(s.Center), s.Gap(8))).Children(func() {
 			ui.Column().Style(s.Of(s.Grow(1), s.MinWidth(0), s.Gap(2))).Children(func() {
 				ui.Row().Style(s.Of(s.Align(s.Center), s.Gap(8))).Children(func() {
@@ -435,9 +693,10 @@ func imageLightboxDialog(mgr *app.AccountManager) {
 					})
 			})
 
-			// Image-specific zoom controls.
+			// Image-specific zoom controls (for static images).
 			ui.Show(func() bool {
-				return mgr.State.LightboxKind.Get() == domain.MediaPhoto && mgr.State.LightboxPath.Get() != ""
+				p := mgr.State.LightboxPath.Get()
+				return mgr.State.LightboxKind.Get() == domain.MediaPhoto && p != "" && !mediax.IsWebMFile(p) && !mediax.IsAnimatedWebPFile(p)
 			}, func() {
 				ui.Button("-").Label("缩小图片").OnClick(func() {
 					zoom.Update(func(v float64) float64 {
@@ -465,18 +724,23 @@ func imageLightboxDialog(mgr *app.AccountManager) {
 			ui.Show(func() bool {
 				return mgr.State.LightboxPath.Get() != ""
 			}, func() {
+				ui.Button("保存到下载").
+					Label("保存到下载文件夹").
+					OnClick(func() {
+						mgr.SaveLightboxMediaToDownloads()
+					})
 				ui.Button(func() string {
 					if mgr.State.LightboxKind.Get() == domain.MediaVideo {
 						return "外部播放"
 					}
 					return "打开原图"
 				}).OnClick(func() {
-					if p := mgr.State.LightboxPath.Peek(); p != "" {
+					if p := mgr.LightboxRevealPath(); p != "" {
 						_ = mygo.Shell.OpenPath(p)
 					}
 				})
 				ui.Button("定位文件").OnClick(func() {
-					if p := mgr.State.LightboxPath.Peek(); p != "" {
+					if p := mgr.LightboxRevealPath(); p != "" {
 						_ = mygo.Shell.RevealItem(p)
 					}
 				})
@@ -507,7 +771,7 @@ func imageLightboxDialog(mgr *app.AccountManager) {
 				renderLightboxLoadingStage(mgr)
 				return
 			}
-			if st.Kind == domain.MediaVideo {
+			if st.Kind == domain.MediaVideo || mediax.IsWebMFile(st.Path) || mediax.IsAnimatedWebPFile(st.Path) {
 				renderLightboxVideoStage(mgr, st.Path)
 				return
 			}
@@ -829,10 +1093,11 @@ func renderLightboxVideoStage(mgr *app.AccountManager, path string) {
 	})
 }
 
-// openMediaVideoPlayer opens GIF/APNG clips with pure-Go decoders (works everywhere)
-// and opens MP4/MOV/WebM/MKV/AVI videos with MyGo's native GPU media framework (Media Foundation / AVFoundation / GStreamer).
+// openMediaVideoPlayer opens GIF, APNG, animated WebP, and WebM (VP8/VP9 + alpha) clips with
+// pure-Go decoders (working identically across Windows, macOS, and Linux without external codecs),
+// and opens MP4/MOV/MKV/AVI videos with MyGo's native GPU media framework.
 func openMediaVideoPlayer(path string) (*ui.VideoPlayer, error) {
-	header := make([]byte, 8)
+	header := make([]byte, 16)
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -875,6 +1140,39 @@ func openMediaVideoPlayer(path string) (*ui.VideoPlayer, error) {
 		return p.SetLoop(true), nil
 	}
 
+	if mediax.IsWebPBytes(header) || ext == ".webp" {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		if mediax.IsAnimatedWebP(data) {
+			dec, err := mediax.NewAnimatedWebPDecoder(data)
+			if err != nil {
+				return nil, err
+			}
+			p, err := ui.NewVideoPlayer(dec)
+			if err != nil {
+				return nil, err
+			}
+			return p.SetLoop(true), nil
+		}
+	}
+
+	if mediax.IsWebMBytes(header) || ext == ".webm" {
+		dec, err := mediax.NewWebMDecoder(path)
+		if err == nil && dec != nil {
+			p, perr := ui.NewVideoPlayer(dec)
+			if perr == nil {
+				return p.SetLoop(true), nil
+			}
+			if c, ok := dec.(interface{ Close() error }); ok {
+				_ = c.Close()
+			}
+		}
+		// Fallback to system media framework if a WebM uses a non-VP8/VP9 codec (e.g., AV1).
+		return video.Open(path)
+	}
+
 	return video.Open(path)
 }
 
@@ -889,6 +1187,20 @@ func pickAndAttachFile(mgr *app.AccountManager) {
 		}
 		mgr.AttachFile(paths[0])
 	}()
+}
+
+func fitStickerPreviewSize(w, h int, maxW, maxH float32) (float32, float32) {
+	if w <= 0 || h <= 0 {
+		return maxW, maxH
+	}
+	fw, fh := float32(w), float32(h)
+	scale := min(maxW/fw, maxH/fh)
+	if scale > 1.0 {
+		scale = 1.0
+	}
+	dw := max(fw*scale, 88)
+	dh := max(fh*scale, 88)
+	return dw, dh
 }
 
 func fitMediaPreviewSize(w, h int, maxW, maxH, defaultW, defaultH float32) (float32, float32) {
@@ -928,6 +1240,8 @@ func formatPhotoBadge(media domain.MediaAttachment, w, h int) string {
 func formatVideoBadge(media domain.MediaAttachment) string {
 	parts := make([]string, 0, 3)
 	switch {
+	case media.IsWebM() && media.Duration <= 0:
+		parts = append(parts, "WebM")
 	case media.Animated:
 		parts = append(parts, "GIF")
 	case media.Duration > 0:

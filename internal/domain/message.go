@@ -1,6 +1,10 @@
 package domain
 
-import "time"
+import (
+	"path/filepath"
+	"strings"
+	"time"
+)
 
 // SendStatus represents delivery status of a message.
 type SendStatus string
@@ -71,20 +75,77 @@ type MediaAttachment struct {
 	Duration       float64   `json:"duration,omitempty"`
 	Waveform       []byte    `json:"waveform,omitempty"`
 	LocalPath      string    `json:"local_path,omitempty"`
+	SavedPath      string    `json:"saved_path,omitempty"`
 	Caption        string    `json:"caption,omitempty"`
 	Progress       float64   `json:"progress,omitempty"`
 	Downloading    bool      `json:"-"`
 	Error          string    `json:"-"`
 }
 
-// IsPreviewableImage reports whether the attachment can be rendered as an image preview.
+// IsWebP reports whether the attachment is a WebP image or static/animated WebP sticker.
+func (a MediaAttachment) IsWebP() bool {
+	return strings.EqualFold(a.MimeType, "image/webp") ||
+		strings.EqualFold(filepath.Ext(a.FileName), ".webp") ||
+		strings.EqualFold(filepath.Ext(a.LocalPath), ".webp")
+}
+
+// IsWebM reports whether the attachment is a WebM video clip or Telegram WebM video sticker.
+func (a MediaAttachment) IsWebM() bool {
+	return strings.EqualFold(a.MimeType, "video/webm") ||
+		strings.EqualFold(filepath.Ext(a.FileName), ".webm") ||
+		strings.EqualFold(filepath.Ext(a.LocalPath), ".webm")
+}
+
+// IsTGS reports whether the attachment is a Telegram Lottie (.tgs) vector sticker.
+func (a MediaAttachment) IsTGS() bool {
+	return strings.EqualFold(a.MimeType, "application/x-tgsticker") ||
+		strings.EqualFold(filepath.Ext(a.FileName), ".tgs")
+}
+
+// IsStaticSticker reports whether the attachment is a static raster sticker (typically WebP/PNG).
+func (a MediaAttachment) IsStaticSticker() bool {
+	return a.Kind == MediaSticker && !a.IsWebM() && !a.IsTGS()
+}
+
+// IsVideoSticker reports whether the attachment is an animated WebM video sticker.
+func (a MediaAttachment) IsVideoSticker() bool {
+	return a.Kind == MediaSticker && a.IsWebM()
+}
+
+// IsPreviewableImage reports whether the attachment can be rendered as an inline/lightbox image preview.
 func (a MediaAttachment) IsPreviewableImage() bool {
-	return a.Kind == MediaPhoto
+	if a.Kind == MediaPhoto || a.IsStaticSticker() {
+		return true
+	}
+	if a.Kind == MediaDocument {
+		mime := strings.ToLower(strings.TrimSpace(a.MimeType))
+		if strings.HasPrefix(mime, "image/") && mime != "image/gif" && mime != "image/svg+xml" {
+			return true
+		}
+		switch strings.ToLower(filepath.Ext(a.FileName)) {
+		case ".png", ".jpg", ".jpeg", ".webp", ".bmp":
+			return true
+		}
+	}
+	return false
 }
 
 // IsPreviewableVideo reports whether the attachment can be rendered as a video/animated preview.
 func (a MediaAttachment) IsPreviewableVideo() bool {
-	return a.Kind == MediaVideo
+	if a.Kind == MediaVideo || a.IsVideoSticker() {
+		return true
+	}
+	if a.Kind == MediaDocument {
+		mime := strings.ToLower(strings.TrimSpace(a.MimeType))
+		if strings.HasPrefix(mime, "video/") || mime == "image/gif" {
+			return true
+		}
+		switch strings.ToLower(filepath.Ext(a.FileName)) {
+		case ".webm", ".mp4", ".mov", ".m4v", ".mkv", ".avi", ".gif":
+			return true
+		}
+	}
+	return false
 }
 
 // IsVoice reports whether the attachment is a voice message with playable audio.

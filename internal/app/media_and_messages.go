@@ -394,8 +394,240 @@ func (m *AccountManager) sendPendingFile(peer domain.PeerKey, filePath, caption 
 	})
 }
 
-// DownloadMessageMedia downloads a message's photo, video, or file attachment to the account's isolated media/ folder.
+const (
+	autoPreviewMaxImageDocBytes = 10 << 20 // 10 MiB auto-preview ceiling for uncompressed image documents
+	autoPreviewMaxStickerBytes  = 5 << 20  // 5 MiB ceiling for WebP/WebM stickers
+	autoPreviewMaxWebMBytes     = 8 << 20  // 8 MiB auto-preview ceiling for thumbnail-less WebM clips
+)
+
+func mediaCacheExtension(media domain.MediaAttachment) string {
+	if ext := strings.ToLower(filepath.Ext(media.FileName)); ext != "" {
+		return ext
+	}
+	mimeLower := strings.ToLower(strings.TrimSpace(media.MimeType))
+	switch mimeLower {
+	case "image/webp":
+		return ".webp"
+	case "video/webm":
+		return ".webm"
+	case "image/png":
+		return ".png"
+	case "image/jpeg":
+		return ".jpg"
+	case "image/gif":
+		return ".gif"
+	case "image/bmp":
+		return ".bmp"
+	case "audio/ogg":
+		return ".ogg"
+	case "application/x-tgsticker":
+		return ".tgs"
+	}
+	if exts, err := mime.ExtensionsByType(media.MimeType); err == nil && len(exts) > 0 {
+		return exts[0]
+	}
+	switch media.Kind {
+	case domain.MediaPhoto:
+		return ".jpg"
+	case domain.MediaVideo:
+		return ".mp4"
+	case domain.MediaVoice:
+		return ".ogg"
+	case domain.MediaSticker:
+		if media.IsWebM() {
+			return ".webm"
+		}
+		return ".webp"
+	default:
+		return ""
+	}
+}
+
+func isStrippedThumbPath(path string) bool {
+	return path != "" && strings.Contains(filepath.Base(path), "_stripped")
+}
+
+func needsThumbUpgrade(media domain.MediaAttachment) bool {
+	if media.ThumbLocalPath == "" {
+		return true
+	}
+	return isStrippedThumbPath(media.ThumbLocalPath) && media.ThumbSize != ""
+}
+
+func shouldAutoPreviewFull(media domain.MediaAttachment) bool {
+	switch media.Kind {
+	case domain.MediaPhoto:
+		if !media.IsDocument {
+			return true
+		}
+		return media.SizeBytes <= 0 || media.SizeBytes <= autoPreviewMaxImageDocBytes
+	case domain.MediaSticker:
+		if media.IsTGS() {
+			return false
+		}
+		return media.SizeBytes <= 0 || media.SizeBytes <= autoPreviewMaxStickerBytes
+	case domain.MediaVideo:
+		if media.IsWebM() && media.ThumbSize == "" {
+			return media.SizeBytes <= 0 || media.SizeBytes <= autoPreviewMaxWebMBytes
+		}
+		return false
+	case domain.MediaDocument:
+		if media.IsPreviewableImage() {
+			return media.SizeBytes <= 0 || media.SizeBytes <= autoPreviewMaxImageDocBytes
+		}
+		if media.IsWebM() && media.ThumbSize == "" {
+			return media.SizeBytes <= 0 || media.SizeBytes <= autoPreviewMaxWebMBytes
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+// DownloadMessageMedia downloads a message's attachment into the user's Downloads folder (wired in downloads.go).
+// Preview auto-fetching and lightbox streaming use downloadMediaToCache instead.
 func (m *AccountManager) DownloadMessageMedia(msg domain.Message) {
+	m.DownloadFileToDownloads(msg)
+}
+
+// downloadMediaToCache fetches media into the account's isolated LRU cache folder for inline or lightbox preview.
+// Concurrent requests for the same FileKey are deduplicated via mediaInFlight; background auto-prefetch jobs
+// share a bounded concurrency semaphore (4 workers) and bail out early if the user switches chats/accounts.
+func (m *AccountManager) downloadMediaToCache(id domain.AccountID, peer domain.PeerKey, msg domain.Message, priority bool) {
+	if msg.Media == nil || peer.IsZero() {
+		return
+	}
+
+	m.mu.Lock()
+	if id == "" {
+		id = m.activeID
+	}
+	rt, ok := m.runtimes[id]
+	if !ok || rt.Backend == nil || rt.Cache == nil || m.activeID != id {
+		m.mu.Unlock()
+		return
+	}
+
+	fileKey := msg.Media.FileKey
+	if fileKey == "" {
+		fileKey = fmt.Sprintf("msg_%d_%s", msg.StableKey(), msg.Media.FileName)
+	}
+	inFlightKey := string(id) + ":media:" + fileKey
+
+	// Fast-path: check SQLite media LRU cache on disk first (verifying file still exists).
+	if cachedPath, found := rt.Cache.LookupMedia(fileKey); found {
+		delete(m.mediaFailed, inFlightKey)
+		m.mu.Unlock()
+		m.updateMessageMediaProgress(id, peer, msg.StableKey(), 1, cachedPath, false, "")
+		if msg.Media.IsWebM() && needsThumbUpgrade(*msg.Media) {
+			cp := msg
+			mCopy := *msg.Media
+			mCopy.LocalPath = cachedPath
+			cp.Media = &mCopy
+			m.downloadThumbnailToCache(id, peer, cp, false)
+		}
+		return
+	}
+
+	if m.mediaInFlight[inFlightKey] {
+		m.mu.Unlock()
+		return
+	}
+	if !priority && m.mediaFailed[inFlightKey] {
+		m.mu.Unlock()
+		return
+	}
+	if priority {
+		delete(m.mediaFailed, inFlightKey)
+	}
+	m.mediaInFlight[inFlightKey] = true
+
+	ext := mediaCacheExtension(*msg.Media)
+	safeName := sanitizeFileName(fileKey + ext)
+	destPath := filepath.Join(rt.Cache.MediaDir(), safeName)
+	b := rt.Backend
+	mediaCopy := *msg.Media
+	mediaCopy.FileKey = fileKey
+	m.mu.Unlock()
+
+	if priority {
+		m.updateMessageMediaProgress(id, peer, msg.StableKey(), 0.05, "", true, "")
+	}
+
+	m.goRun(func() {
+		defer func() {
+			m.mu.Lock()
+			delete(m.mediaInFlight, inFlightKey)
+			m.mu.Unlock()
+		}()
+
+		if !priority {
+			select {
+			case m.mediaPrefetchSem <- struct{}{}:
+				defer func() { <-m.mediaPrefetchSem }()
+			case <-m.rootCtx.Done():
+				return
+			}
+			// Skip stale background prefetch if the user switched account or conversation while queued.
+			if !m.isMediaPrefetchRelevant(id, peer) {
+				return
+			}
+			m.updateMessageMediaProgress(id, peer, msg.StableKey(), 0.05, "", true, "")
+		}
+
+		ctx, cancel := context.WithTimeout(m.rootCtx, 2*time.Minute)
+		defer cancel()
+		localPath, err := b.DownloadMedia(ctx, mediaCopy, destPath, func(p float64) {
+			m.updateMessageMediaProgress(id, peer, msg.StableKey(), p, "", true, "")
+		})
+		if err != nil {
+			m.mu.Lock()
+			m.mediaFailed[inFlightKey] = true
+			m.mu.Unlock()
+			m.updateMessageMediaProgress(id, peer, msg.StableKey(), 0, "", false, err.Error())
+			return
+		}
+
+		var sizeBytes int64
+		if stat, serr := os.Stat(localPath); serr == nil {
+			sizeBytes = stat.Size()
+		}
+		m.mu.Lock()
+		delete(m.mediaFailed, inFlightKey)
+		if rt, ok := m.runtimes[id]; ok && rt.Cache != nil {
+			_ = rt.Cache.PutMedia(fileKey, localPath, mediaCopy.MimeType, sizeBytes)
+			_ = rt.Cache.PruneMediaLRU(mediaCacheMaxBytes)
+		}
+		m.mu.Unlock()
+
+		m.updateMessageMediaProgress(id, peer, msg.StableKey(), 1, localPath, false, "")
+
+		// For WebM videos/stickers or videos without a sharp poster, extract a local PNG poster immediately.
+		if (mediaCopy.IsWebM() || mediaCopy.Kind == domain.MediaVideo) && needsThumbUpgrade(mediaCopy) {
+			cp := msg
+			mCopy := mediaCopy
+			mCopy.LocalPath = localPath
+			cp.Media = &mCopy
+			m.downloadThumbnailToCache(id, peer, cp, false)
+		}
+	})
+}
+
+func (m *AccountManager) isMediaPrefetchRelevant(id domain.AccountID, peer domain.PeerKey) bool {
+	m.mu.Lock()
+	sameAccount := m.activeID == id
+	m.mu.Unlock()
+	if !sameAccount {
+		return false
+	}
+	m.historyMu.Lock()
+	curPeer := m.activePeer
+	m.historyMu.Unlock()
+	return curPeer == peer || curPeer.IsZero()
+}
+
+// DownloadMessageThumbnail downloads or extracts a lightweight preview poster frame for a video/sticker/document message.
+func (m *AccountManager) DownloadMessageThumbnail(msg domain.Message) {
 	if msg.Media == nil {
 		return
 	}
@@ -406,73 +638,118 @@ func (m *AccountManager) DownloadMessageMedia(msg domain.Message) {
 	if peer.IsZero() {
 		return
 	}
-
 	m.mu.Lock()
 	id := m.activeID
+	m.mu.Unlock()
+	m.downloadThumbnailToCache(id, peer, msg, false)
+}
+
+func (m *AccountManager) downloadThumbnailToCache(id domain.AccountID, peer domain.PeerKey, msg domain.Message, priority bool) {
+	if msg.Media == nil || !needsThumbUpgrade(*msg.Media) || peer.IsZero() {
+		return
+	}
+
+	m.mu.Lock()
+	if id == "" {
+		id = m.activeID
+	}
 	rt, ok := m.runtimes[id]
-	if !ok || rt.Backend == nil {
+	if !ok || rt.Backend == nil || rt.Cache == nil || m.activeID != id {
 		m.mu.Unlock()
 		return
 	}
-
-	fileKey := msg.Media.FileKey
-	if fileKey == "" {
-		fileKey = fmt.Sprintf("msg_%d_%s", msg.ID, msg.Media.FileName)
+	thumbKey := msg.Media.ThumbFileKey
+	if thumbKey == "" {
+		thumbKey = fmt.Sprintf("thumb_%d", msg.StableKey())
 	}
+	inFlightKey := string(id) + ":thumb:" + thumbKey
 
-	// Fast-path: check SQLite media LRU cache on disk first.
-	if cachedPath, found := rt.Cache.LookupMedia(fileKey); found {
+	if cachedThumb, found := rt.Cache.LookupMedia(thumbKey); found {
+		delete(m.mediaFailed, inFlightKey)
 		m.mu.Unlock()
-		m.updateMessageMediaProgress(id, peer, msg.StableKey(), 1, cachedPath, false, "")
+		m.updateMessageThumbPath(id, peer, msg.StableKey(), cachedThumb, 0, 0, 0)
 		return
 	}
-
-	ext := filepath.Ext(msg.Media.FileName)
-	if ext == "" {
-		switch msg.Media.Kind {
-		case domain.MediaPhoto:
-			ext = ".jpg"
-		case domain.MediaVideo:
-			ext = ".mp4"
-		}
+	if m.mediaInFlight[inFlightKey] {
+		m.mu.Unlock()
+		return
 	}
-	safeName := sanitizeFileName(fileKey + ext)
-	destPath := filepath.Join(rt.Cache.MediaDir(), safeName)
+	if !priority && m.mediaFailed[inFlightKey] {
+		m.mu.Unlock()
+		return
+	}
+	m.mediaInFlight[inFlightKey] = true
+
+	destPath := filepath.Join(rt.Cache.MediaDir(), sanitizeFileName(thumbKey+".png"))
 	b := rt.Backend
 	mediaCopy := *msg.Media
-	mediaCopy.FileKey = fileKey
+	mediaCopy.ThumbFileKey = thumbKey
 	m.mu.Unlock()
 
-	m.updateMessageMediaProgress(id, peer, msg.StableKey(), 0.05, "", true, "")
-
 	m.goRun(func() {
-		ctx, cancel := context.WithTimeout(m.rootCtx, 2*time.Minute)
-		defer cancel()
-		localPath, err := b.DownloadMedia(ctx, mediaCopy, destPath, func(p float64) {
-			m.updateMessageMediaProgress(id, peer, msg.StableKey(), p, "", true, "")
-		})
-		if err != nil {
-			m.updateMessageMediaProgress(id, peer, msg.StableKey(), 0, "", false, err.Error())
+		defer func() {
+			m.mu.Lock()
+			delete(m.mediaInFlight, inFlightKey)
+			m.mu.Unlock()
+		}()
+
+		if !priority {
+			select {
+			case m.mediaPrefetchSem <- struct{}{}:
+				defer func() { <-m.mediaPrefetchSem }()
+			case <-m.rootCtx.Done():
+				return
+			}
+			if !m.isMediaPrefetchRelevant(id, peer) {
+				return
+			}
+		}
+
+		var (
+			thumbPath string
+			durSec    float64
+			w, h      int
+			err       error
+		)
+		if mediaCopy.LocalPath != "" && (mediaCopy.Kind == domain.MediaVideo || mediaCopy.IsWebM() || mediaCopy.IsVideoSticker()) {
+			durSec, w, h, thumbPath, err = ExtractVideoPreview(mediaCopy.LocalPath, destPath)
+		}
+		if thumbPath == "" && mediaCopy.ThumbSize != "" {
+			ctx, cancel := context.WithTimeout(m.rootCtx, 30*time.Second)
+			defer cancel()
+			thumbPath, err = b.DownloadThumbnail(ctx, mediaCopy, destPath)
+		}
+		if err != nil || thumbPath == "" {
+			m.mu.Lock()
+			m.mediaFailed[inFlightKey] = true
+			m.mu.Unlock()
 			return
 		}
 		var sizeBytes int64
-		if stat, serr := os.Stat(localPath); serr == nil {
+		if stat, serr := os.Stat(thumbPath); serr == nil {
 			sizeBytes = stat.Size()
 		}
 		m.mu.Lock()
-		if rt, ok := m.runtimes[id]; ok {
-			_ = rt.Cache.PutMedia(fileKey, localPath, mediaCopy.MimeType, sizeBytes)
+		delete(m.mediaFailed, inFlightKey)
+		if rt, ok := m.runtimes[id]; ok && rt.Cache != nil {
+			_ = rt.Cache.PutMedia(thumbKey, thumbPath, "image/png", sizeBytes)
 			_ = rt.Cache.PruneMediaLRU(mediaCacheMaxBytes)
 		}
 		m.mu.Unlock()
 
-		m.updateMessageMediaProgress(id, peer, msg.StableKey(), 1, localPath, false, "")
+		m.updateMessageThumbPath(id, peer, msg.StableKey(), thumbPath, durSec, w, h)
 	})
 }
 
-// DownloadMessageThumbnail downloads or extracts a lightweight preview poster frame for a video/document message.
-func (m *AccountManager) DownloadMessageThumbnail(msg domain.Message) {
-	if msg.Media == nil || msg.Media.ThumbLocalPath != "" {
+// EnsureMediaPreview lazily triggers an automatic background cache preview download for any visible
+// photo, WebP image, WebM clip/sticker, or video thumbnail without mutating UI signals synchronously.
+// Safe to call directly from UI render closures.
+func (m *AccountManager) EnsureMediaPreview(msg domain.Message) {
+	if msg.Media == nil {
+		return
+	}
+	media := *msg.Media
+	if media.Downloading || media.Error != "" {
 		return
 	}
 	peer := msg.Peer
@@ -486,62 +763,65 @@ func (m *AccountManager) DownloadMessageThumbnail(msg domain.Message) {
 	m.mu.Lock()
 	id := m.activeID
 	rt, ok := m.runtimes[id]
-	if !ok || rt.Backend == nil {
+	if !ok || rt.Backend == nil || rt.Cache == nil {
 		m.mu.Unlock()
 		return
 	}
-	thumbKey := msg.Media.ThumbFileKey
-	if thumbKey == "" {
-		thumbKey = fmt.Sprintf("thumb_%d", msg.StableKey())
-	}
-	if cachedThumb, found := rt.Cache.LookupMedia(thumbKey); found {
-		m.mu.Unlock()
-		m.updateMessageThumbPath(id, peer, msg.StableKey(), cachedThumb, 0, 0, 0)
-		return
-	}
-	destPath := filepath.Join(rt.Cache.MediaDir(), sanitizeFileName(thumbKey+".png"))
-	b := rt.Backend
-	mediaCopy := *msg.Media
-	mediaCopy.ThumbFileKey = thumbKey
 	m.mu.Unlock()
 
-	m.goRun(func() {
-		var (
-			thumbPath string
-			durSec    float64
-			w, h      int
-			err       error
-		)
-		if mediaCopy.LocalPath != "" && mediaCopy.Kind == domain.MediaVideo {
-			durSec, w, h, thumbPath, err = ExtractVideoPreview(mediaCopy.LocalPath, destPath)
-		}
-		if thumbPath == "" && mediaCopy.ThumbSize != "" {
-			ctx, cancel := context.WithTimeout(m.rootCtx, 30*time.Second)
-			defer cancel()
-			thumbPath, err = b.DownloadThumbnail(ctx, mediaCopy, destPath)
-		}
-		if err != nil || thumbPath == "" {
+	if shouldAutoPreviewFull(media) {
+		if media.LocalPath == "" {
+			m.downloadMediaToCache(id, peer, msg, false)
 			return
 		}
-		var sizeBytes int64
-		if stat, serr := os.Stat(thumbPath); serr == nil {
-			sizeBytes = stat.Size()
+		// Recover automatically if a previously cached preview file was deleted or evicted on disk.
+		if _, err := os.Stat(media.LocalPath); os.IsNotExist(err) {
+			cp := msg
+			mCopy := media
+			mCopy.LocalPath = ""
+			cp.Media = &mCopy
+			m.downloadMediaToCache(id, peer, cp, false)
+			return
 		}
-		m.mu.Lock()
-		if rt, ok := m.runtimes[id]; ok {
-			_ = rt.Cache.PutMedia(thumbKey, thumbPath, "image/png", sizeBytes)
-			_ = rt.Cache.PruneMediaLRU(mediaCacheMaxBytes)
-		}
-		m.mu.Unlock()
+	}
 
-		m.updateMessageThumbPath(id, peer, msg.StableKey(), thumbPath, durSec, w, h)
-	})
+	if needsThumbUpgrade(media) && (media.ThumbSize != "" || (media.LocalPath != "" && (media.Kind == domain.MediaVideo || media.IsWebM()))) {
+		m.downloadThumbnailToCache(id, peer, msg, false)
+	}
+}
+
+// RetryMediaPreview clears any prior failure marker for msg and retries preview download with high priority.
+func (m *AccountManager) RetryMediaPreview(msg domain.Message) {
+	if msg.Media == nil {
+		return
+	}
+	peer := msg.Peer
+	if peer.IsZero() {
+		peer = m.State.ActivePeer.Peek()
+	}
+	if peer.IsZero() {
+		return
+	}
+	m.mu.Lock()
+	id := m.activeID
+	fileKey := msg.Media.FileKey
+	if fileKey == "" {
+		fileKey = fmt.Sprintf("msg_%d_%s", msg.StableKey(), msg.Media.FileName)
+	}
+	delete(m.mediaFailed, string(id)+":media:"+fileKey)
+	if msg.Media.ThumbFileKey != "" {
+		delete(m.mediaFailed, string(id)+":thumb:"+msg.Media.ThumbFileKey)
+	}
+	m.mu.Unlock()
+
+	m.downloadMediaToCache(id, peer, msg, true)
 }
 
 func (m *AccountManager) autoPrefetchMedia(id domain.AccountID, peer domain.PeerKey, msgs []domain.Message) {
-	photosPrefetched := 0
-	videoThumbsPrefetched := 0
-	for i := len(msgs) - 1; i >= 0 && (photosPrefetched < 6 || videoThumbsPrefetched < 6); i-- {
+	// Queue newest messages first so visible bottom items finish downloading first;
+	// bounded concurrency (mediaPrefetchSem) & deduplication (mediaInFlight) prevent flooding
+	// while removing the old 6-photo limit that left older photos stuck behind a manual button.
+	for i := len(msgs) - 1; i >= 0; i-- {
 		msg := msgs[i]
 		if msg.Media == nil {
 			continue
@@ -552,16 +832,23 @@ func (m *AccountManager) autoPrefetchMedia(id domain.AccountID, peer domain.Peer
 		if !isActive {
 			return
 		}
-		switch msg.Media.Kind {
-		case domain.MediaPhoto:
-			if msg.Media.LocalPath == "" && photosPrefetched < 6 {
-				photosPrefetched++
-				m.DownloadMessageMedia(msg)
+
+		media := *msg.Media
+		if shouldAutoPreviewFull(media) {
+			if media.LocalPath == "" {
+				m.downloadMediaToCache(id, peer, msg, false)
+			} else if _, err := os.Stat(media.LocalPath); os.IsNotExist(err) {
+				cp := msg
+				mCopy := media
+				mCopy.LocalPath = ""
+				cp.Media = &mCopy
+				m.downloadMediaToCache(id, peer, cp, false)
 			}
-		case domain.MediaVideo:
-			if msg.Media.ThumbLocalPath == "" && (msg.Media.ThumbSize != "" || msg.Media.LocalPath != "") && videoThumbsPrefetched < 6 {
-				videoThumbsPrefetched++
-				m.DownloadMessageThumbnail(msg)
+		}
+
+		if needsThumbUpgrade(media) && (media.ThumbSize != "" || (media.LocalPath != "" && (media.Kind == domain.MediaVideo || media.IsWebM()))) {
+			if media.Kind == domain.MediaVideo || media.Kind == domain.MediaSticker || media.IsPreviewableImage() || media.IsPreviewableVideo() {
+				m.downloadThumbnailToCache(id, peer, msg, false)
 			}
 		}
 	}
@@ -827,19 +1114,38 @@ func (m *AccountManager) updateMessageMediaProgress(id domain.AccountID, peer do
 	}
 }
 
-// OpenMediaLightbox opens the unified photo/video preview lightbox for a chat message.
+// OpenMediaLightbox opens the unified photo/sticker/video preview lightbox for a chat message.
 // If the full image or video is not yet downloaded locally, it opens immediately with poster/progress
-// and starts downloading in the background.
+// and starts a priority cache download in the background.
 func (m *AccountManager) OpenMediaLightbox(msg domain.Message) {
 	if msg.Media == nil {
 		return
 	}
 	media := *msg.Media
-	kind := media.Kind
-	if kind != domain.MediaPhoto && kind != domain.MediaVideo {
+	var kind domain.MediaKind
+	switch {
+	case media.IsPreviewableVideo():
+		kind = domain.MediaVideo
+	case media.IsPreviewableImage():
+		kind = domain.MediaPhoto
+	case media.Kind == domain.MediaSticker && media.ThumbLocalPath != "":
+		kind = domain.MediaPhoto
+	default:
 		return
 	}
-	needsDownload := media.LocalPath == "" && !media.Downloading
+
+	localPath := media.LocalPath
+	if localPath != "" {
+		if _, err := os.Stat(localPath); err != nil {
+			localPath = ""
+		}
+	}
+	needsDownload := localPath == "" && !media.Downloading && !(media.IsTGS() && media.ThumbLocalPath != "")
+	displayPath := localPath
+	if displayPath == "" && media.IsTGS() && media.ThumbLocalPath != "" {
+		displayPath = media.ThumbLocalPath
+	}
+
 	title := media.FileName
 	if title == "" {
 		if kind == domain.MediaVideo {
@@ -851,14 +1157,14 @@ func (m *AccountManager) OpenMediaLightbox(msg domain.Message) {
 	m.post(func() {
 		m.State.LightboxKind.Set(kind)
 		m.State.LightboxMsgKey.Set(msg.StableKey())
-		m.State.LightboxPath.Set(media.LocalPath)
+		m.State.LightboxPath.Set(displayPath)
 		m.State.LightboxThumbPath.Set(media.ThumbLocalPath)
 		m.State.LightboxTitle.Set(title)
 		m.State.LightboxCaption.Set(msg.Text)
 		m.State.LightboxDuration.Set(media.Duration)
 		m.State.LightboxError.Set(media.Error)
 		m.State.LightboxDownloading.Set(media.Downloading || needsDownload)
-		if media.LocalPath != "" {
+		if displayPath != "" {
 			m.State.LightboxProgress.Set(1)
 		} else if media.Downloading {
 			m.State.LightboxProgress.Set(media.Progress)
@@ -868,7 +1174,18 @@ func (m *AccountManager) OpenMediaLightbox(msg domain.Message) {
 		m.State.LightboxOpen.Set(true)
 	})
 	if needsDownload {
-		m.DownloadMessageMedia(msg)
+		peer := msg.Peer
+		if peer.IsZero() {
+			peer = m.State.ActivePeer.Peek()
+		}
+		m.mu.Lock()
+		id := m.activeID
+		m.mu.Unlock()
+		cp := msg
+		mCopy := media
+		mCopy.LocalPath = ""
+		cp.Media = &mCopy
+		m.downloadMediaToCache(id, peer, cp, true)
 	}
 }
 

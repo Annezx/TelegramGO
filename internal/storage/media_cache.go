@@ -7,6 +7,8 @@ import (
 	"sync"
 
 	"github.com/egoist/mygo/ui"
+
+	"github.com/Annezx/TelegramGO/internal/mediax"
 )
 
 // BitmapCache is a bounded thread-safe LRU cache of decoded & scaled *ui.Bitmap instances
@@ -36,6 +38,8 @@ func NewBitmapCache(capacity int) *BitmapCache {
 }
 
 // Load decodes (and downscales to maxSide) an image file from disk, caching the resulting *ui.Bitmap.
+// Supports PNG, JPEG, GIF, BMP, WebP (static lossy/lossless/alpha & animated first frame),
+// and WebM (first video frame with alpha channel when present).
 func (c *BitmapCache) Load(path string, maxSide int) (*ui.Bitmap, error) {
 	if path == "" {
 		return nil, os.ErrNotExist
@@ -51,18 +55,45 @@ func (c *BitmapCache) Load(path string, maxSide int) (*ui.Bitmap, error) {
 	}
 	c.mu.Unlock()
 
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	var bmp *ui.Bitmap
-	if maxSide > 0 {
-		bmp, err = ui.DecodeBitmapScaled(raw, maxSide)
+	var (
+		bmp *ui.Bitmap
+		err error
+	)
+
+	// Fast path for WebM files (video stickers / webm images): decode first frame directly
+	// without reading huge multi-megabyte video files wholly into RAM.
+	if mediax.IsWebMFile(path) {
+		img, _, _, _, werr := mediax.DecodeWebMFirstFrame(path, maxSide)
+		if werr != nil || img == nil {
+			if werr == nil {
+				werr = os.ErrInvalid
+			}
+			return nil, werr
+		}
+		bmp = ui.NewBitmap(img)
 	} else {
-		bmp, err = ui.DecodeBitmap(raw)
-	}
-	if err != nil {
-		return nil, err
+		raw, rerr := os.ReadFile(path)
+		if rerr != nil {
+			return nil, rerr
+		}
+		if maxSide > 0 {
+			bmp, err = ui.DecodeBitmapScaled(raw, maxSide)
+		} else {
+			bmp, err = ui.DecodeBitmap(raw)
+		}
+		if err != nil {
+			// Fallback to extended pure-Go decoder (animated WebP, WebM with non-standard ext, etc.).
+			if img, derr := mediax.DecodeStillImage(raw); derr == nil && img != nil {
+				if maxSide > 0 {
+					img = mediax.DownscaleImage(img, maxSide)
+				}
+				bmp = ui.NewBitmap(img)
+				err = nil
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	c.mu.Lock()

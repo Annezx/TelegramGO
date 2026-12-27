@@ -13,6 +13,8 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/video"
+
+	"github.com/Annezx/TelegramGO/internal/mediax"
 )
 
 // IsStaticImagePath reports whether path has a static raster image extension.
@@ -36,11 +38,33 @@ func IsVideoPath(path string) bool {
 }
 
 // ExtractVideoPreview decodes a representative poster frame (up to 480px) and basic
-// metadata from a local video or animated GIF off the UI thread.
+// metadata from a local video, WebM clip/sticker, or animated GIF off the UI thread.
 func ExtractVideoPreview(videoPath, outPNGPath string) (durationSec float64, width, height int, thumbPath string, err error) {
 	ext := strings.ToLower(filepath.Ext(videoPath))
 	if ext == ".gif" {
 		return extractGIFPreview(videoPath, outPNGPath)
+	}
+	if ext == ".webm" || mediax.IsWebMFile(videoPath) {
+		return extractWebMPreview(videoPath, outPNGPath)
+	}
+	if ext == ".webp" || mediax.IsWebPFile(videoPath) {
+		raw, rerr := os.ReadFile(videoPath)
+		if rerr != nil {
+			return 0, 0, 0, "", rerr
+		}
+		img, derr := mediax.DecodeStillImage(raw)
+		if derr != nil || img == nil {
+			if derr == nil {
+				derr = errors.New("empty webp image")
+			}
+			return 0, 0, 0, "", derr
+		}
+		b := img.Bounds()
+		scaled := mediax.DownscaleImage(img, 480)
+		if werr := writePNGFile(outPNGPath, scaled); werr != nil {
+			return 0, b.Dx(), b.Dy(), "", werr
+		}
+		return 0, b.Dx(), b.Dy(), outPNGPath, nil
 	}
 
 	r, err := video.NewReader(videoPath, video.ReaderOptions{
@@ -49,6 +73,10 @@ func ExtractVideoPreview(videoPath, outPNGPath string) (durationSec float64, wid
 		Software:  true,
 	})
 	if err != nil {
+		// Last-resort fallback for mislabeled WebM/Matroska containers.
+		if dur, w, h, tp, werr := extractWebMPreview(videoPath, outPNGPath); werr == nil && tp != "" {
+			return dur, w, h, tp, nil
+		}
 		return 0, 0, 0, "", err
 	}
 	defer r.Close()
@@ -75,6 +103,20 @@ func ExtractVideoPreview(videoPath, outPNGPath string) (durationSec float64, wid
 		return dur.Seconds(), w, h, "", err
 	}
 	return dur.Seconds(), w, h, outPNGPath, nil
+}
+
+func extractWebMPreview(webmPath, outPNGPath string) (float64, int, int, string, error) {
+	img, durSec, w, h, err := mediax.DecodeWebMFirstFrame(webmPath, 480)
+	if err != nil || img == nil {
+		if err == nil {
+			err = errors.New("empty webm frame")
+		}
+		return durSec, w, h, "", err
+	}
+	if err := writePNGFile(outPNGPath, img); err != nil {
+		return durSec, w, h, "", err
+	}
+	return durSec, w, h, outPNGPath, nil
 }
 
 func extractGIFPreview(gifPath, outPNGPath string) (float64, int, int, string, error) {

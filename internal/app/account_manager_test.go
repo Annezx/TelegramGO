@@ -210,6 +210,7 @@ func TestMilestone3EditDeleteMediaAndFTSSearch(t *testing.T) {
 	}
 	disp := newQueueDispatcher()
 
+	downloadsDir := t.TempDir()
 	mgr, err := app.NewAccountManager(app.ManagerOptions{
 		Registry:        reg,
 		Factory:         mock.NewFactory(mock.WithSyncDelay(5*time.Millisecond), mock.WithAutoReply(false)),
@@ -217,6 +218,7 @@ func TestMilestone3EditDeleteMediaAndFTSSearch(t *testing.T) {
 		DisconnectGrace: 10 * time.Millisecond,
 		SeedAccounts:    mock.SeedAccounts(),
 		MockMode:        true,
+		DownloadsDir:    downloadsDir,
 	})
 	if err != nil {
 		t.Fatalf("NewAccountManager: %v", err)
@@ -317,6 +319,9 @@ func TestMilestone3EditDeleteMediaAndFTSSearch(t *testing.T) {
 
 	if info, err := os.Stat(downloadedPath); err != nil || info.Size() == 0 {
 		t.Fatalf("expected non-empty downloaded document at %s, err=%v", downloadedPath, err)
+	}
+	if filepath.Dir(downloadedPath) != downloadsDir || filepath.Base(downloadedPath) != "TelegramGO_Milestone3_Architecture.md" {
+		t.Fatalf("expected document saved directly in DownloadsDir (%s) with original name, got %s", downloadsDir, downloadedPath)
 	}
 
 	// 5. Attach a local PNG and upload via SendDraft.

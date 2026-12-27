@@ -38,6 +38,7 @@ type ManagerOptions struct {
 	SeedAccounts    []domain.AccountProfile
 	MockMode        bool
 	AudioBackend    audiocapture.Backend
+	DownloadsDir    string
 }
 
 // AccountManager coordinates multi-account lifecycle under Active-Only Keep-Alive:
@@ -51,6 +52,7 @@ type AccountManager struct {
 	disconnectGrace time.Duration
 	mockMode        bool
 	audioBackend    audiocapture.Backend
+	downloadsDir    string
 
 	State *RootState
 
@@ -60,6 +62,9 @@ type AccountManager struct {
 	windowCtrl        WindowController
 	bitmaps           *storage.BitmapCache
 	avatarInFlight    map[string]bool
+	mediaInFlight     map[string]bool
+	mediaFailed       map[string]bool
+	mediaPrefetchSem  chan struct{}
 	pendingTGLink     string
 	nextLocalID       atomic.Int64
 	scrollReqSeq      atomic.Uint64
@@ -116,18 +121,22 @@ func NewAccountManager(opts ManagerOptions) (*AccountManager, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &AccountManager{
-		registry:        opts.Registry,
-		factory:         opts.Factory,
-		dispatcher:      disp,
-		disconnectGrace: grace,
-		mockMode:        opts.MockMode,
-		audioBackend:    opts.AudioBackend,
-		State:           NewRootState(),
-		runtimes:        make(map[domain.AccountID]*AccountRuntime),
-		bitmaps:         storage.NewBitmapCache(128),
-		avatarInFlight:  make(map[string]bool),
-		rootCtx:         ctx,
-		rootCancel:      cancel,
+		registry:         opts.Registry,
+		factory:          opts.Factory,
+		dispatcher:       disp,
+		disconnectGrace:  grace,
+		mockMode:         opts.MockMode,
+		audioBackend:     opts.AudioBackend,
+		downloadsDir:     strings.TrimSpace(opts.DownloadsDir),
+		State:            NewRootState(),
+		runtimes:         make(map[domain.AccountID]*AccountRuntime),
+		bitmaps:          storage.NewBitmapCache(128),
+		avatarInFlight:   make(map[string]bool),
+		mediaInFlight:    make(map[string]bool),
+		mediaFailed:      make(map[string]bool),
+		mediaPrefetchSem: make(chan struct{}, 4),
+		rootCtx:          ctx,
+		rootCancel:       cancel,
 	}
 
 	cfg := m.registry.Snapshot()
@@ -892,6 +901,7 @@ func (m *AccountManager) SelectPeer(peer domain.PeerKey) {
 		m.State.ShowChatSearch.Set(false)
 		m.State.ChatSearchQuery.Set("")
 	})
+	m.autoPrefetchMedia(id, peer, cachedMsgs)
 	m.loadHistoryAsync(id, peer)
 	m.loadBotInfoAsync(id, peer)
 }

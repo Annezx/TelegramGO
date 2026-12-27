@@ -25,6 +25,7 @@ import (
 	"github.com/gotd/td/telegram/auth/qrlogin"
 	"github.com/gotd/td/telegram/dcs"
 	"github.com/gotd/td/telegram/downloader"
+	"github.com/gotd/td/telegram/thumbnail"
 	"github.com/gotd/td/telegram/uploader"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
@@ -32,6 +33,7 @@ import (
 
 	"github.com/Annezx/TelegramGO/internal/backend"
 	"github.com/Annezx/TelegramGO/internal/domain"
+	"github.com/Annezx/TelegramGO/internal/mediax"
 	"github.com/Annezx/TelegramGO/internal/storage"
 )
 
@@ -1197,7 +1199,7 @@ func (c *Client) convertMessage(peer domain.PeerKey, msg *tg.Message, names map[
 	if msg.EditDate > 0 {
 		editDate = time.Unix(int64(msg.EditDate), 0)
 	}
-	media, inlineThumb := convertMedia(msg.Media, msg.Message)
+	media, inlineThumb, thumbStripped := convertMedia(msg.Media, msg.Message)
 	if media != nil && c.cfg.Cache != nil {
 		if media.FileKey != "" {
 			if localPath, ok := c.cfg.Cache.LookupMedia(media.FileKey); ok {
@@ -1209,9 +1211,18 @@ func (c *Client) convertMessage(peer domain.PeerKey, msg *tg.Message, names map[
 			if thumbPath, ok := c.cfg.Cache.LookupMedia(media.ThumbFileKey); ok {
 				media.ThumbLocalPath = thumbPath
 			} else if len(inlineThumb) > 0 {
-				thumbDest := filepath.Join(c.cfg.Cache.MediaDir(), media.ThumbFileKey+".jpg")
+				ext := mediax.DetectImageExt(inlineThumb)
+				thumbMime := mime.TypeByExtension(ext)
+				if thumbMime == "" {
+					thumbMime = "image/jpeg"
+				}
+				cacheKey := media.ThumbFileKey
+				if thumbStripped && media.IsDocument && media.ThumbSize != "" {
+					cacheKey = media.ThumbFileKey + "_stripped"
+				}
+				thumbDest := filepath.Join(c.cfg.Cache.MediaDir(), cacheKey+ext)
 				if err := os.WriteFile(thumbDest, inlineThumb, 0o600); err == nil {
-					_ = c.cfg.Cache.PutMedia(media.ThumbFileKey, thumbDest, "image/jpeg", int64(len(inlineThumb)))
+					_ = c.cfg.Cache.PutMedia(cacheKey, thumbDest, thumbMime, int64(len(inlineThumb)))
 					media.ThumbLocalPath = thumbDest
 				}
 			}
@@ -1272,22 +1283,23 @@ func convertEntities(raw []tg.MessageEntityClass) []domain.TextEntity {
 	return out
 }
 
-func convertMedia(m tg.MessageMediaClass, caption string) (*domain.MediaAttachment, []byte) {
+func convertMedia(m tg.MessageMediaClass, caption string) (*domain.MediaAttachment, []byte, bool) {
 	if m == nil {
-		return nil, nil
+		return nil, nil, false
 	}
 	switch v := m.(type) {
 	case *tg.MessageMediaPhoto:
 		photo, ok := v.Photo.(*tg.Photo)
 		if !ok {
-			return nil, nil
+			return nil, nil, false
 		}
 		var (
-			bestType    string
-			bestW       int
-			bestH       int
-			bestSize    int64
-			inlineThumb []byte
+			bestType      string
+			bestW         int
+			bestH         int
+			bestSize      int64
+			inlineThumb   []byte
+			strippedThumb []byte
 		)
 		for _, sz := range photo.Sizes {
 			switch s := sz.(type) {
@@ -1306,7 +1318,18 @@ func convertMedia(m tg.MessageMediaClass, caption string) (*domain.MediaAttachme
 				if len(s.Bytes) > len(inlineThumb) {
 					inlineThumb = append([]byte(nil), s.Bytes...)
 				}
+			case *tg.PhotoStrippedSize:
+				if len(s.Bytes) > 0 && len(strippedThumb) == 0 {
+					if expanded, err := thumbnail.Expand(s.Bytes); err == nil && len(expanded) > 0 {
+						strippedThumb = expanded
+					}
+				}
 			}
+		}
+		isStripped := false
+		if len(inlineThumb) == 0 && len(strippedThumb) > 0 {
+			inlineThumb = strippedThumb
+			isStripped = true
 		}
 		return &domain.MediaAttachment{
 			Kind:          domain.MediaPhoto,
@@ -1323,12 +1346,12 @@ func convertMedia(m tg.MessageMediaClass, caption string) (*domain.MediaAttachme
 			Width:         bestW,
 			Height:        bestH,
 			Caption:       caption,
-		}, inlineThumb
+		}, inlineThumb, isStripped
 
 	case *tg.MessageMediaDocument:
 		doc, ok := v.Document.(*tg.Document)
 		if !ok {
-			return nil, nil
+			return nil, nil, false
 		}
 		kind := domain.MediaDocument
 		fileName := fmt.Sprintf("file_%d", doc.ID)
@@ -1347,7 +1370,9 @@ func convertMedia(m tg.MessageMediaClass, caption string) (*domain.MediaAttachme
 			case *tg.DocumentAttributeImageSize:
 				width, height = a.W, a.H
 			case *tg.DocumentAttributeVideo:
-				kind = domain.MediaVideo
+				if kind != domain.MediaSticker {
+					kind = domain.MediaVideo
+				}
 				width, height = a.W, a.H
 				duration = a.Duration
 			case *tg.DocumentAttributeAnimated:
@@ -1364,29 +1389,56 @@ func convertMedia(m tg.MessageMediaClass, caption string) (*domain.MediaAttachme
 				kind = domain.MediaSticker
 			}
 		}
+		mimeLower := strings.ToLower(strings.TrimSpace(doc.MimeType))
+		extLower := strings.ToLower(filepath.Ext(fileName))
 		if kind == domain.MediaDocument {
 			switch {
-			case strings.HasPrefix(doc.MimeType, "video/") || animated:
+			case mimeLower == "image/gif" || extLower == ".gif":
 				kind = domain.MediaVideo
-			case strings.HasPrefix(doc.MimeType, "image/"):
+				animated = true
+			case strings.HasPrefix(mimeLower, "video/") || animated ||
+				extLower == ".webm" || extLower == ".mp4" || extLower == ".mov" ||
+				extLower == ".m4v" || extLower == ".mkv" || extLower == ".avi":
+				kind = domain.MediaVideo
+			case (strings.HasPrefix(mimeLower, "image/") && mimeLower != "image/svg+xml") ||
+				extLower == ".webp" || extLower == ".png" || extLower == ".jpg" ||
+				extLower == ".jpeg" || extLower == ".bmp":
 				kind = domain.MediaPhoto
 			}
 		}
+		if kind == domain.MediaSticker && (mimeLower == "video/webm" || extLower == ".webm") {
+			animated = true
+		}
 		if fileName == fmt.Sprintf("file_%d", doc.ID) {
-			if kind == domain.MediaVoice {
+			switch {
+			case kind == domain.MediaVoice:
 				fileName += ".ogg"
-			} else if exts, err := mime.ExtensionsByType(doc.MimeType); err == nil && len(exts) > 0 {
-				fileName += exts[0]
-			} else if kind == domain.MediaVideo {
-				fileName += ".mp4"
+			case mimeLower == "image/webp":
+				fileName += ".webp"
+			case mimeLower == "video/webm":
+				fileName += ".webm"
+			case mimeLower == "application/x-tgsticker":
+				fileName += ".tgs"
+			case mimeLower == "image/gif":
+				fileName += ".gif"
+			default:
+				if exts, err := mime.ExtensionsByType(doc.MimeType); err == nil && len(exts) > 0 {
+					fileName += exts[0]
+				} else if kind == domain.MediaVideo {
+					fileName += ".mp4"
+				} else if kind == domain.MediaSticker {
+					fileName += ".webp"
+				}
 			}
 		}
 
-		// Pick best downloadable poster thumbnail (or inline PhotoCachedSize) for video/document previews.
+		// Pick best downloadable poster thumbnail (or inline PhotoCachedSize / PhotoStrippedSize)
+		// for video, sticker, and document previews.
 		var (
-			thumbType   string
-			thumbArea   int
-			inlineThumb []byte
+			thumbType     string
+			thumbArea     int
+			inlineThumb   []byte
+			strippedThumb []byte
 		)
 		for _, sz := range doc.Thumbs {
 			switch s := sz.(type) {
@@ -1402,7 +1454,18 @@ func convertMedia(m tg.MessageMediaClass, caption string) (*domain.MediaAttachme
 				if len(s.Bytes) > len(inlineThumb) {
 					inlineThumb = append([]byte(nil), s.Bytes...)
 				}
+			case *tg.PhotoStrippedSize:
+				if len(s.Bytes) > 0 && len(strippedThumb) == 0 {
+					if expanded, err := thumbnail.Expand(s.Bytes); err == nil && len(expanded) > 0 {
+						strippedThumb = expanded
+					}
+				}
 			}
+		}
+		isStripped := false
+		if len(inlineThumb) == 0 && len(strippedThumb) > 0 {
+			inlineThumb = strippedThumb
+			isStripped = true
 		}
 		thumbFileKey := ""
 		if thumbType != "" {
@@ -1430,16 +1493,16 @@ func convertMedia(m tg.MessageMediaClass, caption string) (*domain.MediaAttachme
 			Duration:      duration,
 			Waveform:      waveform,
 			Caption:       caption,
-		}, inlineThumb
+		}, inlineThumb, isStripped
 	}
-	return nil, nil
+	return nil, nil, false
 }
 
 func summarizeMessage(msg *tg.Message) string {
 	if msg.Message != "" {
 		return msg.Message
 	}
-	if media, _ := convertMedia(msg.Media, ""); media != nil {
+	if media, _, _ := convertMedia(msg.Media, ""); media != nil {
 		switch {
 		case media.Kind == domain.MediaPhoto:
 			return "[图片]"
