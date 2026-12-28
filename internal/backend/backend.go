@@ -111,6 +111,18 @@ type Backend interface {
 
 	// DeleteOrLeaveDialog deletes a direct/basic chat or leaves a channel/supergroup.
 	DeleteOrLeaveDialog(ctx context.Context, peer domain.PeerKey, revoke bool) error
+
+	// LoadContacts fetches the active account's Telegram contact list (contacts.getContacts).
+	LoadContacts(ctx context.Context) ([]domain.Contact, error)
+
+	// LoadSelfFullProfile fetches the active account's full profile including Bio (users.getFullUser).
+	LoadSelfFullProfile(ctx context.Context) (*domain.AccountProfile, error)
+
+	// UpdateSelfProfile updates the active account's first name, last name, bio, and username.
+	UpdateSelfProfile(ctx context.Context, req domain.ProfileUpdateRequest) (*domain.AccountProfile, error)
+
+	// UpdateSelfAvatar uploads a new profile photo for the active account.
+	UpdateSelfAvatar(ctx context.Context, imagePath string) (*domain.AccountProfile, error)
 }
 
 // MediaChunkReader is optionally implemented by backends that support aligned random-access

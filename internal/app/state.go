@@ -158,6 +158,21 @@ type RootState struct {
 	SettingsMessage *ui.Signal[string]
 	CacheStatsText  *ui.Signal[string]
 	ClearingCache   *ui.Signal[bool]
+
+	// Sidebar floating navigation dock (Contacts / Chats / Account Settings & Profile).
+	SidebarTab         *ui.Signal[domain.SidebarTab]
+	Contacts           *ui.Signal[[]domain.Contact]
+	ContactsLoading    *ui.Signal[bool]
+	ContactsError      *ui.Signal[string]
+	ContactSearchQuery *ui.Signal[string]
+	ProfileLoading     *ui.Signal[bool]
+	ProfileSaving      *ui.Signal[bool]
+	ProfileFirstName   *ui.Signal[string]
+	ProfileLastName    *ui.Signal[string]
+	ProfileUsername    *ui.Signal[string]
+	ProfileBio         *ui.Signal[string]
+	ProfileNotice      *ui.Signal[string]
+	ProfileError       *ui.Signal[string]
 }
 
 // NewRootState initializes all MyGo UI signals with sensible defaults.
@@ -258,6 +273,20 @@ func NewRootState() *RootState {
 		SettingsMessage: ui.NewSignal(""),
 		CacheStatsText:  ui.NewSignal("本地媒体缓存：正在统计…"),
 		ClearingCache:   ui.NewSignal(false),
+
+		SidebarTab:         ui.NewSignal(domain.SidebarTabChats),
+		Contacts:           ui.NewSignalFunc([]domain.Contact(nil), nil),
+		ContactsLoading:    ui.NewSignal(false),
+		ContactsError:      ui.NewSignal(""),
+		ContactSearchQuery: ui.NewSignal(""),
+		ProfileLoading:     ui.NewSignal(false),
+		ProfileSaving:      ui.NewSignal(false),
+		ProfileFirstName:   ui.NewSignal(""),
+		ProfileLastName:    ui.NewSignal(""),
+		ProfileUsername:    ui.NewSignal(""),
+		ProfileBio:         ui.NewSignal(""),
+		ProfileNotice:      ui.NewSignal(""),
+		ProfileError:       ui.NewSignal(""),
 	}
 }
 

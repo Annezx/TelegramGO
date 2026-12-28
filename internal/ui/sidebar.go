@@ -138,15 +138,39 @@ func dialogSidebar(mgr *app.AccountManager) {
 		return activeFilter.IsDefaultAll
 	})
 
-	activeAccountName := ui.NewMemo(func() string {
+	activeProfile := ui.NewMemo(func() domain.AccountProfile {
 		id := mgr.State.ActiveAccountID.Get()
 		for _, a := range mgr.State.Accounts.Get() {
 			if a.ID == id {
-				return a.DisplayName()
+				return a
 			}
 		}
-		return "TelegramGO"
+		return domain.AccountProfile{FirstName: "TelegramGO"}
 	})
+
+	activeAccountName := ui.NewMemo(func() string {
+		return activeProfile.Get().DisplayName()
+	})
+
+	isQueryTGLink := ui.NewMemo(func() bool {
+		return domain.IsTGLink(mgr.State.SearchQuery.Get())
+	})
+
+	filteredContacts := ui.NewMemoFunc(func() []domain.Contact {
+		all := mgr.State.Contacts.Get()
+		query := strings.ToLower(strings.TrimSpace(mgr.State.ContactSearchQuery.Get()))
+		if query == "" {
+			return all
+		}
+		out := make([]domain.Contact, 0, len(all))
+		for _, c := range all {
+			haystack := strings.ToLower(c.DisplayName() + " " + c.Username + " " + c.Phone + " " + domain.FormatPhoneNumber(c.Phone))
+			if strings.Contains(haystack, query) {
+				out = append(out, c)
+			}
+		}
+		return out
+	}, nil)
 
 	ui.Column().
 		Style(styleSidebar).
@@ -209,86 +233,116 @@ func dialogSidebar(mgr *app.AccountManager) {
 				})
 			})
 
-			// macOS Telegram pill search bar + TG short-link quick-open pill + flat underline folder tabs (or Archive header).
-			ui.Column().Style(s.Of(
+			// Switchable sidebar body (Contacts / Chats / Account Profile) with floating capsule dock hovering above the bottom bar.
+			ui.Box().Style(s.Of(
 				s.Width(s.Fill),
-				s.NoShrink(true),
-				s.BorderColor(colorGlassHairline),
-				s.BorderWidth(s.Pad(0, 0, 1, 0)),
+				s.Grow(1),
+				s.MinHeight(0),
+				s.Overflow(s.Clip),
 			)).Children(func() {
-				sidebarSearchPill(mgr)
-
-				isQueryTGLink := ui.NewMemo(func() bool {
-					return domain.IsTGLink(mgr.State.SearchQuery.Get())
-				})
-				ui.Show(isQueryTGLink, func() {
-					ui.Box().Style(s.Of(s.Width(s.Fill), s.Padding(0, 12, 8, 12))).Children(func() {
-						ui.ButtonBase().
-							Label("打开 Telegram 短链").
-							Tooltip("在 TelegramGO 中直接解析并打开该短链").
-							Style(s.Of(
-								s.Width(s.Fill),
-								s.Padding(7, 10),
-								s.Radius(10),
-								s.Background(colorInfoBannerBg),
-								s.BorderColor(colorRowSelectedRing),
-								s.BorderWidth(1),
-								s.TextColor(colorBrand),
-								s.Align(s.Center),
-								s.Gap(8),
-								s.Hover(s.Background(colorRowSelected)),
-							)).
-							OnClick(func() {
-								q := strings.TrimSpace(mgr.State.SearchQuery.Peek())
-								if q != "" && mgr.OpenTGLink(q) {
-									mgr.State.SearchQuery.Set("")
-								}
-							}).
-							Children(func() {
-								ui.Icon(svgLinkChain).Style(s.Of(s.Size(15, 15), s.NoShrink(true)))
-								ui.Text(func() string {
-									return "打开短链：" + strings.TrimSpace(mgr.State.SearchQuery.Get())
-								}).Style(s.Of(
-									s.Grow(1),
-									s.MinWidth(0),
-									s.FontSize(12),
-									s.FontWeight(s.Semibold),
-									s.SingleLine(true),
-									s.Ellipsis("…"),
-								))
-							})
-					})
+				ui.DynamicOn(mgr.State.SidebarTab.Get, func(tab domain.SidebarTab) {
+					switch tab {
+					case domain.SidebarTabContacts:
+						sidebarContactsView(mgr, filteredContacts)
+					case domain.SidebarTabProfile:
+						sidebarProfileView(mgr, activeProfile)
+					default:
+						sidebarChatsView(mgr, folderEntries, archivedDialogs, filtered, showArchiveBanner, isQueryTGLink)
+					}
 				})
 
-				ui.Show(mgr.State.ViewingArchive, func() {
-					archiveHeaderBar(mgr, archivedDialogs)
-				}, func() {
-					sidebarFolderTabs(mgr, folderEntries)
-				})
+				// Apple Liquid Glass floating navigation pill hovering directly above the bottom account switcher bar.
+				sidebarFloatingDock(mgr, activeProfile)
 			})
-
-			// Optional pinned "已归档聊天" entry row at the top of "所有聊天" when archived dialogs exist.
-			ui.Show(showArchiveBanner, func() {
-				archivedFolderEntryRow(mgr, archivedDialogs)
-			})
-
-			// Virtualized dialog list with macOS inset rounded selection pills & right-click context menus.
-			ui.List(filtered, func(d domain.Dialog) domain.PeerKey {
-				return d.Peer
-			}, func(d domain.Dialog, r ui.ListRow) {
-				dialogRow(mgr, d, r)
-			}).
-				Select(mgr.State.ActivePeer).
-				SelectionColor(s.Transparent).
-				SelectionTextColor(colorRowSelectedText).
-				RowHeight(68).
-				Label("会话列表").
-				RowLabel(func(d domain.Dialog) string { return d.Title }).
-				Style(s.Of(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.PaddingY(4)))
 
 			// Bottom frosted account switcher bar (aligned 62 DIP height with right composer bar).
 			accountBottomBar(mgr)
 		})
+}
+
+func sidebarChatsView(
+	mgr *app.AccountManager,
+	folderEntries *ui.Memo[[]folderTabEntry],
+	archivedDialogs *ui.Memo[[]domain.Dialog],
+	filtered *ui.Memo[[]domain.Dialog],
+	showArchiveBanner *ui.Memo[bool],
+	isQueryTGLink *ui.Memo[bool],
+) {
+	ui.Column().Style(s.Of(s.Width(s.Fill), s.Height(s.Fill))).Children(func() {
+		// macOS Telegram pill search bar + TG short-link quick-open pill + flat underline folder tabs (or Archive header).
+		ui.Column().Style(s.Of(
+			s.Width(s.Fill),
+			s.NoShrink(true),
+			s.BorderColor(colorGlassHairline),
+			s.BorderWidth(s.Pad(0, 0, 1, 0)),
+		)).Children(func() {
+			sidebarSearchPill(mgr)
+
+			ui.Show(isQueryTGLink, func() {
+				ui.Box().Style(s.Of(s.Width(s.Fill), s.Padding(0, 12, 8, 12))).Children(func() {
+					ui.ButtonBase().
+						Label("打开 Telegram 短链").
+						Tooltip("在 TelegramGO 中直接解析并打开该短链").
+						Style(s.Of(
+							s.Width(s.Fill),
+							s.Padding(7, 10),
+							s.Radius(10),
+							s.Background(colorInfoBannerBg),
+							s.BorderColor(colorRowSelectedRing),
+							s.BorderWidth(1),
+							s.TextColor(colorBrand),
+							s.Align(s.Center),
+							s.Gap(8),
+							s.Hover(s.Background(colorRowSelected)),
+						)).
+						OnClick(func() {
+							q := strings.TrimSpace(mgr.State.SearchQuery.Peek())
+							if q != "" && mgr.OpenTGLink(q) {
+								mgr.State.SearchQuery.Set("")
+							}
+						}).
+						Children(func() {
+							ui.Icon(svgLinkChain).Style(s.Of(s.Size(15, 15), s.NoShrink(true)))
+							ui.Text(func() string {
+								return "打开短链：" + strings.TrimSpace(mgr.State.SearchQuery.Get())
+							}).Style(s.Of(
+								s.Grow(1),
+								s.MinWidth(0),
+								s.FontSize(12),
+								s.FontWeight(s.Semibold),
+								s.SingleLine(true),
+								s.Ellipsis("…"),
+							))
+						})
+				})
+			})
+
+			ui.Show(mgr.State.ViewingArchive, func() {
+				archiveHeaderBar(mgr, archivedDialogs)
+			}, func() {
+				sidebarFolderTabs(mgr, folderEntries)
+			})
+		})
+
+		// Optional pinned "已归档聊天" entry row at the top of "所有聊天" when archived dialogs exist.
+		ui.Show(showArchiveBanner, func() {
+			archivedFolderEntryRow(mgr, archivedDialogs)
+		})
+
+		// Virtualized dialog list with macOS inset rounded selection pills & right-click context menus.
+		ui.List(filtered, func(d domain.Dialog) domain.PeerKey {
+			return d.Peer
+		}, func(d domain.Dialog, r ui.ListRow) {
+			dialogRow(mgr, d, r)
+		}).
+			Select(mgr.State.ActivePeer).
+			SelectionColor(s.Transparent).
+			SelectionTextColor(colorRowSelectedText).
+			RowHeight(68).
+			Label("会话列表").
+			RowLabel(func(d domain.Dialog) string { return d.Title }).
+			Style(s.Of(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Padding(4, 0, 76, 0)))
+	})
 }
 
 // sidebarSearchPill renders the macOS Telegram full-pill rounded search box with centered

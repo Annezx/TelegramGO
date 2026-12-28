@@ -20,6 +20,7 @@ import (
 	"github.com/Annezx/TelegramGO/internal/audiox"
 	"github.com/Annezx/TelegramGO/internal/backend"
 	"github.com/Annezx/TelegramGO/internal/domain"
+	"github.com/Annezx/TelegramGO/internal/storage"
 )
 
 func demoVoiceWaveform() []byte {
@@ -75,6 +76,8 @@ func SeedAccounts() []domain.AccountProfile {
 type Client struct {
 	mu        sync.Mutex
 	account   domain.AccountProfile
+	cache     *storage.AccountCache
+	contacts  []domain.Contact
 	dialogs   []domain.Dialog
 	messages  map[string][]domain.Message
 	nextMsgID int64
@@ -109,18 +112,20 @@ func NewFactory(opts ...Option) backend.Factory {
 		if existing, ok := instances[cfg.Account.ID]; ok {
 			existing.mu.Lock()
 			existing.account = cfg.Account
+			existing.cache = cfg.Cache
 			existing.mu.Unlock()
 			return existing, nil
 		}
-		c := newMockClient(cfg.Account, opts...)
+		c := newMockClient(cfg.Account, cfg.Cache, opts...)
 		instances[cfg.Account.ID] = c
 		return c, nil
 	}
 }
 
-func newMockClient(acc domain.AccountProfile, opts ...Option) *Client {
+func newMockClient(acc domain.AccountProfile, cache *storage.AccountCache, opts ...Option) *Client {
 	c := &Client{
 		account:   acc,
+		cache:     cache,
 		messages:  make(map[string][]domain.Message),
 		nextMsgID: 1000,
 		syncDelay: 120 * time.Millisecond,
@@ -130,6 +135,7 @@ func newMockClient(acc domain.AccountProfile, opts ...Option) *Client {
 		opt(c)
 	}
 	c.seedData()
+	c.seedContacts()
 	return c
 }
 

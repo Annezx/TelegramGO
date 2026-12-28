@@ -342,3 +342,25 @@ func TestUserToProfileExtractsAvatarMetadata(t *testing.T) {
 		t.Fatalf("expected empty avatar metadata for UserProfilePhotoEmpty, got %+v", emptyProf)
 	}
 }
+
+func TestFormatTGUserStatusAndSortContacts(t *testing.T) {
+	online, _, label := formatTGUserStatus(&tg.UserStatusOnline{Expires: int(time.Now().Add(time.Minute).Unix())})
+	if !online || label != "在线" {
+		t.Fatalf("UserStatusOnline got (%v, %q), want (true, 在线)", online, label)
+	}
+	online, _, label = formatTGUserStatus(&tg.UserStatusRecently{})
+	if online || label != "最近在线" {
+		t.Fatalf("UserStatusRecently got (%v, %q), want (false, 最近在线)", online, label)
+	}
+
+	now := time.Now()
+	contacts := []domain.Contact{
+		{UserID: 1, FirstName: "Zoe", IsOnline: false, LastSeen: now.Add(-2 * time.Hour)},
+		{UserID: 2, FirstName: "Bob", IsOnline: true, LastSeen: now.Add(-5 * time.Minute)},
+		{UserID: 3, FirstName: "Amy", IsOnline: false, LastSeen: now.Add(-10 * time.Minute)},
+	}
+	sortContactsList(contacts)
+	if contacts[0].UserID != 2 || contacts[1].UserID != 3 || contacts[2].UserID != 1 {
+		t.Fatalf("unexpected sorted contact order: %+v", contacts)
+	}
+}

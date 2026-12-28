@@ -96,6 +96,10 @@ type AccountManager struct {
 	refRefreshMu       sync.Mutex
 	refRefreshInFlight map[string]*fileRefRefreshCall
 	clearingCache      atomic.Bool
+	sidebarTab         domain.SidebarTab
+	contactsLoaded     map[domain.AccountID]bool
+	contactsLoading    map[domain.AccountID]bool
+	profileSaving      atomic.Bool
 	rootCtx            context.Context
 	rootCancel         context.CancelFunc
 	closed             bool
@@ -161,6 +165,9 @@ func NewAccountManager(opts ManagerOptions) (*AccountManager, error) {
 		mediaRuntime:       make(map[string]mediaRuntimeStatus),
 		mediaPrefetchSem:   make(chan struct{}, 4),
 		refRefreshInFlight: make(map[string]*fileRefRefreshCall),
+		sidebarTab:         domain.SidebarTabChats,
+		contactsLoaded:     make(map[domain.AccountID]bool),
+		contactsLoading:    make(map[domain.AccountID]bool),
 		rootCtx:            ctx,
 		rootCancel:         cancel,
 	}
@@ -569,14 +576,39 @@ func (m *AccountManager) SwitchAccount(targetID domain.AccountID) {
 		m.State.ShowChatSearch.Set(false)
 		m.State.ChatSearchQuery.Set("")
 		m.State.FolderIndex.Set(0)
+		m.State.Contacts.Set(nil)
+		m.State.ContactsLoading.Set(false)
+		m.State.ContactsError.Set("")
+		m.State.ContactSearchQuery.Set("")
+		m.State.ProfileLoading.Set(false)
+		m.State.ProfileSaving.Set(false)
+		m.State.ProfileFirstName.Set(target.Profile.FirstName)
+		m.State.ProfileLastName.Set(target.Profile.LastName)
+		m.State.ProfileUsername.Set(target.Profile.Username)
+		m.State.ProfileBio.Set(target.Profile.Bio)
+		m.State.ProfileNotice.Set("")
+		m.State.ProfileError.Set("")
 	})
 
 	// Step 2: Connect target account if sleeping/disconnected, otherwise refresh history.
+	m.mu.Lock()
+	delete(m.contactsLoaded, targetID)
+	delete(m.contactsLoading, targetID)
+	tab := m.sidebarTab
+	m.mu.Unlock()
 	if !alreadyConnected {
 		m.connectRuntime(targetID)
-	} else if !lastPeer.IsZero() {
-		m.loadHistoryAsync(targetID, lastPeer)
-		m.loadBotInfoAsync(targetID, lastPeer)
+	} else {
+		if !lastPeer.IsZero() {
+			m.loadHistoryAsync(targetID, lastPeer)
+			m.loadBotInfoAsync(targetID, lastPeer)
+		}
+		switch tab {
+		case domain.SidebarTabContacts:
+			m.LoadContacts(true)
+		case domain.SidebarTabProfile:
+			m.LoadSelfFullProfile()
+		}
 	}
 }
 
@@ -899,6 +931,12 @@ func (m *AccountManager) handleBackendEventForGen(gen uint64, ev domain.Event) {
 			})
 			if ev.Connection == domain.ConnConnected {
 				m.prefetchAccountAvatar(ev.AccountID)
+				switch m.currentSidebarTab() {
+				case domain.SidebarTabContacts:
+					m.LoadContacts(true)
+				case domain.SidebarTabProfile:
+					m.LoadSelfFullProfile()
+				}
 			}
 		}
 
@@ -1169,6 +1207,9 @@ func (m *AccountManager) handleBackendEventForGen(gen uint64, ev domain.Event) {
 			rt.Profile.FirstName = ev.Profile.FirstName
 			rt.Profile.LastName = ev.Profile.LastName
 			rt.Profile.Username = ev.Profile.Username
+			if ev.Profile.Bio != "" {
+				rt.Profile.Bio = ev.Profile.Bio
+			}
 			if strings.TrimSpace(ev.Profile.Phone) != "" {
 				rt.Profile.Phone = ev.Profile.Phone
 			}
@@ -1190,12 +1231,14 @@ func (m *AccountManager) handleBackendEventForGen(gen uint64, ev domain.Event) {
 				}
 			}
 			avatarLocal := rt.Profile.AvatarLocalPath
+			bioVal := rt.Profile.Bio
 			_ = m.registry.Update(func(c *storage.GlobalConfig) {
 				for i := range c.Accounts {
 					if c.Accounts[i].ID == ev.AccountID {
 						c.Accounts[i].FirstName = ev.Profile.FirstName
 						c.Accounts[i].LastName = ev.Profile.LastName
 						c.Accounts[i].Username = ev.Profile.Username
+						c.Accounts[i].Bio = bioVal
 						if strings.TrimSpace(ev.Profile.Phone) != "" {
 							c.Accounts[i].Phone = ev.Profile.Phone
 						}
