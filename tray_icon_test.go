@@ -18,7 +18,7 @@ func TestBuildTrayIconPNGDownscalesForWindowsTray(t *testing.T) {
 	if cfg.Width > 64 || cfg.Height > 64 || cfg.Width == 0 || cfg.Height == 0 {
 		t.Fatalf("expected tray icon <= 64x64, got %dx%d", cfg.Width, cfg.Height)
 	}
-	if appVersion != "1.0.0" {
-		t.Fatalf("expected appVersion 1.0.0, got %q", appVersion)
+	if appVersion != "1.0.1" {
+		t.Fatalf("expected appVersion 1.0.1, got %q", appVersion)
 	}
 }
