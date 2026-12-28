@@ -57,11 +57,11 @@ func TestRootViewBottomAccountBarPopoverAndWindowControls(t *testing.T) {
 
 	mgr.Start()
 
-	// Pump frames until async mock sync populates dialogs on the UI thread.
+	// Pump frames until async mock sync populates dialogs and transitions connection state to Connected on the UI thread.
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		tester.Frame()
-		if tester.HasText("TelegramGO 核心开发组") {
+		if tester.HasText("TelegramGO 核心开发组") && tester.HasText("活跃在线") {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -79,24 +79,31 @@ func TestRootViewBottomAccountBarPopoverAndWindowControls(t *testing.T) {
 		t.Fatalf("expected theme toggle button to be removed from main bar")
 	}
 
-	// Verify bottom account bar sits at the bottom of the dialog sidebar and matches composer bar height/Y.
+	// Verify unified account switcher bar sits at the top of the dialog sidebar (58 DIP aligned with chat header)
+	// with integrated live connection status, while the right composer bar maintains 62 DIP height.
 	barRect, ok := tester.Find("账号切换栏")
 	if !ok {
-		t.Fatalf("expected bottom account bar '账号切换栏'")
+		t.Fatalf("expected top account bar '账号切换栏'")
 	}
 	composerRect, ok := tester.Find("消息输入栏")
 	if !ok {
 		t.Fatalf("expected chat composer bar '消息输入栏'")
 	}
-	if barRect.Y != composerRect.Y || barRect.H != composerRect.H {
-		t.Fatalf("expected bottom bars to align exactly: left=%+v right=%+v", barRect, composerRect)
+	if barRect.Y != 0 || barRect.H != 58 {
+		t.Fatalf("expected top account switcher bar at Y=0 H=58, got %+v", barRect)
+	}
+	if composerRect.H != 62 {
+		t.Fatalf("expected chat composer bar height 62, got %+v", composerRect)
+	}
+	if !tester.HasText("活跃在线") {
+		t.Fatalf("expected integrated connection status '活跃在线' in top account switcher bar")
 	}
 	switchRect, ok := tester.Find("切换账号")
 	if !ok {
-		t.Fatalf("expected bottom account switcher trigger '切换账号'")
+		t.Fatalf("expected top account switcher trigger '切换账号'")
 	}
-	if switchRect.Y < 620 || switchRect.X > 320 {
-		t.Fatalf("expected bottom account bar below dialog list, got %+v", switchRect)
+	if switchRect.Y >= 58 || switchRect.X > 320 {
+		t.Fatalf("expected top account switcher inside top-left bar, got %+v", switchRect)
 	}
 
 	// Verify top-right action strip ordering: [Search SVG] [Info SVG] | [Minimize] [Maximize] [Close] with no pill box.
@@ -776,17 +783,17 @@ func TestBotMenusKeyboardsAndTGShortLinksUI(t *testing.T) {
 		t.Fatalf("expected inline keyboard button '内联按钮 📊 查询节点状态'")
 	}
 
-	// Verify bottom account bar and right composer bar stay strictly bottom-aligned even with bot reply keyboard open.
+	// Verify top account bar stays anchored at Y=0 H=58 and right composer bar stays 62 DIP even with bot reply keyboard open.
 	barRect, ok := tester.Find("账号切换栏")
 	if !ok {
-		t.Fatalf("expected bottom account bar")
+		t.Fatalf("expected top account bar")
 	}
 	composerRect, ok := tester.Find("消息输入栏")
 	if !ok {
 		t.Fatalf("expected composer bar")
 	}
-	if barRect.Y != composerRect.Y || barRect.H != composerRect.H {
-		t.Fatalf("expected aligned bottom bars with bot reply keyboard open: left=%+v right=%+v", barRect, composerRect)
+	if barRect.Y != 0 || barRect.H != 58 || composerRect.H != 62 {
+		t.Fatalf("unexpected bar layout with bot reply keyboard open: topBar=%+v composer=%+v", barRect, composerRect)
 	}
 
 	// 1. Click inline callback button and verify callback notice arrives.
@@ -1175,7 +1182,7 @@ func TestVoiceMessageUIAndAccountPopoverGlass(t *testing.T) {
 		t.Fatalf("expected RecordingVoice to be true after clicking mic")
 	}
 
-	// Bottom bar alignment invariant must still hold strictly during live recording!
+	// Top account bar and right composer bar dimensions must remain invariant during live recording.
 	barRect, ok := tester.Find("账号切换栏")
 	if !ok {
 		t.Fatalf("expected '账号切换栏' during recording")
@@ -1184,8 +1191,8 @@ func TestVoiceMessageUIAndAccountPopoverGlass(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected '消息输入栏' during recording")
 	}
-	if barRect.Y != composerRect.Y || barRect.H != composerRect.H {
-		t.Fatalf("expected bottom bars to remain strictly aligned during recording: left=%+v right=%+v", barRect, composerRect)
+	if barRect.Y != 0 || barRect.H != 58 || composerRect.H != 62 {
+		t.Fatalf("unexpected bar layout during recording: topBar=%+v composer=%+v", barRect, composerRect)
 	}
 	saveSnap("light_voice_recording.png", tester.Image())
 

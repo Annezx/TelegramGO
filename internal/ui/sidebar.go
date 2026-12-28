@@ -148,10 +148,6 @@ func dialogSidebar(mgr *app.AccountManager) {
 		return domain.AccountProfile{FirstName: "TelegramGO"}
 	})
 
-	activeAccountName := ui.NewMemo(func() string {
-		return activeProfile.Get().DisplayName()
-	})
-
 	isQueryTGLink := ui.NewMemo(func() bool {
 		return domain.IsTGLink(mgr.State.SearchQuery.Get())
 	})
@@ -188,52 +184,10 @@ func dialogSidebar(mgr *app.AccountManager) {
 			}
 		}).
 		Children(func() {
-			// Seamless macOS-style top account header (draggable window region).
-			ui.Row().Style(s.Of(
-				s.Width(s.Fill),
-				s.Height(58),
-				s.NoShrink(true),
-				s.Padding(0, 14, 0, 16),
-				s.Align(s.Center),
-				s.Gap(10),
-			)).DragWindow().Children(func() {
-				ui.Column().Style(s.Of(s.Grow(1), s.Gap(2))).Children(func() {
-					ui.Row().Style(s.Of(s.Align(s.Center), s.Gap(6))).Children(func() {
-						ui.Text(activeAccountName).Style(s.Of(
-							s.FontSize(15),
-							s.FontWeight(s.Bold),
-							s.SingleLine(true),
-						))
-						if mgr.IsMockMode() {
-							ui.Text("演示").Style(s.Of(
-								s.FontSize(10),
-								s.FontWeight(s.Semibold),
-								s.Padding(1, 6),
-								s.Radius(6),
-								s.Background(colorInfoBannerBg),
-								s.TextColor(colorBrand),
-							))
-						}
-					})
-					ui.Row().Style(s.Of(s.Align(s.Center), s.Gap(5))).Children(func() {
-						ui.Box().Style(s.Of(
-							s.Size(7, 7),
-							s.Radius(4),
-							s.Dynamic(func() s.Attr {
-								return s.Background(connectionDotColor(mgr.State.Connection.Get()))
-							}),
-						))
-						ui.Text(func() string {
-							return connectionLabel(mgr.State.Connection.Get())
-						}).Style(s.Of(
-							s.FontSize(11),
-							s.TextColor(s.Palette.TextMuted),
-						))
-					})
-				})
-			})
+			// Unified top frosted account switcher bar with integrated live connection status (aligned 58 DIP with chat header).
+			accountTopBar(mgr, activeProfile)
 
-			// Switchable sidebar body (Contacts / Chats / Account Profile) with floating capsule dock hovering above the bottom bar.
+			// Switchable sidebar body (Contacts / Chats / Account Profile) with floating capsule dock hovering at the bottom.
 			ui.Box().Style(s.Of(
 				s.Width(s.Fill),
 				s.Grow(1),
@@ -251,12 +205,9 @@ func dialogSidebar(mgr *app.AccountManager) {
 					}
 				})
 
-				// Apple Liquid Glass floating navigation pill hovering directly above the bottom account switcher bar.
+				// Apple Liquid Glass floating navigation pill hovering at the bottom of the sidebar.
 				sidebarFloatingDock(mgr, activeProfile)
 			})
-
-			// Bottom frosted account switcher bar (aligned 62 DIP height with right composer bar).
-			accountBottomBar(mgr)
 		})
 }
 
@@ -359,7 +310,7 @@ func sidebarSearchPill(mgr *app.AccountManager) {
 
 	ui.Box().Style(s.Of(
 		s.Width(s.Fill),
-		s.Padding(2, 12, 8, 12),
+		s.Padding(8, 12, 8, 12),
 		s.NoShrink(true),
 	)).Children(func() {
 		ui.Box().

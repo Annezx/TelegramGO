@@ -72,7 +72,8 @@ func TestUISidebarFloatingDockContactsChatsAndProfileEditor(t *testing.T) {
 	}
 	tester.Frame()
 
-	// 1. Default tab is Chats (middle button), floating dock sits directly above accountBottomBar.
+	// 1. Default tab is Chats (middle button); unified account switcher sits at the very top (58 DIP)
+	// with integrated live connection status, and the floating dock hovers at the bottom of the sidebar.
 	if got := mgr.State.SidebarTab.Peek(); got != domain.SidebarTabChats {
 		t.Fatalf("expected default SidebarTab=Chats, got %v", got)
 	}
@@ -80,13 +81,18 @@ func TestUISidebarFloatingDockContactsChatsAndProfileEditor(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected floating dock '侧边栏悬浮导航'")
 	}
-	bottomBarEl, ok := tester.Find("账号切换栏")
+	topBarEl, ok := tester.Find("账号切换栏")
 	if !ok {
-		t.Fatalf("expected bottom account switcher bar '账号切换栏'")
+		t.Fatalf("expected top account switcher bar '账号切换栏'")
 	}
-	if dockEl.Y+dockEl.H > bottomBarEl.Y+1 {
-		t.Fatalf("expected floating dock (bottom=%.1f) to hover above bottom bar (top=%.1f)",
-			dockEl.Y+dockEl.H, bottomBarEl.Y)
+	if topBarEl.Y != 0 || topBarEl.H != 58 {
+		t.Fatalf("expected top account switcher bar at Y=0 H=58, got %+v", topBarEl)
+	}
+	if !tester.HasText("活跃在线") {
+		t.Fatalf("expected live account connection status '活跃在线' integrated into top account bar")
+	}
+	if dockEl.Y <= topBarEl.Y+topBarEl.H || dockEl.Y+dockEl.H < 750 {
+		t.Fatalf("expected floating dock hovering near bottom of 820px sidebar, got %+v", dockEl)
 	}
 	contactsBtn, ok1 := tester.Find("联系人")
 	chatsBtn, ok2 := tester.Find("会话")
@@ -99,11 +105,20 @@ func TestUISidebarFloatingDockContactsChatsAndProfileEditor(t *testing.T) {
 			contactsBtn.X, chatsBtn.X, profileBtn.X)
 	}
 
-	// Capture Chats tab in Light & Dark modes.
+	// Capture Chats tab in Light & Dark modes, plus downward Account List popover.
 	saveDockSnap(t, "dock_chats_light.png", tester.Image())
 	mgr.SetThemeMode(domain.ThemeDark)
 	tester.Frame()
 	saveDockSnap(t, "dock_chats_dark.png", tester.Image())
+	if err := tester.Click("切换账号"); err != nil {
+		t.Fatalf("open downward account popover: %v", err)
+	}
+	tester.Frame()
+	saveDockSnap(t, "dock_top_popover_dark.png", tester.Image())
+	if err := tester.Click("切换账号"); err != nil {
+		t.Fatalf("close downward account popover: %v", err)
+	}
+	tester.Frame()
 
 	// 2. Click left button ("联系人") -> loads contact list, supports search, and clicking a contact opens chat!
 	if err := tester.Click("联系人"); err != nil {

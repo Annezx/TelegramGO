@@ -3,6 +3,7 @@ package tgview
 import (
 	"fmt"
 	"runtime"
+	"strings"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -29,38 +30,30 @@ var (
 	colorSettingsBtnHover = s.LightDark(s.RGBA(15, 23, 42, 0.06), s.RGBA(255, 255, 255, 0.10))
 )
 
-// accountBottomBar renders the compact frosted account switcher dock at the bottom of the dialog sidebar,
-// with an upward Apple Liquid Glass Popover listing all logged-in accounts and an "添加账号…" action.
-func accountBottomBar(mgr *app.AccountManager) {
+// accountTopBar renders the unified top frosted account switcher bar at the top of the sidebar
+// (aligned 58 DIP height with the right chat header), integrating active account connection status
+// and opening a downward Apple Liquid Glass Popover listing all logged-in accounts.
+func accountTopBar(mgr *app.AccountManager, activeProfile *ui.Memo[domain.AccountProfile]) {
 	popoverOpen := ui.NewSignal(false)
-
-	activeProfile := ui.NewMemo(func() domain.AccountProfile {
-		id := mgr.State.ActiveAccountID.Get()
-		for _, a := range mgr.State.Accounts.Get() {
-			if a.ID == id {
-				return a
-			}
-		}
-		return domain.AccountProfile{FirstName: "TelegramGO"}
-	})
 
 	vibrant := ui.Current().Vibrancy()
 	var switchAnchor ui.Element
 	bar := ui.Row().
 		Style(s.Of(
 			s.Width(s.Fill),
-			s.Height(bottomBarHeight),
+			s.Height(58),
 			s.NoShrink(true),
 			s.BorderColor(colorGlassHairline),
-			s.BorderWidth(s.Pad(1, 0, 0, 0)),
-			s.Padding(8, 10),
+			s.BorderWidth(s.Pad(0, 0, 1, 0)),
+			s.Padding(6, 8),
 			s.Align(s.Center),
-			s.Gap(6),
+			s.Gap(4),
 		)).
-		Label("账号切换栏")
-	applyFrostedSurface(bar, glassBlurPanel, colorAccountBarBg, 0, true).
+		Label("账号切换栏").
+		DragWindow()
+	applyFrostedSurface(bar, glassBlurHeader, colorAccountBarBg, 0, false).
 		Children(func() {
-			// Main clickable active-account summary button (toggles upward popover).
+			// Main clickable active-account summary button (toggles downward account list popover).
 			ui.ButtonBase().
 				Ref(&switchAnchor).
 				Label("切换账号").
@@ -68,65 +61,148 @@ func accountBottomBar(mgr *app.AccountManager) {
 				Style(s.Of(
 					s.Grow(1),
 					s.MinWidth(0),
-					s.Height(46),
+					s.Height(44),
 					s.Radius(11),
-					s.PaddingX(8),
+					s.PaddingX(6),
 					s.Align(s.Center),
-					s.Gap(10),
+					s.Gap(7),
 					s.Hover(s.Background(colorPopoverRowHover)),
 				)).
 				OnClick(func() {
 					popoverOpen.Set(!popoverOpen.Peek())
 				}).
 				Children(func() {
-					// Circular avatar for active account (real profile photo when cached, initials fallback otherwise).
-					ui.Dynamic(func() {
-						accountAvatar(mgr, activeProfile.Get(), 36, 13)
-					})
-
-					// Display name + phone subtitle.
-					ui.Column().Style(s.Of(s.Grow(1), s.MinWidth(0), s.Gap(2))).Children(func() {
-						ui.Text(func() string {
-							return activeProfile.Get().DisplayName()
-						}).Style(s.Of(
-							s.FontSize(13),
-							s.FontWeight(s.Semibold),
-							s.SingleLine(true),
-							s.Ellipsis("…"),
-						))
-						ui.Text(func() string {
-							return accountSubtitle(activeProfile.Get())
-						}).Style(s.Of(
-							s.FontSize(11),
-							s.TextColor(s.Palette.TextMuted),
-							s.SingleLine(true),
-							s.Ellipsis("…"),
-						))
-					})
-
-					// Unread pill if active account has unread messages.
-					ui.Show(func() bool {
-						return activeProfile.Get().LastUnread > 0
-					}, func() {
-						unreadPill(func() int { return activeProfile.Get().LastUnread })
-					})
-
-					// Up/Down chevron indicator.
-					ui.Icon(svgChevronUpDown).Style(s.Of(
-						s.Size(15, 15),
+					// Circular avatar with integrated live connection status dot at bottom-right.
+					ui.Box().Style(s.Of(
+						s.Width(34),
+						s.Height(34),
 						s.NoShrink(true),
-						s.TextColor(s.Palette.TextMuted),
-					))
+					)).Children(func() {
+						ui.Dynamic(func() {
+							accountAvatar(mgr, activeProfile.Get(), 34, 12)
+						})
+						ui.Box().Style(s.Of(
+							s.Position(s.Absolute),
+							s.Right(-1),
+							s.Bottom(-1),
+							s.Size(11, 11),
+							s.Radius(6),
+							s.BorderColor(s.LightDark(s.Hex("#FFFFFF"), s.Hex("#161E2B"))),
+							s.BorderWidth(2),
+							s.Dynamic(func() s.Attr {
+								return s.Background(connectionDotColor(mgr.State.Connection.Get()))
+							}),
+						))
+					})
+
+					// Row 1: full display name (+ mock badge). Row 2: integrated live connection status + phone subtitle.
+					ui.Column().Style(s.Of(s.Grow(1), s.MinWidth(0), s.Gap(2))).Children(func() {
+						ui.Row().Style(s.Of(s.Width(s.Fill), s.Align(s.Center), s.Gap(5))).Children(func() {
+							ui.Text(func() string {
+								return activeProfile.Get().DisplayName()
+							}).Style(s.Of(
+								s.FontSize(13.5),
+								s.FontWeight(s.Bold),
+								s.SingleLine(true),
+								s.Ellipsis("…"),
+								s.Shrink(1),
+								s.MinWidth(0),
+							))
+							if mgr.IsMockMode() {
+								ui.Text("演示").Style(s.Of(
+									s.FontSize(9.5),
+									s.FontWeight(s.Semibold),
+									s.NoShrink(true),
+									s.Padding(1, 5),
+									s.Radius(5),
+									s.Background(colorInfoBannerBg),
+									s.TextColor(colorBrand),
+								))
+							}
+						})
+						ui.Row().Style(s.Of(s.Width(s.Fill), s.Align(s.Center), s.Gap(3))).Children(func() {
+							ui.Text(func() string {
+								return connectionLabel(mgr.State.Connection.Get())
+							}).Style(s.Of(
+								s.FontSize(10),
+								s.FontWeight(s.Semibold),
+								s.NoShrink(true),
+								s.Dynamic(func() s.Attr {
+									return s.TextColor(connectionDotColor(mgr.State.Connection.Get()))
+								}),
+							))
+							ui.Show(func() bool {
+								p := activeProfile.Get()
+								return formatAccountPhone(p.Phone) != "" || strings.TrimSpace(p.Username) != ""
+							}, func() {
+								ui.Text("·").Style(s.Of(
+									s.FontSize(10),
+									s.NoShrink(true),
+									s.TextColor(s.Palette.TextMuted),
+								))
+								ui.Text(func() string {
+									p := activeProfile.Get()
+									if phone := formatAccountPhone(p.Phone); phone != "" {
+										return phone
+									}
+									return "@" + strings.TrimSpace(p.Username)
+								}).Style(s.Of(
+									s.FontSize(10),
+									s.TextColor(s.Palette.TextMuted),
+									s.SingleLine(true),
+									s.Ellipsis("…"),
+									s.Shrink(1),
+									s.MinWidth(0),
+								))
+							})
+						})
+					})
+
+					// Trailing unread badge + up/down chevron indicator.
+					ui.Row().Style(s.Of(s.NoShrink(true), s.Align(s.Center), s.Gap(4))).Children(func() {
+						ui.Show(func() bool {
+							return activeProfile.Get().LastUnread > 0
+						}, func() {
+							ui.Box().Style(s.Of(
+								s.NoShrink(true),
+								s.MinWidth(18),
+								s.Height(18),
+								s.PaddingX(5),
+								s.Radius(9),
+								s.Background(colorUnreadPillBg),
+								s.Align(s.Center),
+								s.Justify(s.Center),
+							)).Children(func() {
+								ui.Text(func() string {
+									n := activeProfile.Get().LastUnread
+									if n > 99 {
+										return "99+"
+									}
+									return fmt.Sprintf("%d", n)
+								}).Style(s.Of(
+									s.TextColor(s.Hex("#FFFFFF")),
+									s.FontSize(10),
+									s.FontWeight(s.Bold),
+								))
+							})
+						})
+
+						ui.Icon(svgChevronUpDown).Style(s.Of(
+							s.Size(13, 13),
+							s.NoShrink(true),
+							s.TextColor(s.Palette.TextMuted),
+						))
+					})
 				})
 
 			// Settings gear icon button on the far right.
 			ui.ButtonBase().
 				Label("设置").
-				Tooltip("API 凭证、代理与主题设置").
+				Tooltip("外观、代理与存储设置").
 				Style(s.Of(
-					s.Size(36, 36),
+					s.Size(32, 32),
 					s.NoShrink(true),
-					s.Radius(11),
+					s.Radius(10),
 					s.Align(s.Center),
 					s.Justify(s.Center),
 					s.TextColor(s.Palette.TextMuted),
@@ -141,11 +217,11 @@ func accountBottomBar(mgr *app.AccountManager) {
 					mgr.State.ShowSettings.Set(true)
 				}).
 				Children(func() {
-					ui.Icon(svgSettingsGear).Style(s.Size(18, 18))
+					ui.Icon(svgSettingsGear).Style(s.Size(17, 17))
 				})
 		})
 
-	// Upward Apple Liquid Glass Popover matching the exact translucency, padding, and silhouette of the Bot Command Menu.
+	// Downward Apple Liquid Glass Popover matching the exact translucency, padding, and silhouette of the Bot Command Menu.
 	ui.Popover(switchAnchor, popoverOpen, func(panel ui.Element) {
 		panel.
 			MaterialFunc(func() ui.Material {
@@ -166,9 +242,9 @@ func accountBottomBar(mgr *app.AccountManager) {
 
 		accountPopoverContent(mgr, popoverOpen)
 	}, ui.Placement{
-		Side:       ui.SideTop,
+		Side:       ui.SideBottom,
 		Align:      s.Start,
-		Offset:     10,
+		Offset:     8,
 		EdgeMargin: 10,
 	})
 }

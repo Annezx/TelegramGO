@@ -1004,7 +1004,7 @@ func chatPane(mgr *app.AccountManager) {
 								)).
 								Children(func() {
 									ui.Text("TelegramGO").Style(s.Of(s.FontSize(20), s.FontWeight(s.Bold), s.TextColor(colorBrand)))
-									ui.Text("从左侧选择一个会话开始聊天，或通过左下角账号栏切换账号").Style(s.Of(
+									ui.Text("从左侧选择一个会话开始聊天，或通过左上角账号栏切换账号").Style(s.Of(
 										s.FontSize(13),
 										s.TextColor(s.Palette.TextMuted),
 									))

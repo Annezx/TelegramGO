@@ -62,7 +62,7 @@ func sidebarFloatingDock(mgr *app.AccountManager, activeProfile *ui.Memo[domain.
 			s.Position(s.Absolute),
 			s.Left(14),
 			s.Right(14),
-			s.Bottom(12),
+			s.Bottom(14),
 			s.Height(52),
 			s.Radius(26),
 			s.Padding(5, 6),
@@ -193,7 +193,7 @@ func sidebarContactsView(mgr *app.AccountManager, filteredContacts *ui.Memo[[]do
 		)).Children(func() {
 			ui.Row().Style(s.Of(
 				s.Width(s.Fill),
-				s.Padding(2, 12, 8, 12),
+				s.Padding(8, 12, 8, 12),
 				s.Align(s.Center),
 				s.Gap(8),
 			)).Children(func() {
@@ -482,7 +482,7 @@ func sidebarProfileView(mgr *app.AccountManager, activeProfile *ui.Memo[domain.A
 		s.Width(s.Fill),
 		s.Height(s.Fill),
 		s.Overflow(s.Scroll),
-		s.Padding(4, 12, 82, 12),
+		s.Padding(10, 12, 84, 12),
 		s.Gap(12),
 	)).Children(func() {
 		// Profile hero card: large circular avatar + change photo button + display name + phone/@username.
