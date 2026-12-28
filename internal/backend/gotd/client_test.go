@@ -294,3 +294,51 @@ func TestMinEntitiesDoNotPoisonAccessHashAndNonMinPersistToSQLite(t *testing.T) 
 		t.Fatalf("restarted client failed to recover channel AccessHash from SQLite: got %d", got)
 	}
 }
+
+func TestUserToProfileExtractsAvatarMetadata(t *testing.T) {
+	cache, err := storage.OpenAccountCache(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenAccountCache: %v", err)
+	}
+	defer func() { _ = cache.Close() }()
+
+	c, err := NewClient(backend.Config{
+		Account: domain.AccountProfile{ID: "acc_avatar"},
+		Credentials: domain.APICredentials{
+			APIID:   12345,
+			APIHash: "0123456789abcdef0123456789abcdef",
+		},
+		Cache:        cache,
+		SessionStore: storage.NewEncryptedSessionFile(t.TempDir(), t.TempDir()),
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	prof := c.userToProfile(&tg.User{
+		ID:        778899,
+		FirstName: "Alex",
+		LastName:  "Chen",
+		Username:  "alex_dev",
+		Phone:     "8613800138000",
+		Photo: &tg.UserProfilePhoto{
+			PhotoID: 665544,
+			DCID:    5,
+		},
+	})
+	if prof.AvatarPhotoID != 665544 || prof.AvatarDCID != 5 || prof.AvatarFileKey != "avatar_self_778899_665544" {
+		t.Fatalf("unexpected avatar metadata extracted by userToProfile: %+v", prof)
+	}
+	if prof.Phone != "8613800138000" {
+		t.Fatalf("expected raw phone 8613800138000, got %q", prof.Phone)
+	}
+
+	emptyProf := c.userToProfile(&tg.User{
+		ID:        778899,
+		FirstName: "Alex",
+		Photo:     &tg.UserProfilePhotoEmpty{},
+	})
+	if emptyProf.AvatarPhotoID != 0 || emptyProf.AvatarFileKey != "" || emptyProf.AvatarLocalPath != "" {
+		t.Fatalf("expected empty avatar metadata for UserProfilePhotoEmpty, got %+v", emptyProf)
+	}
+}

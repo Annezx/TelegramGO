@@ -12,6 +12,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/Annezx/TelegramGO/internal/domain"
+	"github.com/Annezx/TelegramGO/internal/storage"
 )
 
 const mediaCacheMaxBytes = 256 << 20 // 256 MiB disk LRU cap per account
@@ -1032,6 +1033,120 @@ func (m *AccountManager) updateDialogAvatarPath(id domain.AccountID, peer domain
 				m.State.Dialogs.Set(latest)
 			}
 		})
+	}
+}
+
+// prefetchAccountAvatar downloads the active account's own Telegram profile photo (if not cached on disk),
+// persists AvatarLocalPath in accounts.json so it stays visible even when the account later sleeps,
+// and refreshes State.Accounts immediately.
+func (m *AccountManager) prefetchAccountAvatar(id domain.AccountID) {
+	if id == "" {
+		return
+	}
+	m.mu.Lock()
+	rt, ok := m.runtimes[id]
+	if !ok || rt == nil || rt.Backend == nil || rt.Cache == nil || m.activeID != id {
+		m.mu.Unlock()
+		return
+	}
+	prof := rt.Profile
+	if prof.UserID == 0 || prof.AvatarPhotoID == 0 {
+		m.mu.Unlock()
+		return
+	}
+	if prof.AvatarLocalPath != "" {
+		if info, err := os.Stat(prof.AvatarLocalPath); err == nil && !info.IsDir() {
+			m.mu.Unlock()
+			return
+		}
+	}
+	fileKey := prof.AvatarFileKey
+	if fileKey == "" {
+		fileKey = fmt.Sprintf("avatar_self_%d_%d", prof.UserID, prof.AvatarPhotoID)
+	}
+	if cachedPath, found := rt.Cache.LookupMedia(fileKey); found && cachedPath != "" {
+		m.mu.Unlock()
+		m.updateAccountAvatarPath(id, fileKey, cachedPath)
+		return
+	}
+	inFlightKey := string(id) + ":self:" + fileKey
+	if m.avatarInFlight[inFlightKey] {
+		m.mu.Unlock()
+		return
+	}
+	m.avatarInFlight[inFlightKey] = true
+	b := rt.Backend
+	mediaDir := rt.Cache.MediaDir()
+	peer := domain.PeerKey{Type: domain.PeerUser, ID: prof.UserID}
+	photoID := prof.AvatarPhotoID
+	dcID := prof.AvatarDCID
+	m.mu.Unlock()
+
+	m.goRun(func() {
+		defer func() {
+			m.mu.Lock()
+			delete(m.avatarInFlight, inFlightKey)
+			m.mu.Unlock()
+		}()
+
+		destPath := filepath.Join(mediaDir, sanitizeFileName(fileKey+".jpg"))
+		ctx, cancel := context.WithTimeout(m.rootCtx, 20*time.Second)
+		localPath, err := b.DownloadPeerAvatar(ctx, peer, photoID, dcID, destPath)
+		cancel()
+		if err != nil || localPath == "" {
+			return
+		}
+
+		var sizeBytes int64
+		if stat, serr := os.Stat(localPath); serr == nil {
+			sizeBytes = stat.Size()
+		}
+		m.mu.Lock()
+		if rt, ok := m.runtimes[id]; ok && rt != nil && rt.Cache != nil {
+			_ = rt.Cache.PutMedia(fileKey, localPath, "image/jpeg", sizeBytes)
+			_ = rt.Cache.PruneMediaLRU(mediaCacheMaxBytes)
+		}
+		m.mu.Unlock()
+
+		m.updateAccountAvatarPath(id, fileKey, localPath)
+	})
+}
+
+func (m *AccountManager) updateAccountAvatarPath(id domain.AccountID, fileKey, localPath string) {
+	if id == "" || localPath == "" {
+		return
+	}
+	m.mu.Lock()
+	changed := false
+	if rt, ok := m.runtimes[id]; ok && rt != nil {
+		if rt.Profile.AvatarFileKey == "" || rt.Profile.AvatarFileKey == fileKey {
+			if rt.Profile.AvatarLocalPath != localPath || rt.Profile.AvatarFileKey != fileKey {
+				rt.Profile.AvatarFileKey = fileKey
+				rt.Profile.AvatarLocalPath = localPath
+				changed = true
+			}
+		}
+	}
+	if m.registry != nil {
+		_ = m.registry.Update(func(c *storage.GlobalConfig) {
+			for i := range c.Accounts {
+				if c.Accounts[i].ID == id {
+					if c.Accounts[i].AvatarFileKey == "" || c.Accounts[i].AvatarFileKey == fileKey {
+						if c.Accounts[i].AvatarLocalPath != localPath || c.Accounts[i].AvatarFileKey != fileKey {
+							c.Accounts[i].AvatarFileKey = fileKey
+							c.Accounts[i].AvatarLocalPath = localPath
+							changed = true
+						}
+					}
+					break
+				}
+			}
+		})
+	}
+	m.mu.Unlock()
+
+	if changed {
+		m.refreshAccountListAsync()
 	}
 }
 

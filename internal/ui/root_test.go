@@ -181,7 +181,18 @@ func TestRootViewBottomAccountBarPopoverAndWindowControls(t *testing.T) {
 		t.Fatalf("unexpected window control counts: %+v", spyWin)
 	}
 
-	// Bottom dock and upward account Popover must consistently show phone numbers instead of @usernames.
+	// Bottom dock and upward account Popover must consistently show phone numbers (not @usernames) and real account avatars.
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tester.Frame()
+		if _, ok := tester.Find("账号头像 Alex Chen"); ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, ok := tester.Find("账号头像 Alex Chen"); !ok {
+		t.Fatalf("expected bottom account switcher dock to render real avatar image '账号头像 Alex Chen'")
+	}
 	if !tester.HasText("+86 138 0013 8000") || tester.HasText("@alex_dev") {
 		t.Fatalf("expected bottom account dock to display phone '+86 138 0013 8000' instead of '@alex_dev'")
 	}
@@ -209,7 +220,8 @@ func TestRootViewBottomAccountBarPopoverAndWindowControls(t *testing.T) {
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		tester.Frame()
-		if tester.HasText("Sora") {
+		_, hasLinAvatar := tester.Find("账号头像 Lin Personal")
+		if tester.HasText("Sora") && hasLinAvatar {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -217,12 +229,18 @@ func TestRootViewBottomAccountBarPopoverAndWindowControls(t *testing.T) {
 	if !tester.HasText("Sora") {
 		t.Fatalf("expected personal account dialog 'Sora' after switching via popover")
 	}
+	if _, ok := tester.Find("账号头像 Lin Personal"); !ok {
+		t.Fatalf("expected bottom dock to render real avatar image '账号头像 Lin Personal' after switching")
+	}
 
-	// Re-open popover and click "添加账号" to open the Add Account modal.
+	// Re-open popover -> BOTH active (Lin Personal) AND sleeping (Alex Chen) accounts must render real cached avatars!
 	if err := tester.Click("切换账号"); err != nil {
 		t.Fatalf("re-open bottom account switcher: %v", err)
 	}
 	tester.Frame()
+	if _, ok := tester.Find("账号头像 Alex Chen"); !ok {
+		t.Fatalf("expected sleeping account 'Alex Chen' to keep rendering cached avatar in popover list")
+	}
 	if err := tester.Click("添加账号"); err != nil {
 		t.Fatalf("click add account inside popover: %v", err)
 	}

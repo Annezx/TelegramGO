@@ -265,87 +265,75 @@ func renderSettingsAccountsTab(mgr *app.AccountManager) {
 		})
 
 		ui.Column().Style(s.Of(s.Width(s.Fill), s.Gap(8))).Children(func() {
-			ui.For(mgr.State.Accounts, func(a domain.AccountProfile) domain.AccountID {
-				return a.ID
-			}, func(acc domain.AccountProfile) {
-				id := acc.ID
-				isActive := func() bool {
-					return mgr.State.ActiveAccountID.Get() == id
-				}
-				sub := accountSubtitle(acc)
-				conn := connectionLabel(acc.Connection)
-				detail := conn
-				if sub != "" && sub != conn {
-					detail = sub + " · " + conn
-				}
+			ui.Dynamic(func() {
+				for _, acc := range mgr.State.Accounts.Get() {
+					acc := acc
+					id := acc.ID
+					isActive := func() bool {
+						return mgr.State.ActiveAccountID.Get() == id
+					}
+					sub := accountSubtitle(acc)
+					conn := connectionLabel(acc.Connection)
+					detail := conn
+					if sub != "" && sub != conn {
+						detail = sub + " · " + conn
+					}
 
-				ui.Row().Style(s.Of(
-					s.Width(s.Fill),
-					s.Padding(10, 12),
-					s.Radius(12),
-					s.Background(s.Palette.SurfaceHover),
-					s.BorderColor(colorCodeBorder),
-					s.BorderWidth(1),
-					s.Align(s.Center),
-					s.Gap(10),
-				)).Children(func() {
-					// Circular initial avatar badge matching the bottom account bar.
-					ui.Box().Style(s.Of(
-						s.Size(34, 34),
-						s.NoShrink(true),
-						s.Radius(17),
-						s.Background(parseHexOrBrand(acc.AvatarColor)),
+					ui.Row().Style(s.Of(
+						s.Width(s.Fill),
+						s.Padding(10, 12),
+						s.Radius(12),
+						s.Background(s.Palette.SurfaceHover),
+						s.BorderColor(colorCodeBorder),
+						s.BorderWidth(1),
 						s.Align(s.Center),
-						s.Justify(s.Center),
+						s.Gap(10),
 					)).Children(func() {
-						ui.Text(acc.Initials()).Style(s.Of(
-							s.TextColor(s.Hex("#FFFFFF")),
-							s.FontSize(12),
-							s.FontWeight(s.Bold),
-						))
-					})
+						// Circular account avatar matching the bottom switcher dock and popover list.
+						accountAvatar(mgr, acc, 34, 12)
 
-					ui.Column().Style(s.Of(s.Grow(1), s.MinWidth(0), s.Gap(2))).Children(func() {
-						ui.Row().Style(s.Of(s.Align(s.Center), s.Gap(6))).Children(func() {
-							ui.Text(acc.DisplayName()).Style(s.Of(
-								s.FontSize(13),
-								s.FontWeight(s.Semibold),
+						ui.Column().Style(s.Of(s.Grow(1), s.MinWidth(0), s.Gap(2))).Children(func() {
+							ui.Row().Style(s.Of(s.Align(s.Center), s.Gap(6))).Children(func() {
+								ui.Text(acc.DisplayName()).Style(s.Of(
+									s.FontSize(13),
+									s.FontWeight(s.Semibold),
+									s.SingleLine(true),
+									s.Ellipsis("…"),
+								))
+								ui.Show(isActive, func() {
+									ui.Text("当前").Style(s.Of(
+										s.FontSize(10),
+										s.FontWeight(s.Semibold),
+										s.TextColor(colorBrand),
+										s.Padding(2, 6),
+										s.Radius(6),
+										s.Background(colorInlinePrimaryBg),
+										s.NoShrink(true),
+									))
+								})
+							})
+							ui.Text(detail).Style(s.Of(
+								s.FontSize(11),
+								s.TextColor(s.Palette.TextMuted),
 								s.SingleLine(true),
 								s.Ellipsis("…"),
 							))
-							ui.Show(isActive, func() {
-								ui.Text("当前").Style(s.Of(
-									s.FontSize(10),
-									s.FontWeight(s.Semibold),
-									s.TextColor(colorBrand),
-									s.Padding(2, 6),
-									s.Radius(6),
-									s.Background(colorInlinePrimaryBg),
-									s.NoShrink(true),
-								))
-							})
 						})
-						ui.Text(detail).Style(s.Of(
-							s.FontSize(11),
-							s.TextColor(s.Palette.TextMuted),
-							s.SingleLine(true),
-							s.Ellipsis("…"),
-						))
-					})
 
-					ui.Button("切换").
-						Label("切换账号 " + acc.DisplayName()).
-						Disabled(isActive).
-						OnClick(func() {
-							mgr.SwitchAccount(id)
-							mgr.State.ShowSettings.Set(false)
-						})
-					ui.Button("退出").
-						Label("退出账号 " + acc.DisplayName()).
-						OnClick(func() {
-							mgr.LogoutAccount(id)
-						})
-				})
+						ui.Button("切换").
+							Label("切换账号 " + acc.DisplayName()).
+							Disabled(isActive).
+							OnClick(func() {
+								mgr.SwitchAccount(id)
+								mgr.State.ShowSettings.Set(false)
+							})
+						ui.Button("退出").
+							Label("退出账号 " + acc.DisplayName()).
+							OnClick(func() {
+								mgr.LogoutAccount(id)
+							})
+					})
+				}
 			})
 		})
 	})

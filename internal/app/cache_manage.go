@@ -149,7 +149,8 @@ func (m *AccountManager) ClearCache() {
 			}
 		}
 
-		// Reload active account's dialogs and messages from cleared SQLite so the UI drops deleted cache paths.
+		// Reload active account's dialogs and messages from cleared SQLite so the UI drops deleted cache paths,
+		// and clear cached AvatarLocalPath on logged-in accounts so they fall back cleanly to initials.
 		activePeer := m.State.ActivePeer.Peek()
 		var (
 			refreshedDialogs []domain.Dialog
@@ -157,6 +158,18 @@ func (m *AccountManager) ClearCache() {
 			hasActiveMsgs    bool
 		)
 		m.mu.Lock()
+		for _, rt := range m.runtimes {
+			if rt != nil {
+				rt.Profile.AvatarLocalPath = ""
+			}
+		}
+		if m.registry != nil {
+			_ = m.registry.Update(func(c *storage.GlobalConfig) {
+				for i := range c.Accounts {
+					c.Accounts[i].AvatarLocalPath = ""
+				}
+			})
+		}
 		if rt, ok := m.runtimes[activeID]; ok && rt != nil && rt.Cache != nil {
 			refreshedDialogs = rt.Cache.Dialogs()
 			if !activePeer.IsZero() {
@@ -165,6 +178,8 @@ func (m *AccountManager) ClearCache() {
 			}
 		}
 		m.mu.Unlock()
+
+		m.refreshAccountListAsync()
 
 		usage := m.MeasureCacheUsage()
 		statsText := formatCacheUsageText(usage)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -884,6 +885,9 @@ func (m *AccountManager) handleBackendEventForGen(gen uint64, ev domain.Event) {
 					m.State.StatusBanner.Set("连接异常：" + ev.ErrorText)
 				}
 			})
+			if ev.Connection == domain.ConnConnected {
+				m.prefetchAccountAvatar(ev.AccountID)
+			}
 		}
 
 	case domain.EventDialogsSynced:
@@ -1149,6 +1153,7 @@ func (m *AccountManager) handleBackendEventForGen(gen uint64, ev domain.Event) {
 
 	case domain.EventProfileUpdated:
 		if ev.Profile != nil {
+			prevFileKey := rt.Profile.AvatarFileKey
 			rt.Profile.FirstName = ev.Profile.FirstName
 			rt.Profile.LastName = ev.Profile.LastName
 			rt.Profile.Username = ev.Profile.Username
@@ -1156,6 +1161,23 @@ func (m *AccountManager) handleBackendEventForGen(gen uint64, ev domain.Event) {
 				rt.Profile.Phone = ev.Profile.Phone
 			}
 			rt.Profile.UserID = ev.Profile.UserID
+			rt.Profile.AvatarPhotoID = ev.Profile.AvatarPhotoID
+			rt.Profile.AvatarDCID = ev.Profile.AvatarDCID
+			rt.Profile.AvatarFileKey = ev.Profile.AvatarFileKey
+			switch {
+			case ev.Profile.AvatarPhotoID == 0:
+				rt.Profile.AvatarLocalPath = ""
+			case ev.Profile.AvatarLocalPath != "":
+				rt.Profile.AvatarLocalPath = ev.Profile.AvatarLocalPath
+			case ev.Profile.AvatarFileKey != prevFileKey:
+				rt.Profile.AvatarLocalPath = ""
+			}
+			if rt.Profile.AvatarLocalPath == "" && rt.Profile.AvatarFileKey != "" && rt.Cache != nil {
+				if cached, found := rt.Cache.LookupMedia(rt.Profile.AvatarFileKey); found {
+					rt.Profile.AvatarLocalPath = cached
+				}
+			}
+			avatarLocal := rt.Profile.AvatarLocalPath
 			_ = m.registry.Update(func(c *storage.GlobalConfig) {
 				for i := range c.Accounts {
 					if c.Accounts[i].ID == ev.AccountID {
@@ -1166,6 +1188,10 @@ func (m *AccountManager) handleBackendEventForGen(gen uint64, ev domain.Event) {
 							c.Accounts[i].Phone = ev.Profile.Phone
 						}
 						c.Accounts[i].UserID = ev.Profile.UserID
+						c.Accounts[i].AvatarPhotoID = ev.Profile.AvatarPhotoID
+						c.Accounts[i].AvatarDCID = ev.Profile.AvatarDCID
+						c.Accounts[i].AvatarFileKey = ev.Profile.AvatarFileKey
+						c.Accounts[i].AvatarLocalPath = avatarLocal
 						break
 					}
 				}
@@ -1173,6 +1199,9 @@ func (m *AccountManager) handleBackendEventForGen(gen uint64, ev domain.Event) {
 		}
 		m.mu.Unlock()
 		m.refreshAccountListAsync()
+		if isActive {
+			m.prefetchAccountAvatar(ev.AccountID)
+		}
 
 	default:
 		m.mu.Unlock()
@@ -1999,6 +2028,24 @@ func (m *AccountManager) refreshAccountListAsync() {
 		if rt, ok := m.runtimes[acc.ID]; ok {
 			acc.Connection = rt.Profile.Connection
 			acc.LastUnread = rt.Profile.LastUnread
+			if rt.Profile.AvatarPhotoID != 0 {
+				acc.AvatarPhotoID = rt.Profile.AvatarPhotoID
+				acc.AvatarDCID = rt.Profile.AvatarDCID
+				acc.AvatarFileKey = rt.Profile.AvatarFileKey
+			}
+			if rt.Profile.AvatarLocalPath != "" {
+				acc.AvatarLocalPath = rt.Profile.AvatarLocalPath
+			} else if acc.AvatarLocalPath == "" && acc.AvatarFileKey != "" && rt.Cache != nil {
+				if cached, found := rt.Cache.LookupMedia(acc.AvatarFileKey); found {
+					acc.AvatarLocalPath = cached
+					rt.Profile.AvatarLocalPath = cached
+				}
+			}
+		}
+		if acc.AvatarLocalPath != "" {
+			if info, err := os.Stat(acc.AvatarLocalPath); err != nil || info.IsDir() {
+				acc.AvatarLocalPath = ""
+			}
 		}
 		out = append(out, acc)
 	}

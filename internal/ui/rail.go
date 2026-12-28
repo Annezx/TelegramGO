@@ -3,7 +3,6 @@ package tgview
 import (
 	"fmt"
 	"runtime"
-	"strings"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -80,29 +79,12 @@ func accountBottomBar(mgr *app.AccountManager) {
 					popoverOpen.Set(!popoverOpen.Peek())
 				}).
 				Children(func() {
-					// Circular avatar for active account.
-					ui.Box().Style(s.Of(
-						s.Size(36, 36),
-						s.NoShrink(true),
-						s.Radius(18),
-						s.BorderColor(s.LightDark(s.RGBA(255, 255, 255, 0.75), s.RGBA(255, 255, 255, 0.14))),
-						s.BorderWidth(1),
-						s.Align(s.Center),
-						s.Justify(s.Center),
-						s.Dynamic(func() s.Attr {
-							return s.Background(parseHexOrBrand(activeProfile.Get().AvatarColor))
-						}),
-					)).Children(func() {
-						ui.Text(func() string {
-							return activeProfile.Get().Initials()
-						}).Style(s.Of(
-							s.TextColor(s.Hex("#FFFFFF")),
-							s.FontSize(13),
-							s.FontWeight(s.Bold),
-						))
+					// Circular avatar for active account (real profile photo when cached, initials fallback otherwise).
+					ui.Dynamic(func() {
+						accountAvatar(mgr, activeProfile.Get(), 36, 13)
 					})
 
-					// Display name + username/phone subtitle.
+					// Display name + phone subtitle.
 					ui.Column().Style(s.Of(s.Grow(1), s.MinWidth(0), s.Gap(2))).Children(func() {
 						ui.Text(func() string {
 							return activeProfile.Get().DisplayName()
@@ -270,7 +252,6 @@ func accountPopoverRow(
 	popoverOpen *ui.Signal[bool],
 ) {
 	id := acc.ID
-	avatarBg := parseHexOrBrand(acc.AvatarColor)
 
 	ui.ButtonBase().
 		Label(acc.DisplayName()).
@@ -304,23 +285,10 @@ func accountPopoverRow(
 			})
 		}).
 		Children(func() {
-			// Circular initials avatar.
-			ui.Box().Style(s.Of(
-				s.Size(36, 36),
-				s.NoShrink(true),
-				s.Radius(18),
-				s.Background(avatarBg),
-				s.Align(s.Center),
-				s.Justify(s.Center),
-			)).Children(func() {
-				ui.Text(acc.Initials()).Style(s.Of(
-					s.TextColor(s.Hex("#FFFFFF")),
-					s.FontSize(13),
-					s.FontWeight(s.Bold),
-				))
-			})
+			// Circular account avatar (real Telegram profile photo when cached, initials fallback otherwise).
+			accountAvatar(mgr, acc, 36, 13)
 
-			// Name + @username / phone.
+			// Name + phone.
 			ui.Column().Style(s.Of(s.Grow(1), s.MinWidth(0), s.Gap(2))).Children(func() {
 				ui.Text(acc.DisplayName()).Style(s.Of(
 					s.FontSize(13),
@@ -360,6 +328,41 @@ func accountPopoverRow(
 		})
 }
 
+// accountAvatar renders a logged-in account's circular Telegram profile photo when cached locally,
+// falling back cleanly to colored initials when no photo is set or cached yet.
+func accountAvatar(mgr *app.AccountManager, acc domain.AccountProfile, size float32, fontSize float32) {
+	avatarBg := parseHexOrBrand(acc.AvatarColor)
+	var bmp *ui.Bitmap
+	if acc.AvatarLocalPath != "" {
+		bmp, _ = mgr.LoadBitmap(acc.AvatarLocalPath, int(size*2))
+	}
+	ui.Box().Style(s.Of(
+		s.Width(size),
+		s.Height(size),
+		s.NoShrink(true),
+		s.Radius(size/2),
+		s.Overflow(s.Clip),
+		s.Background(avatarBg),
+		s.BorderColor(s.LightDark(s.RGBA(255, 255, 255, 0.75), s.RGBA(255, 255, 255, 0.14))),
+		s.BorderWidth(1),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+	)).Children(func() {
+		if bmp != nil {
+			ui.Image(bmp).
+				Fit(ui.Cover).
+				Label("账号头像 " + acc.DisplayName()).
+				Style(s.Of(s.Width(s.Fill), s.Height(s.Fill)))
+		} else {
+			ui.Text(acc.Initials()).Style(s.Of(
+				s.TextColor(s.Hex("#FFFFFF")),
+				s.FontSize(fontSize),
+				s.FontWeight(s.Bold),
+			))
+		}
+	})
+}
+
 func unreadPill(count func() int) {
 	ui.Box().Style(s.Of(
 		s.NoShrink(true),
@@ -386,14 +389,7 @@ func unreadPill(count func() int) {
 }
 
 func formatAccountPhone(phone string) string {
-	p := strings.TrimSpace(phone)
-	if p == "" {
-		return ""
-	}
-	if p[0] >= '0' && p[0] <= '9' {
-		return "+" + p
-	}
-	return p
+	return domain.FormatPhoneNumber(phone)
 }
 
 func accountSubtitle(acc domain.AccountProfile) string {

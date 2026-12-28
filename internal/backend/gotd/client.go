@@ -301,7 +301,8 @@ func (c *Client) Connect(ctx context.Context, onEvent func(domain.Event)) error 
 			c.markAuthorized(uid)
 			c.emit(domain.Event{Kind: domain.EventConnectionChanged, Connection: domain.ConnSyncing})
 			if status.User != nil {
-				profile := userToProfile(c.cfg.Account.ID, status.User, c.cfg.Account.Proxy)
+				c.rememberUser(status.User)
+				profile := c.userToProfile(status.User)
 				c.emit(domain.Event{Kind: domain.EventProfileUpdated, Profile: &profile})
 			}
 			c.syncAuthorizedSnapshot(ctx, tgClient.API())
@@ -586,7 +587,7 @@ func (c *Client) SignInCode(ctx context.Context, phone, phoneCodeHash, code stri
 	if err != nil {
 		return false, "", nil, err
 	}
-	profile := authToProfile(c.cfg.Account.ID, res, c.cfg.Account.Proxy)
+	profile := c.authToProfile(res)
 	c.markAuthorizedFromAuth(res)
 	return false, "", &profile, nil
 }
@@ -601,7 +602,7 @@ func (c *Client) SignInPassword(ctx context.Context, password string) (*domain.A
 	if err != nil {
 		return nil, err
 	}
-	profile := authToProfile(c.cfg.Account.ID, res, c.cfg.Account.Proxy)
+	profile := c.authToProfile(res)
 	c.markAuthorizedFromAuth(res)
 	return &profile, nil
 }
@@ -631,7 +632,7 @@ func (c *Client) StartQRLogin(ctx context.Context, onToken func(url string, expi
 		}
 		return false, "", nil, err
 	}
-	profile := authToProfile(c.cfg.Account.ID, res, c.cfg.Account.Proxy)
+	profile := c.authToProfile(res)
 	c.markAuthorizedFromAuth(res)
 	return false, "", &profile, nil
 }
@@ -1354,9 +1355,21 @@ func (c *Client) DownloadPeerAvatar(ctx context.Context, peer domain.PeerKey, ph
 	if peer.IsZero() || photoID == 0 {
 		return "", errors.New("缺少头像定位信息")
 	}
-	inputPeer, err := c.toInputPeer(peer)
-	if err != nil {
-		return "", err
+	c.mu.RLock()
+	selfID := c.selfID
+	c.mu.RUnlock()
+
+	var (
+		inputPeer tg.InputPeerClass
+		err       error
+	)
+	if peer.Type == domain.PeerUser && selfID != 0 && peer.ID == selfID {
+		inputPeer = &tg.InputPeerSelf{}
+	} else {
+		inputPeer, err = c.toInputPeer(peer)
+		if err != nil {
+			return "", err
+		}
 	}
 	loc := &tg.InputPeerPhotoFileLocation{
 		Peer:    inputPeer,
@@ -2440,25 +2453,26 @@ func formatUserName(u *tg.User) string {
 	return fmt.Sprintf("User %d", u.ID)
 }
 
-func authToProfile(id domain.AccountID, res *tg.AuthAuthorization, proxyCfg domain.ProxyConfig) domain.AccountProfile {
+func (c *Client) authToProfile(res *tg.AuthAuthorization) domain.AccountProfile {
 	if res != nil {
 		if u, ok := res.User.(*tg.User); ok {
-			return userToProfile(id, u, proxyCfg)
+			c.rememberUser(u)
+			return c.userToProfile(u)
 		}
 	}
 	return domain.AccountProfile{
-		ID:           id,
+		ID:           c.cfg.Account.ID,
 		FirstName:    "Telegram",
 		AvatarColor:  "#2AABEE",
 		LastActiveAt: time.Now(),
-		Proxy:        proxyCfg,
+		Proxy:        c.cfg.Account.Proxy,
 		Connection:   domain.ConnConnected,
 	}
 }
 
-func userToProfile(id domain.AccountID, u *tg.User, proxyCfg domain.ProxyConfig) domain.AccountProfile {
-	return domain.AccountProfile{
-		ID:           id,
+func (c *Client) userToProfile(u *tg.User) domain.AccountProfile {
+	prof := domain.AccountProfile{
+		ID:           c.cfg.Account.ID,
 		UserID:       u.ID,
 		FirstName:    u.FirstName,
 		LastName:     u.LastName,
@@ -2466,9 +2480,20 @@ func userToProfile(id domain.AccountID, u *tg.User, proxyCfg domain.ProxyConfig)
 		Phone:        u.Phone,
 		AvatarColor:  pickColor(u.ID),
 		LastActiveAt: time.Now(),
-		Proxy:        proxyCfg,
+		Proxy:        c.cfg.Account.Proxy,
 		Connection:   domain.ConnConnected,
 	}
+	if p, ok := u.Photo.(*tg.UserProfilePhoto); ok && p.PhotoID != 0 {
+		prof.AvatarPhotoID = p.PhotoID
+		prof.AvatarDCID = p.DCID
+		prof.AvatarFileKey = fmt.Sprintf("avatar_self_%d_%d", u.ID, p.PhotoID)
+		if c.cfg.Cache != nil {
+			if cached, found := c.cfg.Cache.LookupMedia(prof.AvatarFileKey); found {
+				prof.AvatarLocalPath = cached
+			}
+		}
+	}
+	return prof
 }
 
 func extractSentMessageID(u tg.UpdatesClass) int64 {
