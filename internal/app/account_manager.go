@@ -33,30 +33,32 @@ type AccountRuntime struct {
 
 // ManagerOptions configures AccountManager behavior.
 type ManagerOptions struct {
-	Registry        *storage.Registry
-	Factory         backend.Factory
-	Dispatcher      Dispatcher
-	DisconnectGrace time.Duration
-	ReconnectDelay  time.Duration
-	SeedAccounts    []domain.AccountProfile
-	MockMode        bool
-	AudioBackend    audiocapture.Backend
-	DownloadsDir    string
+	Registry           *storage.Registry
+	Factory            backend.Factory
+	Dispatcher         Dispatcher
+	DisconnectGrace    time.Duration
+	ReconnectDelay     time.Duration
+	BotCallbackTimeout time.Duration
+	SeedAccounts       []domain.AccountProfile
+	MockMode           bool
+	AudioBackend       audiocapture.Backend
+	DownloadsDir       string
 }
 
 // AccountManager coordinates multi-account lifecycle under Active-Only Keep-Alive:
 // only the currently active account keeps its MTProto transport alive; inactive accounts
 // sleep after a short debounce grace period and catch up seamlessly upon switching back.
 type AccountManager struct {
-	mu              sync.Mutex
-	registry        *storage.Registry
-	factory         backend.Factory
-	dispatcher      Dispatcher
-	disconnectGrace time.Duration
-	reconnectDelay  time.Duration
-	mockMode        bool
-	audioBackend    audiocapture.Backend
-	downloadsDir    string
+	mu                 sync.Mutex
+	registry           *storage.Registry
+	factory            backend.Factory
+	dispatcher         Dispatcher
+	disconnectGrace    time.Duration
+	reconnectDelay     time.Duration
+	botCallbackTimeout time.Duration
+	mockMode           bool
+	audioBackend       audiocapture.Backend
+	downloadsDir       string
 
 	State *RootState
 
@@ -126,26 +128,31 @@ func NewAccountManager(opts ManagerOptions) (*AccountManager, error) {
 	if reconnectDelay <= 0 {
 		reconnectDelay = time.Second
 	}
+	botCallbackTimeout := opts.BotCallbackTimeout
+	if botCallbackTimeout <= 0 {
+		botCallbackTimeout = 30 * time.Second
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &AccountManager{
-		registry:         opts.Registry,
-		factory:          opts.Factory,
-		dispatcher:       disp,
-		disconnectGrace:  grace,
-		reconnectDelay:   reconnectDelay,
-		mockMode:         opts.MockMode,
-		audioBackend:     opts.AudioBackend,
-		downloadsDir:     strings.TrimSpace(opts.DownloadsDir),
-		State:            NewRootState(),
-		runtimes:         make(map[domain.AccountID]*AccountRuntime),
-		bitmaps:          storage.NewBitmapCache(128),
-		avatarInFlight:   make(map[string]bool),
-		mediaInFlight:    make(map[string]bool),
-		mediaFailed:      make(map[string]bool),
-		mediaPrefetchSem: make(chan struct{}, 4),
-		rootCtx:          ctx,
-		rootCancel:       cancel,
+		registry:           opts.Registry,
+		factory:            opts.Factory,
+		dispatcher:         disp,
+		disconnectGrace:    grace,
+		reconnectDelay:     reconnectDelay,
+		botCallbackTimeout: botCallbackTimeout,
+		mockMode:           opts.MockMode,
+		audioBackend:       opts.AudioBackend,
+		downloadsDir:       strings.TrimSpace(opts.DownloadsDir),
+		State:              NewRootState(),
+		runtimes:           make(map[domain.AccountID]*AccountRuntime),
+		bitmaps:            storage.NewBitmapCache(128),
+		avatarInFlight:     make(map[string]bool),
+		mediaInFlight:      make(map[string]bool),
+		mediaFailed:        make(map[string]bool),
+		mediaPrefetchSem:   make(chan struct{}, 4),
+		rootCtx:            ctx,
+		rootCancel:         cancel,
 	}
 
 	cfg := m.registry.Snapshot()

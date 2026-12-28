@@ -78,6 +78,7 @@ func main() {
 	defer mgr.Close()
 
 	mygo.App.SetName("TelegramGO")
+	mygo.App.SetWindowStateStore(newFileWindowStateStore(reg.BaseDir()))
 	// Single-instance lock ensures tg:// links opened from the browser or OS shell forward to the running window.
 	if !mygo.App.RequestSingleInstanceLock() {
 		return
@@ -108,10 +109,11 @@ func main() {
 	mygo.App.WhenReady(func() {
 		win := mygo.NewWindow(mygo.WindowOptions{
 			Title:             "TelegramGO",
-			Width:             1120,
-			Height:            720,
-			MinWidth:          780,
-			MinHeight:         520,
+			StateKey:          mainWindowStateKey,
+			Width:             defaultWindowWidth,
+			Height:            defaultWindowHeight,
+			MinWidth:          minWindowWidth,
+			MinHeight:         minWindowHeight,
 			TitleBarStyle:     mygo.TitleBarHidden,
 			TitleBarHeight:    58,
 			HideWindowButtons: true,

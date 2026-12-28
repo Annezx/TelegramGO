@@ -77,6 +77,7 @@ type Client struct {
 	connectErr   error
 	connected    bool
 	authorized   bool
+	resyncing    bool
 	accessHashes map[domain.PeerKey]int64
 	peerTitles   map[domain.PeerKey]string
 	selfID       int64
@@ -144,7 +145,7 @@ func (c *Client) newTelegramClient(
 ) (*telegram.Client, error) {
 	opts := telegram.Options{
 		SessionStorage:         &sessionAdapter{store: c.cfg.SessionStore},
-		UpdateHandler:          c.dispatcher,
+		UpdateHandler:          telegram.UpdateHandlerFunc(c.handleUpdates),
 		DialTimeout:            mtprotoDialTimeout,
 		ExchangeTimeout:        mtprotoExchangeTimeout,
 		PingInterval:           mtprotoPingInterval,
@@ -1402,6 +1403,100 @@ func (c *Client) rememberEntities(e tg.Entities) map[int64]string {
 		}
 	}
 	return names
+}
+
+// handleUpdates wraps tg.UpdateDispatcher so short DM/group messages (such as plain-text bot replies)
+// and UpdatesTooLong gap signals are processed instead of silently dropped by UpdateDispatcher.Handle.
+func (c *Client) handleUpdates(ctx context.Context, updates tg.UpdatesClass) error {
+	switch u := updates.(type) {
+	case *tg.UpdateShortMessage:
+		if u == nil || u.UserID == 0 {
+			return nil
+		}
+		peer := domain.PeerKey{Type: domain.PeerUser, ID: u.UserID}
+		senderID := u.UserID
+		senderName := ""
+		c.mu.RLock()
+		if u.Out {
+			senderID = c.selfID
+			senderName = "我"
+		} else {
+			senderName = c.peerTitles[peer]
+		}
+		c.mu.RUnlock()
+		var replyID int64
+		if r, ok := u.ReplyTo.(*tg.MessageReplyHeader); ok {
+			replyID = int64(r.ReplyToMsgID)
+		}
+		msg := domain.Message{
+			ID:         int64(u.ID),
+			Peer:       peer,
+			SenderID:   senderID,
+			SenderName: senderName,
+			Outgoing:   u.Out,
+			Date:       time.Unix(int64(u.Date), 0),
+			ReplyToID:  replyID,
+			Text:       u.Message,
+			Entities:   convertEntities(u.Entities),
+			Status:     domain.StatusSent,
+		}
+		c.emit(domain.Event{Kind: domain.EventNewMessage, Peer: peer, Message: &msg})
+		return nil
+
+	case *tg.UpdateShortChatMessage:
+		if u == nil || u.ChatID == 0 {
+			return nil
+		}
+		peer := domain.PeerKey{Type: domain.PeerChat, ID: u.ChatID}
+		fromKey := domain.PeerKey{Type: domain.PeerUser, ID: u.FromID}
+		c.mu.RLock()
+		senderName := c.peerTitles[fromKey]
+		if senderName == "" {
+			senderName = c.peerTitles[peer]
+		}
+		c.mu.RUnlock()
+		var replyID int64
+		if r, ok := u.ReplyTo.(*tg.MessageReplyHeader); ok {
+			replyID = int64(r.ReplyToMsgID)
+		}
+		msg := domain.Message{
+			ID:         int64(u.ID),
+			Peer:       peer,
+			SenderID:   u.FromID,
+			SenderName: senderName,
+			Outgoing:   u.Out,
+			Date:       time.Unix(int64(u.Date), 0),
+			ReplyToID:  replyID,
+			Text:       u.Message,
+			Entities:   convertEntities(u.Entities),
+			Status:     domain.StatusSent,
+		}
+		c.emit(domain.Event{Kind: domain.EventNewMessage, Peer: peer, Message: &msg})
+		return nil
+
+	case *tg.UpdatesTooLong:
+		c.mu.Lock()
+		api := c.api
+		canSync := c.authorized && api != nil && !c.resyncing
+		if canSync {
+			c.resyncing = true
+		}
+		c.mu.Unlock()
+		if canSync {
+			go func() {
+				defer func() {
+					c.mu.Lock()
+					c.resyncing = false
+					c.mu.Unlock()
+				}()
+				c.syncAuthorizedSnapshot(ctx, api)
+			}()
+		}
+		return nil
+
+	default:
+		return c.dispatcher.Handle(ctx, updates)
+	}
 }
 
 func (c *Client) registerUpdateHandlers() {

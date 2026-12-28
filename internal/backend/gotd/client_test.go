@@ -142,3 +142,69 @@ func TestBuildBotCallbackRequestAndConvertReplyMarkup(t *testing.T) {
 		t.Fatalf("expected BtnBuy, got %+v", row[3])
 	}
 }
+
+func TestHandleUpdatesProcessesShortMessageAndShortChatMessage(t *testing.T) {
+	c, err := NewClient(backend.Config{
+		Account: domain.AccountProfile{ID: "acc_short_upd"},
+		Credentials: domain.APICredentials{
+			APIID:   12345,
+			APIHash: "0123456789abcdef0123456789abcdef",
+		},
+		SessionStore: storage.NewEncryptedSessionFile(t.TempDir(), t.TempDir()),
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	botPeer := domain.PeerKey{Type: domain.PeerUser, ID: 88801}
+	groupPeer := domain.PeerKey{Type: domain.PeerChat, ID: 99902}
+	senderPeer := domain.PeerKey{Type: domain.PeerUser, ID: 77703}
+	c.rememberPeer(botPeer, 111, "HelperBot")
+	c.rememberPeer(senderPeer, 222, "Alice")
+
+	var events []domain.Event
+	c.mu.Lock()
+	c.onEvent = func(ev domain.Event) {
+		events = append(events, ev)
+	}
+	c.mu.Unlock()
+
+	if err := c.handleUpdates(context.Background(), &tg.UpdateShortMessage{
+		ID:      501,
+		UserID:  botPeer.ID,
+		Message: "签到成功！当前积分：100",
+		Date:    int(time.Now().Unix()),
+		ReplyTo: &tg.MessageReplyHeader{ReplyToMsgID: 500},
+	}); err != nil {
+		t.Fatalf("handleUpdates(UpdateShortMessage): %v", err)
+	}
+
+	if err := c.handleUpdates(context.Background(), &tg.UpdateShortChatMessage{
+		ID:      601,
+		FromID:  senderPeer.ID,
+		ChatID:  groupPeer.ID,
+		Message: "群内机器人短消息",
+		Date:    int(time.Now().Unix()),
+	}); err != nil {
+		t.Fatalf("handleUpdates(UpdateShortChatMessage): %v", err)
+	}
+
+	if len(events) != 2 {
+		t.Fatalf("expected 2 EventNewMessage events, got %d", len(events))
+	}
+	ev1 := events[0]
+	if ev1.Kind != domain.EventNewMessage || ev1.Peer != botPeer || ev1.Message == nil {
+		t.Fatalf("unexpected short DM event: %+v", ev1)
+	}
+	if ev1.Message.ID != 501 || ev1.Message.SenderName != "HelperBot" || ev1.Message.ReplyToID != 500 || ev1.Message.Text != "签到成功！当前积分：100" {
+		t.Fatalf("unexpected short DM message: %+v", ev1.Message)
+	}
+
+	ev2 := events[1]
+	if ev2.Kind != domain.EventNewMessage || ev2.Peer != groupPeer || ev2.Message == nil {
+		t.Fatalf("unexpected short chat event: %+v", ev2)
+	}
+	if ev2.Message.ID != 601 || ev2.Message.SenderName != "Alice" || ev2.Message.Text != "群内机器人短消息" {
+		t.Fatalf("unexpected short chat message: %+v", ev2.Message)
+	}
+}

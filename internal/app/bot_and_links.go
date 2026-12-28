@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -235,6 +236,12 @@ func (m *AccountManager) PressInlineButton(msg domain.Message, btn domain.Keyboa
 		b := rt.Backend
 		m.mu.Unlock()
 
+		cbTimeout := m.botCallbackTimeout
+		if cbTimeout <= 0 {
+			cbTimeout = 30 * time.Second
+		}
+		origMsg, prevLatestID := m.snapshotCallbackBaseline(id, peer, msg)
+
 		isGame := btn.Kind == domain.BtnGame
 		rowIdx, colIdx := findInlineButtonCoords(msg.ReplyMarkup, btn)
 		btnText := btn.Text
@@ -242,21 +249,26 @@ func (m *AccountManager) PressInlineButton(msg domain.Message, btn domain.Keyboa
 		copy(dataCopy, btn.CallbackData)
 
 		m.goRun(func() {
-			ctx, cancel := context.WithTimeout(m.rootCtx, 15*time.Second)
-			defer cancel()
-
+			ctx, cancel := context.WithTimeout(m.rootCtx, cbTimeout)
 			res, err := b.PressInlineCallback(ctx, peer, msg.ID, dataCopy, isGame)
+			cancel()
+
 			if err != nil && !isGame && strings.Contains(err.Error(), "DATA_INVALID") {
 				// Telegram returns 400 DATA_INVALID when local cached/stale inline keyboard bytes
 				// no longer match the message on the server. Fetch the fresh message immediately.
-				fresh, ferr := b.GetMessage(ctx, peer, msg.ID)
+				refreshCtx, refreshCancel := context.WithTimeout(m.rootCtx, min(10*time.Second, max(cbTimeout, time.Second)))
+				fresh, ferr := b.GetMessage(refreshCtx, peer, msg.ID)
+				refreshCancel()
 				if ferr == nil && fresh != nil {
 					m.applyRefreshedMessage(id, peer, *fresh)
 					if freshBtn, ok := findMatchingCallbackButton(fresh.ReplyMarkup, rowIdx, colIdx, btnText); ok &&
 						!freshBtn.RequiresPassword && !bytesEqual(freshBtn.CallbackData, dataCopy) {
+						origMsg = cloneMessageForCallbackBaseline(*fresh)
 						retryData := make([]byte, len(freshBtn.CallbackData))
 						copy(retryData, freshBtn.CallbackData)
-						res, err = b.PressInlineCallback(ctx, peer, msg.ID, retryData, false)
+						retryCtx, retryCancel := context.WithTimeout(m.rootCtx, cbTimeout)
+						res, err = b.PressInlineCallback(retryCtx, peer, msg.ID, retryData, false)
+						retryCancel()
 					} else {
 						m.showNotice("该按钮状态已更新或已失效，已自动刷新最新按钮")
 						return
@@ -266,6 +278,38 @@ func (m *AccountManager) PressInlineButton(msg domain.Message, btn domain.Keyboa
 					m.showNotice("该按钮状态已过期，正在刷新最新消息…")
 					return
 				}
+			}
+
+			if err != nil && isBotCallbackTimeoutError(err) {
+				// Many Telegram bots handle inline callbacks by editing the message or sending a new reply
+				// without calling answerCallbackQuery. Check local cache first, then probe the server.
+				if m.botActedInCache(id, peer, origMsg, prevLatestID) {
+					return
+				}
+				checkTimeout := min(6*time.Second, max(cbTimeout, 500*time.Millisecond))
+				checkCtx, checkCancel := context.WithTimeout(m.rootCtx, checkTimeout)
+				fresh, ferr := b.GetMessage(checkCtx, peer, msg.ID)
+				if ferr == nil && fresh != nil && messageChangedForCallback(origMsg, *fresh) {
+					checkCancel()
+					m.applyRefreshedMessage(id, peer, *fresh)
+					return
+				}
+				if ferr == nil {
+					hist, herr := b.LoadHistory(checkCtx, peer, 0, 10)
+					checkCancel()
+					if herr == nil && m.applyBotReplySnapshot(id, peer, prevLatestID, hist) {
+						return
+					}
+					m.showNotice("机器人响应超时，请稍后重试")
+					return
+				}
+				checkCancel()
+				if strings.Contains(err.Error(), "BOT_RESPONSE_TIMEOUT") {
+					m.showNotice("机器人响应超时，请稍后重试")
+					return
+				}
+				m.showNotice("按钮回调超时，请检查网络连接或代理后重试")
+				return
 			}
 
 			if err != nil {
@@ -292,6 +336,154 @@ func (m *AccountManager) PressInlineButton(msg domain.Message, btn domain.Keyboa
 			}
 		})
 	}
+}
+
+func isBotCallbackTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	upper := strings.ToUpper(err.Error())
+	return strings.Contains(upper, "BOT_RESPONSE_TIMEOUT") ||
+		strings.Contains(upper, "CONTEXT DEADLINE EXCEEDED")
+}
+
+func cloneMessageForCallbackBaseline(msg domain.Message) domain.Message {
+	cp := msg
+	if msg.ReplyMarkup != nil {
+		rm := *msg.ReplyMarkup
+		if len(msg.ReplyMarkup.Rows) > 0 {
+			rm.Rows = make([]domain.KeyboardRow, len(msg.ReplyMarkup.Rows))
+			for i, row := range msg.ReplyMarkup.Rows {
+				rowCopy := make(domain.KeyboardRow, len(row))
+				for j, b := range row {
+					btnCopy := b
+					if len(b.CallbackData) > 0 {
+						btnCopy.CallbackData = append([]byte(nil), b.CallbackData...)
+					}
+					rowCopy[j] = btnCopy
+				}
+				rm.Rows[i] = rowCopy
+			}
+		}
+		cp.ReplyMarkup = &rm
+	}
+	return cp
+}
+
+func (m *AccountManager) snapshotCallbackBaseline(id domain.AccountID, peer domain.PeerKey, fallback domain.Message) (domain.Message, int64) {
+	orig := cloneMessageForCallbackBaseline(fallback)
+	prevLatestID := fallback.ID
+
+	m.mu.Lock()
+	rt, ok := m.runtimes[id]
+	if ok && rt.Cache != nil {
+		msgs := rt.Cache.Messages(peer)
+		for _, cm := range msgs {
+			if cm.ID > prevLatestID {
+				prevLatestID = cm.ID
+			}
+			if cm.ID == fallback.ID {
+				orig = cloneMessageForCallbackBaseline(cm)
+			}
+		}
+	}
+	m.mu.Unlock()
+	return orig, prevLatestID
+}
+
+func (m *AccountManager) botActedInCache(id domain.AccountID, peer domain.PeerKey, orig domain.Message, prevLatestID int64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rt, ok := m.runtimes[id]
+	if !ok || rt.Cache == nil {
+		return false
+	}
+	for _, cm := range rt.Cache.Messages(peer) {
+		if cm.ID == orig.ID && messageChangedForCallback(orig, cm) {
+			return true
+		}
+		if !cm.Outgoing && cm.ID > prevLatestID {
+			return true
+		}
+	}
+	return false
+}
+
+func messageChangedForCallback(before, after domain.Message) bool {
+	if before.Text != after.Text {
+		return true
+	}
+	if !before.EditDate.Equal(after.EditDate) {
+		return true
+	}
+	return !replyMarkupEqual(before.ReplyMarkup, after.ReplyMarkup)
+}
+
+func replyMarkupEqual(a, b *domain.ReplyMarkup) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if a.Kind != b.Kind || len(a.Rows) != len(b.Rows) {
+		return false
+	}
+	for i := range a.Rows {
+		if len(a.Rows[i]) != len(b.Rows[i]) {
+			return false
+		}
+		for j := range a.Rows[i] {
+			ba, bb := a.Rows[i][j], b.Rows[i][j]
+			if ba.Kind != bb.Kind || ba.Text != bb.Text || ba.URL != bb.URL || ba.CopyText != bb.CopyText || !bytesEqual(ba.CallbackData, bb.CallbackData) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (m *AccountManager) applyBotReplySnapshot(id domain.AccountID, peer domain.PeerKey, prevLatestID int64, hist []domain.Message) bool {
+	var newer []domain.Message
+	for _, hm := range hist {
+		if !hm.Outgoing && hm.ID > prevLatestID {
+			newer = append(newer, hm)
+		}
+	}
+	if len(newer) == 0 {
+		return false
+	}
+
+	m.mu.Lock()
+	rt, ok := m.runtimes[id]
+	if !ok || rt.Cache == nil {
+		m.mu.Unlock()
+		return true
+	}
+	msgs := rt.Cache.Messages(peer)
+	for _, nm := range newer {
+		msgs = appendUniqueMessage(msgs, nm)
+	}
+	_ = rt.Cache.SaveMessages(peer, msgs)
+	dialogs := m.syncDialogTopLocked(rt, peer, msgs)
+	isActive := m.activeID == id
+	m.mu.Unlock()
+
+	if isActive {
+		m.post(func() {
+			if dialogs != nil {
+				m.State.Dialogs.Set(dialogs)
+			}
+			if m.State.ActivePeer.Peek() == peer && !m.peerHasNewer(peer) {
+				m.State.Messages.Set(msgs)
+			}
+		})
+		m.syncReplyKeyboard(peer, msgs)
+	}
+	return true
 }
 
 func findInlineButtonCoords(rm *domain.ReplyMarkup, target domain.KeyboardButton) (int, int) {
@@ -347,16 +539,30 @@ func bytesEqual(a, b []byte) bool {
 }
 
 func formatBotCallbackError(err error) string {
+	if err == nil {
+		return ""
+	}
 	msg := err.Error()
+	upper := strings.ToUpper(msg)
 	switch {
-	case strings.Contains(msg, "DATA_INVALID"):
-		return "按钮状态已更新或已失效，请重新点击刷新后的按钮"
-	case strings.Contains(msg, "BOT_RESPONSE_TIMEOUT"):
+	case errors.Is(err, context.DeadlineExceeded),
+		strings.Contains(upper, "CONTEXT DEADLINE EXCEEDED"),
+		strings.Contains(upper, "BOT_RESPONSE_TIMEOUT"):
 		return "机器人响应超时，请稍后重试"
-	case strings.Contains(msg, "MESSAGE_ID_INVALID"), strings.Contains(msg, "MSG_ID_INVALID"):
+	case strings.Contains(upper, "QUERY_ID_INVALID"):
+		return "按钮回调已过期，请重新点击"
+	case strings.Contains(upper, "DATA_INVALID"):
+		return "按钮状态已更新或已失效，请重新点击刷新后的按钮"
+	case strings.Contains(upper, "MESSAGE_ID_INVALID"), strings.Contains(upper, "MSG_ID_INVALID"):
 		return "该消息不存在或已被删除"
-	case strings.Contains(msg, "PASSWORD_MISSING"), strings.Contains(msg, "SESSION_PASSWORD_NEEDED"):
+	case strings.Contains(upper, "PASSWORD_MISSING"), strings.Contains(upper, "SESSION_PASSWORD_NEEDED"):
 		return "该按钮需要两步验证密码确认"
+	case strings.Contains(upper, "USER_IS_BLOCKED"), strings.Contains(upper, "CHAT_WRITE_FORBIDDEN"):
+		return "无法向该机器人发送回调，请检查会话权限"
+	case strings.Contains(upper, "EOF"),
+		strings.Contains(upper, "CONNECTION RESET"),
+		strings.Contains(msg, "MTProto"):
+		return "MTProto 连接已断开，正在重连，请稍后重试"
 	default:
 		return "按钮回调失败：" + msg
 	}
