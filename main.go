@@ -27,7 +27,7 @@ import (
 //go:embed resources/icon.png
 var appIconPNG []byte
 
-const appVersion = "1.0.2"
+const appVersion = "1.0.3"
 
 // desktopWindowController bridges MyGo's native Window & App lifecycle with AccountManager's
 // custom chrome buttons and system tray hide/restore/quit actions.
