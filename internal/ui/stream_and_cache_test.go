@@ -292,6 +292,12 @@ func TestUISettingsClearCacheAndProgressiveVideoLightbox(t *testing.T) {
 	if _, ok := tester.Find("清除本地缓存"); ok {
 		t.Fatalf("expected '清除本地缓存' to be hidden on '已登录账号' tab")
 	}
+	if !tester.HasText("+86 138 0013 8000") || !tester.HasText("+1 415 555 0199") {
+		t.Fatalf("expected '已登录账号' tab to display account phone numbers")
+	}
+	if tester.HasText("@alex_dev") || tester.HasText("@lin_life") {
+		t.Fatalf("expected '已登录账号' tab NOT to display @usernames")
+	}
 
 	// Render Accounts tab in Dark mode as well, switch back to 常规设置, then close via X button.
 	mgr.State.DarkMode.Set(true)

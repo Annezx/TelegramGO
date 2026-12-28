@@ -462,9 +462,9 @@ func TestDownloadFileToDownloadsFolderPreservesNameHandlesCollisionsAndSurvivesC
 	if err != nil || !bytes.Equal(gotPDF, pdfBytes) {
 		t.Fatalf("downloaded PDF mismatch: err=%v len=%d", err, len(gotPDF))
 	}
-	if !strings.Contains(mgr.State.BotNotice.Peek(), "已保存到下载文件夹：季度报告.pdf") {
-		t.Fatalf("expected save notice toast, got %q", mgr.State.BotNotice.Peek())
-	}
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		return strings.Contains(mgr.State.BotNotice.Peek(), "已保存到下载文件夹：季度报告.pdf")
+	}, "save notice toast displayed")
 
 	// 2. Collision avoidance: pre-create downloadsDir/cover.webp, then save cached cover.webp -> must write cover (1).webp!
 	existingCover := filepath.Join(downloadsDir, "cover.webp")

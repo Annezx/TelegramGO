@@ -3,6 +3,7 @@ package tgview
 import (
 	"fmt"
 	"runtime"
+	"strings"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -384,12 +385,20 @@ func unreadPill(count func() int) {
 	})
 }
 
-func accountSubtitle(acc domain.AccountProfile) string {
-	if acc.Username != "" {
-		return "@" + acc.Username
+func formatAccountPhone(phone string) string {
+	p := strings.TrimSpace(phone)
+	if p == "" {
+		return ""
 	}
-	if acc.Phone != "" {
-		return acc.Phone
+	if p[0] >= '0' && p[0] <= '9' {
+		return "+" + p
+	}
+	return p
+}
+
+func accountSubtitle(acc domain.AccountProfile) string {
+	if phone := formatAccountPhone(acc.Phone); phone != "" {
+		return phone
 	}
 	return connectionLabel(acc.Connection)
 }

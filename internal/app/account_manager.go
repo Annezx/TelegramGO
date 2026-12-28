@@ -1152,7 +1152,9 @@ func (m *AccountManager) handleBackendEventForGen(gen uint64, ev domain.Event) {
 			rt.Profile.FirstName = ev.Profile.FirstName
 			rt.Profile.LastName = ev.Profile.LastName
 			rt.Profile.Username = ev.Profile.Username
-			rt.Profile.Phone = ev.Profile.Phone
+			if strings.TrimSpace(ev.Profile.Phone) != "" {
+				rt.Profile.Phone = ev.Profile.Phone
+			}
 			rt.Profile.UserID = ev.Profile.UserID
 			_ = m.registry.Update(func(c *storage.GlobalConfig) {
 				for i := range c.Accounts {
@@ -1160,7 +1162,9 @@ func (m *AccountManager) handleBackendEventForGen(gen uint64, ev domain.Event) {
 						c.Accounts[i].FirstName = ev.Profile.FirstName
 						c.Accounts[i].LastName = ev.Profile.LastName
 						c.Accounts[i].Username = ev.Profile.Username
-						c.Accounts[i].Phone = ev.Profile.Phone
+						if strings.TrimSpace(ev.Profile.Phone) != "" {
+							c.Accounts[i].Phone = ev.Profile.Phone
+						}
 						c.Accounts[i].UserID = ev.Profile.UserID
 						break
 					}

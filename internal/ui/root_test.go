@@ -181,6 +181,11 @@ func TestRootViewBottomAccountBarPopoverAndWindowControls(t *testing.T) {
 		t.Fatalf("unexpected window control counts: %+v", spyWin)
 	}
 
+	// Bottom dock and upward account Popover must consistently show phone numbers instead of @usernames.
+	if !tester.HasText("+86 138 0013 8000") || tester.HasText("@alex_dev") {
+		t.Fatalf("expected bottom account dock to display phone '+86 138 0013 8000' instead of '@alex_dev'")
+	}
+
 	// Open the upward account Popover from the bottom bar.
 	if err := tester.Click("切换账号"); err != nil {
 		t.Fatalf("click bottom account switcher: %v", err)
@@ -188,6 +193,12 @@ func TestRootViewBottomAccountBarPopoverAndWindowControls(t *testing.T) {
 	tester.Frame()
 	if !tester.HasText("账号列表") || !tester.HasText("2 个账号") {
 		t.Fatalf("expected upward account popover showing '账号列表' and '2 个账号'")
+	}
+	if !tester.HasText("+86 138 0013 8000") || !tester.HasText("+1 415 555 0199") {
+		t.Fatalf("expected account popover list to display phone numbers for all accounts")
+	}
+	if tester.HasText("@alex_dev") || tester.HasText("@lin_life") {
+		t.Fatalf("expected account popover list NOT to display @usernames under names")
 	}
 
 	// Click the second account ("Lin Personal") inside the Popover.
