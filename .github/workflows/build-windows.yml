@@ -89,12 +89,14 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist-all/* --clobber
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-all/* --repo "$GH_REPO" --clobber
           else
             gh release create "$TAG" dist-all/* \
+              --repo "$GH_REPO" \
               --title "TelegramGO $TAG" \
               --generate-notes
           fi
