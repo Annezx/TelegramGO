@@ -193,8 +193,20 @@ func NewAccountManager(opts ManagerOptions) (*AccountManager, error) {
 
 	for i := range cfg.Accounts {
 		cfg.Accounts[i].Connection = domain.ConnSleeping
-		if _, err := m.ensureRuntimeLocked(cfg.Accounts[i]); err != nil {
+		rt, err := m.ensureRuntimeLocked(cfg.Accounts[i])
+		if err != nil {
 			return nil, err
+		}
+		if rt.Cache != nil {
+			if cfg.Accounts[i].AvatarLocalPath != "" {
+				cfg.Accounts[i].AvatarLocalPath = rt.Cache.ResolveMediaPath(cfg.Accounts[i].AvatarLocalPath)
+			}
+			if cfg.Accounts[i].AvatarLocalPath == "" && cfg.Accounts[i].AvatarFileKey != "" {
+				if cached, found := rt.Cache.LookupMedia(cfg.Accounts[i].AvatarFileKey); found {
+					cfg.Accounts[i].AvatarLocalPath = cached
+				}
+			}
+			rt.Profile.AvatarLocalPath = cfg.Accounts[i].AvatarLocalPath
 		}
 	}
 
@@ -2034,7 +2046,9 @@ func (m *AccountManager) refreshAccountListAsync() {
 	m.mu.Lock()
 	out := make([]domain.AccountProfile, 0, len(cfg.Accounts))
 	for _, acc := range cfg.Accounts {
+		var cache *storage.AccountCache
 		if rt, ok := m.runtimes[acc.ID]; ok {
+			cache = rt.Cache
 			acc.Connection = rt.Profile.Connection
 			acc.LastUnread = rt.Profile.LastUnread
 			if rt.Profile.AvatarPhotoID != 0 {
@@ -2044,17 +2058,22 @@ func (m *AccountManager) refreshAccountListAsync() {
 			}
 			if rt.Profile.AvatarLocalPath != "" {
 				acc.AvatarLocalPath = rt.Profile.AvatarLocalPath
-			} else if acc.AvatarLocalPath == "" && acc.AvatarFileKey != "" && rt.Cache != nil {
-				if cached, found := rt.Cache.LookupMedia(acc.AvatarFileKey); found {
-					acc.AvatarLocalPath = cached
-					rt.Profile.AvatarLocalPath = cached
-				}
 			}
 		}
 		if acc.AvatarLocalPath != "" {
-			if info, err := os.Stat(acc.AvatarLocalPath); err != nil || info.IsDir() {
+			if cache != nil {
+				acc.AvatarLocalPath = cache.ResolveMediaPath(acc.AvatarLocalPath)
+			} else if info, err := os.Stat(acc.AvatarLocalPath); err != nil || info.IsDir() {
 				acc.AvatarLocalPath = ""
 			}
+		}
+		if acc.AvatarLocalPath == "" && acc.AvatarFileKey != "" && cache != nil {
+			if cached, found := cache.LookupMedia(acc.AvatarFileKey); found {
+				acc.AvatarLocalPath = cached
+			}
+		}
+		if rt, ok := m.runtimes[acc.ID]; ok {
+			rt.Profile.AvatarLocalPath = acc.AvatarLocalPath
 		}
 		out = append(out, acc)
 	}
@@ -2063,6 +2082,14 @@ func (m *AccountManager) refreshAccountListAsync() {
 	m.post(func() {
 		m.State.Accounts.Set(out)
 	})
+}
+
+// DataDir returns the root directory where account sessions, settings, and caches are stored.
+func (m *AccountManager) DataDir() string {
+	if m.registry == nil {
+		return ""
+	}
+	return m.registry.BaseDir()
 }
 
 func (m *AccountManager) post(fn func()) {

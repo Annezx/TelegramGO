@@ -233,27 +233,49 @@ func renderSettingsGeneralTab(mgr *app.AccountManager, hasStatus *ui.Memo[bool],
 
 		ui.Divider()
 
-		// Local media cache usage and one-click clear cache.
+		// Local account data directory, media cache usage, and one-click open/clear actions.
+		dataDir := mgr.DataDir()
 		ui.Row().Style(s.Of(s.Width(s.Fill), s.Align(s.Center), s.Gap(8))).Children(func() {
-			ui.Column().Style(s.Of(s.Grow(1), s.Gap(2))).Children(func() {
+			ui.Column().Style(s.Of(s.Grow(1), s.MinWidth(0), s.Gap(2))).Children(func() {
 				ui.Text("存储与缓存").Style(s.Of(s.FontSize(13), s.FontWeight(s.Semibold)))
 				ui.Text(mgr.State.CacheStatsText).Style(s.Of(s.FontSize(12), s.TextColor(s.Palette.Text)))
-				ui.Text("清除图片、视频流缓冲与缩略图缓存，不会退出账号或删除“下载”文件夹中的文件").Style(s.Of(
+				if dataDir != "" {
+					ui.Text("账号数据目录：" + dataDir).
+						Tooltip(dataDir).
+						Style(s.Of(
+							s.FontSize(11),
+							s.TextColor(s.Palette.TextMuted),
+							s.SingleLine(true),
+							s.Ellipsis("…"),
+						))
+				}
+				ui.Text("账号登录状态保存在软件当前目录的 account_data 文件夹，清除缓存不会退出账号").Style(s.Of(
 					s.FontSize(11),
 					s.TextColor(s.Palette.TextMuted),
 				))
 			})
-			ui.Button(func() string {
-				if mgr.State.ClearingCache.Get() {
-					return "清理中…"
+			ui.Column().Style(s.Of(s.NoShrink(true), s.Align(s.End), s.Gap(6))).Children(func() {
+				if dataDir != "" {
+					ui.Button("打开目录").
+						Label("打开账号数据目录").
+						OnClick(func() {
+							if err := mygo.Shell.OpenPath(dataDir); err != nil {
+								mgr.State.SettingsMessage.Set("打开账号数据目录失败：" + err.Error())
+							}
+						})
 				}
-				return "清除缓存"
-			}).
-				Label("清除本地缓存").
-				Disabled(mgr.State.ClearingCache).
-				OnClick(func() {
-					mgr.ClearCache()
-				})
+				ui.Button(func() string {
+					if mgr.State.ClearingCache.Get() {
+						return "清理中…"
+					}
+					return "清除缓存"
+				}).
+					Label("清除本地缓存").
+					Disabled(mgr.State.ClearingCache).
+					OnClick(func() {
+						mgr.ClearCache()
+					})
+			})
 		})
 	})
 }

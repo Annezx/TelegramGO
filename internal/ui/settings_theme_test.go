@@ -99,6 +99,12 @@ func TestUISettingsThemeModeAutoLightDark(t *testing.T) {
 			t.Fatalf("expected theme mode option %q in Settings body", opt)
 		}
 	}
+	if !tester.HasText("账号数据目录：" + dataDir) {
+		t.Fatalf("expected Settings to display active account data directory %q", dataDir)
+	}
+	if _, ok := tester.Find("打开账号数据目录"); !ok {
+		t.Fatalf("expected '打开账号数据目录' button in Settings storage section")
+	}
 
 	// Switching to "已登录账号" tab hides the appearance selector (confirming it is in the body, not header).
 	if err := tester.Click("已登录账号"); err != nil {

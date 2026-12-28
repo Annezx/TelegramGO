@@ -213,3 +213,65 @@ func TestPeerAccessHashPersistenceAndFindMediaSourcesByFileID(t *testing.T) {
 		t.Fatalf("expected older source (peerA#10) second, got %+v", sources[1])
 	}
 }
+
+func TestAccountCacheRelocatesMovedMediaPaths(t *testing.T) {
+	dir := t.TempDir()
+	cache, err := OpenAccountCache(dir)
+	if err != nil {
+		t.Fatalf("OpenAccountCache: %v", err)
+	}
+	defer cache.Close()
+
+	// Place real files in the current account_data media directory while SQLite holds stale paths
+	// from an old Windows drive/path (simulating OS reinstall or moving TelegramGO to another drive).
+	avatarNew := filepath.Join(cache.MediaDir(), "avatar_peer_42.jpg")
+	photoNew := filepath.Join(cache.MediaDir(), "photo_777.jpg")
+	thumbNew := filepath.Join(cache.MediaDir(), "thumb_777.jpg")
+	for _, p := range []string{avatarNew, photoNew, thumbNew} {
+		if err := os.WriteFile(p, []byte("media-bytes"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	staleAvatar := `C:\Users\OldUser\AppData\Roaming\TelegramGO\accounts\acc_1\media\avatar_peer_42.jpg`
+	stalePhoto := `D:\OldDrive\TelegramGO\account_data\accounts\acc_1\media\photo_777.jpg`
+	staleThumb := `D:\OldDrive\TelegramGO\account_data\accounts\acc_1\media\thumb_777.jpg`
+
+	if err := cache.PutMedia("photo_key_777", stalePhoto, "image/jpeg", 11); err != nil {
+		t.Fatalf("PutMedia: %v", err)
+	}
+	peer := domain.PeerKey{Type: domain.PeerUser, ID: 42}
+	if err := cache.SaveDialogs([]domain.Dialog{{
+		Peer:            peer,
+		Title:           "Portable Peer",
+		AvatarLocalPath: staleAvatar,
+		LastMessageAt:   time.Now(),
+	}}); err != nil {
+		t.Fatalf("SaveDialogs: %v", err)
+	}
+	if err := cache.SaveMessages(peer, []domain.Message{{
+		ID:   777,
+		Peer: peer,
+		Date: time.Now(),
+		Media: &domain.MediaAttachment{
+			Kind:           domain.MediaPhoto,
+			LocalPath:      stalePhoto,
+			ThumbLocalPath: staleThumb,
+		},
+	}}); err != nil {
+		t.Fatalf("SaveMessages: %v", err)
+	}
+
+	gotMedia, ok := cache.LookupMedia("photo_key_777")
+	if !ok || gotMedia != photoNew {
+		t.Fatalf("LookupMedia relocated = (%q, %v), want (%q, true)", gotMedia, ok, photoNew)
+	}
+	dialogs := cache.Dialogs()
+	if len(dialogs) != 1 || dialogs[0].AvatarLocalPath != avatarNew {
+		t.Fatalf("Dialogs AvatarLocalPath = %q, want %q", dialogs[0].AvatarLocalPath, avatarNew)
+	}
+	msgs := cache.Messages(peer)
+	if len(msgs) != 1 || msgs[0].Media == nil || msgs[0].Media.LocalPath != photoNew || msgs[0].Media.ThumbLocalPath != thumbNew {
+		t.Fatalf("Messages relocated media = %+v, want LocalPath=%q Thumb=%q", msgs[0].Media, photoNew, thumbNew)
+	}
+}

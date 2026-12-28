@@ -7,7 +7,6 @@ import (
 	"image/png"
 	"log"
 	"os"
-	"path/filepath"
 	"strconv"
 	"sync/atomic"
 
@@ -88,17 +87,10 @@ func buildTrayIconPNG(src []byte, maxSide int) []byte {
 func main() {
 	mockFlag := flag.Bool("mock", false, "以多账号离线演示模式启动（无需 Telegram API 凭证）")
 	realFlag := flag.Bool("real", false, "强制使用真实 gotd/td MTProto 协议连接")
-	dataDirFlag := flag.String("data", "", "本地数据存储目录（默认位于系统用户配置目录）")
+	dataDirFlag := flag.String("data", "", "本地数据存储目录（默认位于软件目录下的 account_data 文件夹）")
 	flag.Parse()
 
-	dataDir := *dataDirFlag
-	if dataDir == "" {
-		if cfgDir, err := os.UserConfigDir(); err == nil {
-			dataDir = filepath.Join(cfgDir, "TelegramGO")
-		} else {
-			dataDir = filepath.Join(".", "data")
-		}
-	}
+	dataDir := resolveDataDir(*dataDirFlag)
 
 	reg, err := storage.OpenRegistry(dataDir)
 	if err != nil {

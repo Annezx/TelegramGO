@@ -10,6 +10,7 @@ dist/
 *.out
 
 # Local user data & secrets
+account_data/
 data/
 .env
 .env.local

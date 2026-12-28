@@ -168,6 +168,9 @@ func (c *AccountCache) Dialogs() []domain.Dialog {
 		}
 		var d domain.Dialog
 		if err := json.Unmarshal([]byte(raw), &d); err == nil {
+			if d.AvatarLocalPath != "" {
+				d.AvatarLocalPath = c.ResolveMediaPath(d.AvatarLocalPath)
+			}
 			out = append(out, d)
 		}
 	}
@@ -246,6 +249,14 @@ func (c *AccountCache) Messages(peer domain.PeerKey) []domain.Message {
 		}
 		var m domain.Message
 		if err := json.Unmarshal([]byte(raw), &m); err == nil {
+			if m.Media != nil {
+				if m.Media.LocalPath != "" {
+					m.Media.LocalPath = c.ResolveMediaPath(m.Media.LocalPath)
+				}
+				if m.Media.ThumbLocalPath != "" {
+					m.Media.ThumbLocalPath = c.ResolveMediaPath(m.Media.ThumbLocalPath)
+				}
+			}
 			out = append(out, m)
 		}
 	}
@@ -656,9 +667,15 @@ func (c *AccountCache) LookupMedia(fileKey string) (string, bool) {
 	if err := c.db.QueryRow(`SELECT local_path FROM media_files WHERE file_key = ?`, fileKey).Scan(&localPath); err != nil || localPath == "" {
 		return "", false
 	}
-	if _, err := os.Stat(localPath); err != nil {
+	resolved := c.ResolveMediaPath(localPath)
+	if resolved == "" {
 		_, _ = c.db.Exec(`DELETE FROM media_files WHERE file_key = ?`, fileKey)
 		return "", false
+	}
+	if resolved != localPath {
+		_, _ = c.db.Exec(`UPDATE media_files SET local_path = ?, last_accessed_at = ? WHERE file_key = ?`,
+			resolved, time.Now().UnixNano(), fileKey)
+		return resolved, true
 	}
 	_, _ = c.db.Exec(`UPDATE media_files SET last_accessed_at = ? WHERE file_key = ?`, time.Now().UnixNano(), fileKey)
 	return localPath, true
@@ -942,4 +959,45 @@ func pathInsideDir(path, dir string) bool {
 func regularFileExists(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && !info.IsDir()
+}
+
+// ResolveMediaPath returns path if it exists on disk, or relocates it by basename inside
+// this account's current media directory (so moving account_data to another drive or
+// reinstalling the OS keeps cached avatars and media working). Returns "" if not found.
+func (c *AccountCache) ResolveMediaPath(path string) string {
+	if path == "" {
+		return ""
+	}
+	if regularFileExists(path) {
+		return path
+	}
+	if c == nil || c.mediaDir == "" {
+		return ""
+	}
+	base := portableBaseName(path)
+	if base == "" {
+		return ""
+	}
+	candidate := filepath.Join(c.mediaDir, base)
+	if regularFileExists(candidate) {
+		return candidate
+	}
+	return ""
+}
+
+func portableBaseName(path string) string {
+	p := strings.TrimSpace(path)
+	if p == "" {
+		return ""
+	}
+	// Handle both Unix '/' and Windows '\' separators so cross-drive/OS paths resolve cleanly.
+	p = strings.ReplaceAll(p, `\`, "/")
+	p = strings.TrimRight(p, "/")
+	if idx := strings.LastIndexByte(p, '/'); idx >= 0 {
+		p = p[idx+1:]
+	}
+	if p == "" || p == "." || p == ".." {
+		return ""
+	}
+	return p
 }
