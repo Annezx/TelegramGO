@@ -185,6 +185,7 @@ func NewAccountManager(opts ManagerOptions) (*AccountManager, error) {
 	m.State.ProxyUserInput.Set(cfg.GlobalProxy.Username)
 	m.State.ProxyPassInput.Set(cfg.GlobalProxy.Password)
 	m.State.DarkMode.Set(cfg.DarkMode)
+	m.State.CloseToTray.Set(cfg.CloseToTray)
 
 	for i := range cfg.Accounts {
 		cfg.Accounts[i].Connection = domain.ConnSleeping
@@ -242,7 +243,7 @@ func (m *AccountManager) ToggleMaximizeWindow() {
 	}
 }
 
-// CloseWindow closes the host desktop window.
+// CloseWindow closes the host desktop window directly.
 func (m *AccountManager) CloseWindow() {
 	m.mu.Lock()
 	wc := m.windowCtrl
@@ -250,6 +251,94 @@ func (m *AccountManager) CloseWindow() {
 	if wc != nil {
 		wc.Close()
 	}
+}
+
+// RequestCloseWindow handles clicking the top-right close button or pressing OS window close:
+// when CloseToTray is enabled it hides directly to the system tray; otherwise it opens the
+// confirmation dialog asking whether to quit or minimize to the tray.
+func (m *AccountManager) RequestCloseWindow() {
+	if m.State.CloseToTray.Peek() {
+		m.MinimizeToTray()
+		return
+	}
+	m.post(func() {
+		m.State.ShowCloseConfirm.Set(true)
+	})
+}
+
+// CancelCloseConfirm dismisses the close confirmation dialog without hiding or quitting.
+func (m *AccountManager) CancelCloseConfirm() {
+	m.post(func() {
+		m.State.ShowCloseConfirm.Set(false)
+	})
+}
+
+// MinimizeToTray hides the main window to the OS system tray while keeping the active account alive.
+func (m *AccountManager) MinimizeToTray() {
+	m.post(func() {
+		m.State.ShowCloseConfirm.Set(false)
+	})
+	m.mu.Lock()
+	wc := m.windowCtrl
+	m.mu.Unlock()
+	if twc, ok := wc.(TrayWindowController); ok {
+		twc.HideToTray()
+		return
+	}
+	if wc != nil {
+		wc.Minimize()
+	}
+}
+
+// ConfirmMinimizeToTray handles confirming "最小化到托盘" from the close confirmation dialog,
+// optionally persisting "默认最小化到托盘" when remember is true.
+func (m *AccountManager) ConfirmMinimizeToTray(remember bool) {
+	if remember {
+		m.SetCloseToTray(true)
+	}
+	m.MinimizeToTray()
+}
+
+// ConfirmQuitApp handles confirming full application exit from the close dialog or tray menu.
+func (m *AccountManager) ConfirmQuitApp() {
+	m.post(func() {
+		m.State.ShowCloseConfirm.Set(false)
+	})
+	m.mu.Lock()
+	wc := m.windowCtrl
+	m.mu.Unlock()
+	if twc, ok := wc.(TrayWindowController); ok {
+		twc.QuitApp()
+		return
+	}
+	if wc != nil {
+		wc.Close()
+	}
+}
+
+// RestoreFromTray shows and focuses the main window from the OS system tray.
+func (m *AccountManager) RestoreFromTray() {
+	m.mu.Lock()
+	wc := m.windowCtrl
+	m.mu.Unlock()
+	if twc, ok := wc.(TrayWindowController); ok {
+		twc.RestoreFromTray()
+	}
+}
+
+// PersistCloseToTray writes the CloseToTray preference into accounts.json without mutating signals.
+func (m *AccountManager) PersistCloseToTray(enabled bool) {
+	_ = m.registry.Update(func(c *storage.GlobalConfig) {
+		c.CloseToTray = enabled
+	})
+}
+
+// SetCloseToTray updates the reactive CloseToTray preference and persists it to disk.
+func (m *AccountManager) SetCloseToTray(enabled bool) {
+	m.PersistCloseToTray(enabled)
+	m.post(func() {
+		m.State.CloseToTray.Set(enabled)
+	})
 }
 
 // SetWindowMaximized updates the reactive maximized flag for the custom restore/maximize icon.
@@ -1858,6 +1947,8 @@ func (m *AccountManager) SaveSettings() {
 			Username: strings.TrimSpace(m.State.ProxyUserInput.Peek()),
 			Password: strings.TrimSpace(m.State.ProxyPassInput.Peek()),
 		}
+		c.DarkMode = m.State.DarkMode.Peek()
+		c.CloseToTray = m.State.CloseToTray.Peek()
 	})
 	m.post(func() {
 		if err != nil {

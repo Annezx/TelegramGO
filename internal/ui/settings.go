@@ -15,10 +15,13 @@ var queryTGURLScheme = func() bool {
 	return mygo.App.IsURLSchemeRegistered("tg")
 }
 
-// settingsDialog configures Telegram API credentials, proxy settings, tg:// URL scheme, cache, and logged-in accounts.
+// settingsDialog configures Telegram API credentials, proxy settings, tg:// URL scheme, cache, tray close behavior, and logged-in accounts.
 func settingsDialog(mgr *app.AccountManager) {
 	hasStatus := ui.NewMemo(func() bool {
 		return mgr.State.SettingsMessage.Get() != ""
+	})
+	ui.Watch(mgr.State.CloseToTray.Get, func(enabled, _ bool) {
+		mgr.PersistCloseToTray(enabled)
 	})
 
 	ui.Dialog(mgr.State.ShowSettings, func(panel ui.Element) {
@@ -145,6 +148,20 @@ func renderSettingsGeneralTab(mgr *app.AccountManager, hasStatus *ui.Memo[bool],
 			ui.PrimaryButton("保存配置").OnClick(func() {
 				mgr.SaveSettings()
 			})
+		})
+
+		ui.Divider()
+
+		// Window close behavior: default minimize to system tray toggle.
+		ui.Row().Style(s.Of(s.Width(s.Fill), s.Align(s.Center), s.Gap(8))).Children(func() {
+			ui.Column().Style(s.Of(s.Grow(1), s.Gap(2))).Children(func() {
+				ui.Text("点击关闭按钮默认最小化到托盘").Style(s.Of(s.FontSize(13), s.FontWeight(s.Semibold)))
+				ui.Text("开启后点击右上角关闭按钮直接隐藏到系统托盘，不再弹出确认框").Style(s.Of(
+					s.FontSize(11),
+					s.TextColor(s.Palette.TextMuted),
+				))
+			})
+			ui.Switch(mgr.State.CloseToTray, "").Label("关闭按钮默认最小化到托盘")
 		})
 
 		ui.Divider()

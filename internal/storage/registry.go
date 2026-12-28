@@ -17,6 +17,7 @@ type GlobalConfig struct {
 	Credentials     domain.APICredentials   `json:"credentials,omitempty"`
 	GlobalProxy     domain.ProxyConfig      `json:"global_proxy,omitempty"`
 	DarkMode        bool                    `json:"dark_mode"`
+	CloseToTray     bool                    `json:"close_to_tray"`
 }
 
 // Registry manages global configuration and per-account isolated data directories.

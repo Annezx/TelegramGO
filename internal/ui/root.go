@@ -90,9 +90,10 @@ func RootView(mgr *app.AccountManager) func() {
 				})
 			})
 
-		// Global modals: Add Account, Settings, Image/Video Lightbox, Invite Preview & Bot Alert.
+		// Global modals: Add Account, Settings, Close Confirmation, Image/Video Lightbox, Invite Preview & Bot Alert.
 		addAccountDialog(mgr)
 		settingsDialog(mgr)
+		closeConfirmDialog(mgr)
 		imageLightboxDialog(mgr)
 		invitePreviewDialog(mgr)
 		botAlertDialog(mgr)

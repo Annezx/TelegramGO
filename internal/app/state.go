@@ -21,6 +21,14 @@ type WindowController interface {
 	Close()
 }
 
+// TrayWindowController is an optional extension of WindowController for hiding the window
+// into the OS system tray, restoring it, and performing a full application quit.
+type TrayWindowController interface {
+	HideToTray()
+	RestoreFromTray()
+	QuitApp()
+}
+
 // SerialDispatcher serializes callbacks under a mutex to emulate MyGo's single-threaded
 // UI main loop in headless non-window unit tests.
 type SerialDispatcher struct {
@@ -111,7 +119,9 @@ type RootState struct {
 	LightboxDuration    *ui.Signal[float64]
 	ShowSettings        *ui.Signal[bool]
 	ShowAddAccount      *ui.Signal[bool]
+	ShowCloseConfirm    *ui.Signal[bool]
 	DarkMode            *ui.Signal[bool]
+	CloseToTray         *ui.Signal[bool]
 	SplitSize           *ui.Signal[float32]
 	WindowMaximized     *ui.Signal[bool]
 
@@ -212,7 +222,9 @@ func NewRootState() *RootState {
 		LightboxDuration:    ui.NewSignal(0.0),
 		ShowSettings:        ui.NewSignal(false),
 		ShowAddAccount:      ui.NewSignal(false),
+		ShowCloseConfirm:    ui.NewSignal(false),
 		DarkMode:            ui.NewSignal(false),
+		CloseToTray:         ui.NewSignal(false),
 		SplitSize:           ui.NewSignal(float32(310)),
 		WindowMaximized:     ui.NewSignal(false),
 

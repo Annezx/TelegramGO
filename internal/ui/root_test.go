@@ -166,6 +166,17 @@ func TestRootViewBottomAccountBarPopoverAndWindowControls(t *testing.T) {
 	if err := tester.Click("关闭窗口"); err != nil {
 		t.Fatalf("click close button: %v", err)
 	}
+	tester.Frame()
+	if !mgr.State.ShowCloseConfirm.Peek() {
+		t.Fatalf("expected close confirmation dialog after clicking '关闭窗口'")
+	}
+	if spyWin.closed != 0 {
+		t.Fatalf("expected window not to close before confirmation, got closed=%d", spyWin.closed)
+	}
+	if err := tester.Click("确认退出程序"); err != nil {
+		t.Fatalf("click confirm quit button: %v", err)
+	}
+	tester.Frame()
 	if spyWin.minimized != 1 || spyWin.maximized != 1 || spyWin.closed != 1 {
 		t.Fatalf("unexpected window control counts: %+v", spyWin)
 	}

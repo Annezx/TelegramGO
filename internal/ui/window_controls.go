@@ -99,7 +99,7 @@ func windowControls(mgr *app.AccountManager) {
 				Tooltip("关闭").
 				Style(styleWindowCloseBtn).
 				OnClick(func() {
-					mgr.CloseWindow()
+					mgr.RequestCloseWindow()
 				}).
 				Children(func() {
 					ui.Icon(svgWindowClose).Style(s.Size(12, 12))
