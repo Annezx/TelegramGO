@@ -56,9 +56,9 @@ func (c *Client) LoadDialogFilters(ctx context.Context) ([]domain.DialogFilter, 
 				ExcludeMuted:    f.ExcludeMuted,
 				ExcludeRead:     f.ExcludeRead,
 				ExcludeArchived: f.ExcludeArchived,
-				PinnedPeers:     inputPeersToKeys(f.PinnedPeers),
-				IncludePeers:    inputPeersToKeys(f.IncludePeers),
-				ExcludePeers:    inputPeersToKeys(f.ExcludePeers),
+				PinnedPeers:     c.inputPeersToKeys(f.PinnedPeers),
+				IncludePeers:    c.inputPeersToKeys(f.IncludePeers),
+				ExcludePeers:    c.inputPeersToKeys(f.ExcludePeers),
 			})
 		case *tg.DialogFilterChatlist:
 			title := strings.TrimSpace(f.Title.Text)
@@ -70,8 +70,8 @@ func (c *Client) LoadDialogFilters(ctx context.Context) ([]domain.DialogFilter, 
 				ID:           f.ID,
 				Title:        title,
 				Emoticon:     f.Emoticon,
-				PinnedPeers:  inputPeersToKeys(f.PinnedPeers),
-				IncludePeers: inputPeersToKeys(f.IncludePeers),
+				PinnedPeers:  c.inputPeersToKeys(f.PinnedPeers),
+				IncludePeers: c.inputPeersToKeys(f.IncludePeers),
 			})
 		}
 	}
@@ -218,7 +218,7 @@ func (c *Client) DeleteOrLeaveDialog(ctx context.Context, peer domain.PeerKey, r
 	return err
 }
 
-func inputPeersToKeys(peers []tg.InputPeerClass) []domain.PeerKey {
+func (c *Client) inputPeersToKeys(peers []tg.InputPeerClass) []domain.PeerKey {
 	if len(peers) == 0 {
 		return nil
 	}
@@ -226,11 +226,19 @@ func inputPeersToKeys(peers []tg.InputPeerClass) []domain.PeerKey {
 	for _, p := range peers {
 		switch v := p.(type) {
 		case *tg.InputPeerUser:
-			out = append(out, domain.PeerKey{Type: domain.PeerUser, ID: v.UserID})
+			key := domain.PeerKey{Type: domain.PeerUser, ID: v.UserID}
+			if v.AccessHash != 0 {
+				c.rememberPeerFull(key, v.AccessHash, "", "")
+			}
+			out = append(out, key)
 		case *tg.InputPeerChat:
 			out = append(out, domain.PeerKey{Type: domain.PeerChat, ID: v.ChatID})
 		case *tg.InputPeerChannel:
-			out = append(out, domain.PeerKey{Type: domain.PeerChannel, ID: v.ChannelID})
+			key := domain.PeerKey{Type: domain.PeerChannel, ID: v.ChannelID}
+			if v.AccessHash != 0 {
+				c.rememberPeerFull(key, v.AccessHash, "", "")
+			}
+			out = append(out, key)
 		}
 	}
 	return out

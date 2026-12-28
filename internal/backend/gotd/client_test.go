@@ -208,3 +208,89 @@ func TestHandleUpdatesProcessesShortMessageAndShortChatMessage(t *testing.T) {
 		t.Fatalf("unexpected short chat message: %+v", ev2.Message)
 	}
 }
+
+func TestMinEntitiesDoNotPoisonAccessHashAndNonMinPersistToSQLite(t *testing.T) {
+	cacheDir := t.TempDir()
+	cache, err := storage.OpenAccountCache(cacheDir)
+	if err != nil {
+		t.Fatalf("OpenAccountCache: %v", err)
+	}
+	defer func() { _ = cache.Close() }()
+
+	c, err := NewClient(backend.Config{
+		Account: domain.AccountProfile{ID: "acc_min_guard"},
+		Credentials: domain.APICredentials{
+			APIID:   12345,
+			APIHash: "0123456789abcdef0123456789abcdef",
+		},
+		Cache:        cache,
+		SessionStore: storage.NewEncryptedSessionFile(t.TempDir(), t.TempDir()),
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	chPeer := domain.PeerKey{Type: domain.PeerChannel, ID: 420001}
+	userPeer := domain.PeerKey{Type: domain.PeerUser, ID: 520002}
+
+	// 1. Learn real (non-Min) channel & user hashes -> must populate memory AND persist to SQLite.
+	c.rememberEntities(tg.Entities{
+		Channels: map[int64]*tg.Channel{
+			chPeer.ID: {ID: chPeer.ID, AccessHash: 999888777, Title: "Official News", Username: "official_news"},
+		},
+		Users: map[int64]*tg.User{
+			userPeer.ID: {ID: userPeer.ID, AccessHash: 111222333, FirstName: "Alice", Username: "alice_dev"},
+		},
+	})
+	if got := c.resolveAccessHash(chPeer); got != 999888777 {
+		t.Fatalf("channel hash = %d, want 999888777", got)
+	}
+	if got := cache.PeerAccessHash(chPeer); got != 999888777 {
+		t.Fatalf("SQLite channel hash = %d, want 999888777", got)
+	}
+	if got := cache.PeerUsername(chPeer); got != "official_news" {
+		t.Fatalf("SQLite channel username = %q, want official_news", got)
+	}
+
+	// 2. Subsequent Min entities (e.g. from updates/forwards) MUST NOT overwrite real hashes!
+	c.rememberEntities(tg.Entities{
+		Channels: map[int64]*tg.Channel{
+			chPeer.ID: {ID: chPeer.ID, Min: true, AccessHash: 444444444, Title: "Official News"},
+		},
+		Users: map[int64]*tg.User{
+			userPeer.ID: {ID: userPeer.ID, Min: true, AccessHash: 333333333, FirstName: "Alice"},
+		},
+	})
+	if got := c.resolveAccessHash(chPeer); got != 999888777 {
+		t.Fatalf("Min channel poisoned AccessHash: got %d, want 999888777", got)
+	}
+	if got := c.resolveAccessHash(userPeer); got != 111222333 {
+		t.Fatalf("Min user poisoned AccessHash: got %d, want 111222333", got)
+	}
+	if got := cache.PeerAccessHash(chPeer); got != 999888777 {
+		t.Fatalf("Min channel poisoned SQLite AccessHash: got %d, want 999888777", got)
+	}
+
+	// 3. dialogFromChatClass with Min=true preserves the known real hash instead of returning the Min hash.
+	dlg := c.dialogFromChatClass(&tg.Channel{ID: chPeer.ID, Min: true, AccessHash: 444444444, Title: "Official News"})
+	if dlg == nil || dlg.AccessHash != 999888777 {
+		t.Fatalf("dialogFromChatClass leaked Min hash: %+v", dlg)
+	}
+
+	// 4. A brand-new Client instance after restart resolves the persisted channel hash straight from SQLite.
+	c2, err := NewClient(backend.Config{
+		Account: domain.AccountProfile{ID: "acc_min_guard"},
+		Credentials: domain.APICredentials{
+			APIID:   12345,
+			APIHash: "0123456789abcdef0123456789abcdef",
+		},
+		Cache:        cache,
+		SessionStore: storage.NewEncryptedSessionFile(t.TempDir(), t.TempDir()),
+	})
+	if err != nil {
+		t.Fatalf("NewClient c2: %v", err)
+	}
+	if got := c2.resolveAccessHash(chPeer); got != 999888777 {
+		t.Fatalf("restarted client failed to recover channel AccessHash from SQLite: got %d", got)
+	}
+}

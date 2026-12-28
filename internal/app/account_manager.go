@@ -62,41 +62,43 @@ type AccountManager struct {
 
 	State *RootState
 
-	runtimes          map[domain.AccountID]*AccountRuntime
-	activeID          domain.AccountID
-	pendingAuth       *pendingAuthSession
-	windowCtrl        WindowController
-	bitmaps           *storage.BitmapCache
-	avatarInFlight    map[string]bool
-	mediaInFlight     map[string]bool
-	mediaFailed       map[string]bool
-	mediaRuntime      map[string]mediaRuntimeStatus
-	mediaPrefetchSem  chan struct{}
-	pendingTGLink     string
-	nextLocalID       atomic.Int64
-	scrollReqSeq      atomic.Uint64
-	historyMu         sync.Mutex
-	activePeer        domain.PeerKey
-	hasNewer          bool
-	loadingOlderPeer  domain.PeerKey
-	loadingNewerPeer  domain.PeerKey
-	unreadVisitPeer   domain.PeerKey
-	unreadVisitAnchor int64
-	unreadVisitCount  int
-	unreadPositioned  bool
-	lastReadSentPeer  domain.PeerKey
-	lastReadSentID    int64
-	voiceMu           sync.Mutex
-	voicePlay         *voicePlaybackSession
-	voiceRec          *voiceRecordSession
-	streamMu          sync.Mutex
-	streamSrv         *videoStreamServer
-	activeStreamToken string
-	clearingCache     atomic.Bool
-	rootCtx           context.Context
-	rootCancel        context.CancelFunc
-	closed            bool
-	wg                sync.WaitGroup
+	runtimes           map[domain.AccountID]*AccountRuntime
+	activeID           domain.AccountID
+	pendingAuth        *pendingAuthSession
+	windowCtrl         WindowController
+	bitmaps            *storage.BitmapCache
+	avatarInFlight     map[string]bool
+	mediaInFlight      map[string]bool
+	mediaFailed        map[string]bool
+	mediaRuntime       map[string]mediaRuntimeStatus
+	mediaPrefetchSem   chan struct{}
+	pendingTGLink      string
+	nextLocalID        atomic.Int64
+	scrollReqSeq       atomic.Uint64
+	historyMu          sync.Mutex
+	activePeer         domain.PeerKey
+	hasNewer           bool
+	loadingOlderPeer   domain.PeerKey
+	loadingNewerPeer   domain.PeerKey
+	unreadVisitPeer    domain.PeerKey
+	unreadVisitAnchor  int64
+	unreadVisitCount   int
+	unreadPositioned   bool
+	lastReadSentPeer   domain.PeerKey
+	lastReadSentID     int64
+	voiceMu            sync.Mutex
+	voicePlay          *voicePlaybackSession
+	voiceRec           *voiceRecordSession
+	streamMu           sync.Mutex
+	streamSrv          *videoStreamServer
+	activeStreamToken  string
+	refRefreshMu       sync.Mutex
+	refRefreshInFlight map[string]*fileRefRefreshCall
+	clearingCache      atomic.Bool
+	rootCtx            context.Context
+	rootCancel         context.CancelFunc
+	closed             bool
+	wg                 sync.WaitGroup
 }
 
 type pendingAuthSession struct {
@@ -157,6 +159,7 @@ func NewAccountManager(opts ManagerOptions) (*AccountManager, error) {
 		mediaFailed:        make(map[string]bool),
 		mediaRuntime:       make(map[string]mediaRuntimeStatus),
 		mediaPrefetchSem:   make(chan struct{}, 4),
+		refRefreshInFlight: make(map[string]*fileRefRefreshCall),
 		rootCtx:            ctx,
 		rootCancel:         cancel,
 	}

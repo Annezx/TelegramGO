@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -506,6 +507,111 @@ func (c *AccountCache) PeerAccessHash(peer domain.PeerKey) int64 {
 	var hash int64
 	_ = c.db.QueryRow(`SELECT access_hash FROM peers WHERE peer_key = ?`, peer.String()).Scan(&hash)
 	return hash
+}
+
+// PeerUsername returns a cached public @username for a peer (empty if unknown).
+func (c *AccountCache) PeerUsername(peer domain.PeerKey) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.db == nil || peer.IsZero() {
+		return ""
+	}
+	var username string
+	_ = c.db.QueryRow(`SELECT username FROM peers WHERE peer_key = ?`, peer.String()).Scan(&username)
+	return strings.TrimSpace(username)
+}
+
+// SavePeerAccessHash persists a verified (non-Min) peer AccessHash/title/username into SQLite
+// so channels and users learned outside the top dialogs survive restarts without losing AccessHash.
+func (c *AccountCache) SavePeerAccessHash(peer domain.PeerKey, accessHash int64, title string, username string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.db == nil || peer.IsZero() || (accessHash == 0 && title == "" && username == "") {
+		return nil
+	}
+	_, err := c.db.Exec(
+		`INSERT INTO peers(peer_key, peer_type, peer_id, access_hash, title, username, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(peer_key) DO UPDATE SET
+		   access_hash = CASE WHEN excluded.access_hash != 0 THEN excluded.access_hash ELSE peers.access_hash END,
+		   title = CASE WHEN excluded.title != '' THEN excluded.title ELSE peers.title END,
+		   username = CASE WHEN excluded.username != '' THEN excluded.username ELSE peers.username END,
+		   updated_at = excluded.updated_at`,
+		peer.String(), string(peer.Type), peer.ID, accessHash, title, strings.TrimPrefix(strings.TrimSpace(username), "@"), time.Now().Unix(),
+	)
+	return err
+}
+
+// MediaSourceRef identifies a cached message that contains a specific Telegram FileID,
+// mirroring Telegram's official FileId -> FileSource multi-source FileReference recovery table.
+type MediaSourceRef struct {
+	Peer  domain.PeerKey
+	MsgID int64
+	Media domain.MediaAttachment
+}
+
+// FindMediaSourcesByFileID searches cached messages across all chats for messages containing fileID,
+// ordered newest-first so fresher FileReferences and alternate message sources are tried first.
+func (c *AccountCache) FindMediaSourcesByFileID(fileID int64, limit int) []MediaSourceRef {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.db == nil || fileID == 0 {
+		return nil
+	}
+	if limit <= 0 {
+		limit = 8
+	}
+	scanLimit := limit * 4
+	if scanLimit < 32 {
+		scanLimit = 32
+	}
+	pattern := `%"file_id":` + strconv.FormatInt(fileID, 10) + `%`
+	rows, err := c.db.Query(
+		`SELECT payload_json FROM messages WHERE msg_id > 0 AND payload_json LIKE ? ORDER BY date_ns DESC, msg_id DESC LIMIT ?`,
+		pattern, scanLimit,
+	)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	type sourceKey struct {
+		peer  domain.PeerKey
+		msgID int64
+	}
+	seen := make(map[sourceKey]bool, limit)
+	out := make([]MediaSourceRef, 0, limit)
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			continue
+		}
+		var m domain.Message
+		if err := json.Unmarshal([]byte(raw), &m); err != nil {
+			continue
+		}
+		if m.ID <= 0 || m.Peer.IsZero() || m.Media == nil || m.Media.FileID != fileID {
+			continue
+		}
+		sk := sourceKey{peer: m.Peer, msgID: m.ID}
+		if seen[sk] {
+			continue
+		}
+		seen[sk] = true
+		mc := *m.Media
+		if len(m.Media.FileReference) > 0 {
+			mc.FileReference = append([]byte(nil), m.Media.FileReference...)
+		}
+		out = append(out, MediaSourceRef{
+			Peer:  m.Peer,
+			MsgID: m.ID,
+			Media: mc,
+		})
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
 }
 
 // SaveUpdateState persists an MTProto update checkpoint (key = "global" or "channel:<id>").

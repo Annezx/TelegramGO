@@ -146,3 +146,70 @@ func TestRegistryAndEncryptedSessionIsolation(t *testing.T) {
 		t.Fatalf("expected account dir to be removed, stat err = %v", err)
 	}
 }
+
+func TestPeerAccessHashPersistenceAndFindMediaSourcesByFileID(t *testing.T) {
+	dir := t.TempDir()
+	cache, err := OpenAccountCache(dir)
+	if err != nil {
+		t.Fatalf("OpenAccountCache: %v", err)
+	}
+	defer func() { _ = cache.Close() }()
+
+	ch := domain.PeerKey{Type: domain.PeerChannel, ID: 99001}
+	if err := cache.SavePeerAccessHash(ch, 555666777, "Tech Channel", "@tech_news"); err != nil {
+		t.Fatalf("SavePeerAccessHash: %v", err)
+	}
+	if got := cache.PeerAccessHash(ch); got != 555666777 {
+		t.Fatalf("PeerAccessHash = %d, want 555666777", got)
+	}
+	if got := cache.PeerUsername(ch); got != "tech_news" {
+		t.Fatalf("PeerUsername = %q, want tech_news", got)
+	}
+
+	// Zero access_hash must NEVER clobber a valid stored AccessHash.
+	if err := cache.SavePeerAccessHash(ch, 0, "Tech Channel Renamed", ""); err != nil {
+		t.Fatalf("SavePeerAccessHash zero hash: %v", err)
+	}
+	if got := cache.PeerAccessHash(ch); got != 555666777 {
+		t.Fatalf("zero hash clobbered valid AccessHash: got %d", got)
+	}
+	if got := cache.PeerUsername(ch); got != "tech_news" {
+		t.Fatalf("empty username clobbered valid username: got %q", got)
+	}
+
+	// Multi-source FileID lookup across chats (ordered newest-first, exact FileID match only).
+	peerA := domain.PeerKey{Type: domain.PeerChannel, ID: 1001}
+	peerB := domain.PeerKey{Type: domain.PeerUser, ID: 2002}
+	now := time.Now()
+	if err := cache.SaveMessages(peerA, []domain.Message{
+		{
+			ID: 10, Peer: peerA, Date: now.Add(-2 * time.Hour),
+			Media: &domain.MediaAttachment{Kind: domain.MediaPhoto, FileID: 12345, FileReference: []byte("old_ref")},
+		},
+		{
+			ID: 11, Peer: peerA, Date: now.Add(-1 * time.Hour),
+			Media: &domain.MediaAttachment{Kind: domain.MediaPhoto, FileID: 123456, FileReference: []byte("prefix_collision")},
+		},
+	}); err != nil {
+		t.Fatalf("SaveMessages peerA: %v", err)
+	}
+	if err := cache.SaveMessages(peerB, []domain.Message{
+		{
+			ID: 25, Peer: peerB, Date: now.Add(-5 * time.Minute),
+			Media: &domain.MediaAttachment{Kind: domain.MediaPhoto, FileID: 12345, FileReference: []byte("fresh_ref")},
+		},
+	}); err != nil {
+		t.Fatalf("SaveMessages peerB: %v", err)
+	}
+
+	sources := cache.FindMediaSourcesByFileID(12345, 8)
+	if len(sources) != 2 {
+		t.Fatalf("expected 2 exact matches for FileID=12345, got %d: %+v", len(sources), sources)
+	}
+	if sources[0].Peer != peerB || sources[0].MsgID != 25 || string(sources[0].Media.FileReference) != "fresh_ref" {
+		t.Fatalf("expected newest source (peerB#25) first, got %+v", sources[0])
+	}
+	if sources[1].Peer != peerA || sources[1].MsgID != 10 {
+		t.Fatalf("expected older source (peerA#10) second, got %+v", sources[1])
+	}
+}

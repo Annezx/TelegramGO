@@ -2,15 +2,91 @@ package app
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/Annezx/TelegramGO/internal/backend"
 	"github.com/Annezx/TelegramGO/internal/domain"
+	"github.com/Annezx/TelegramGO/internal/storage"
 )
 
-const maxFileReferenceRefreshRetries = 2
+const (
+	maxFileReferenceRefreshRetries = 3
+	maxAutoFloodWait               = 8 * time.Second
+	maxAlternateFileSourcesToProbe = 3
+)
+
+// floodWaitSleep is a test-overridable hook for sleeping on Telegram FLOOD_WAIT_X responses.
+var floodWaitSleep = sleepWithContext
+
+// fileRefRefreshCall deduplicates concurrent FileReference refresh RPCs for the same message.
+type fileRefRefreshCall struct {
+	done      chan struct{}
+	refreshed domain.MediaAttachment
+	ok        bool
+	err       error
+}
+
+// fileRefRefreshError preserves the underlying refresh RPC failure (such as FLOOD_WAIT,
+// timeout, or CHANNEL_INVALID) so the UI reports the real cause instead of blaming deletion.
+type fileRefRefreshError struct {
+	downloadErr error
+	refreshErr  error
+}
+
+func (e *fileRefRefreshError) Error() string {
+	if e.refreshErr != nil {
+		return "refresh file reference: " + e.refreshErr.Error()
+	}
+	if e.downloadErr != nil {
+		return e.downloadErr.Error()
+	}
+	return "FILE_REFERENCE_EXPIRED"
+}
+
+func (e *fileRefRefreshError) Unwrap() error {
+	if e.refreshErr != nil {
+		return e.refreshErr
+	}
+	return e.downloadErr
+}
+
+type mediaLocatorSig struct {
+	fileID     int64
+	accessHash int64
+	dcID       int
+	thumbSize  string
+	isDoc      bool
+	ref        string
+}
+
+func locatorSig(m domain.MediaAttachment) mediaLocatorSig {
+	return mediaLocatorSig{
+		fileID:     m.FileID,
+		accessHash: m.AccessHash,
+		dcID:       m.DCID,
+		thumbSize:  m.ThumbSize,
+		isDoc:      m.IsDocument,
+		ref:        string(m.FileReference),
+	}
+}
+
+func isUsableRefreshedLocator(failed, cand domain.MediaAttachment, tried map[mediaLocatorSig]bool) bool {
+	if len(cand.FileReference) == 0 && len(failed.FileReference) > 0 && cand.FileID == failed.FileID {
+		return false
+	}
+	sig := locatorSig(cand)
+	if sig == locatorSig(failed) {
+		return false
+	}
+	if tried != nil && tried[sig] {
+		return false
+	}
+	return true
+}
 
 // isFileReferenceExpiredError reports whether err is a Telegram MTProto 400 FILE_REFERENCE_*
 // error (such as FILE_REFERENCE_EXPIRED, FILE_REFERENCE_EMPTY, FILE_REFERENCE_INVALID, or
@@ -22,9 +98,72 @@ func isFileReferenceExpiredError(err error) bool {
 	return strings.Contains(strings.ToUpper(err.Error()), "FILE_REFERENCE_")
 }
 
+// parseFloodWaitDuration extracts the wait duration from Telegram RPC rate-limit errors
+// such as "FLOOD_WAIT_3" or "FLOOD_PREMIUM_WAIT_5".
+func parseFloodWaitDuration(err error) (time.Duration, bool) {
+	if err == nil {
+		return 0, false
+	}
+	upper := strings.ToUpper(err.Error())
+	for _, prefix := range []string{"FLOOD_PREMIUM_WAIT_", "FLOOD_WAIT_"} {
+		idx := strings.Index(upper, prefix)
+		if idx < 0 {
+			continue
+		}
+		rest := upper[idx+len(prefix):]
+		n := 0
+		digits := 0
+		for i := 0; i < len(rest); i++ {
+			if rest[i] < '0' || rest[i] > '9' {
+				break
+			}
+			n = n*10 + int(rest[i]-'0')
+			digits++
+			if digits > 6 {
+				break
+			}
+		}
+		if digits > 0 && n > 0 {
+			return time.Duration(n) * time.Second, true
+		}
+	}
+	return 0, false
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func formatMediaDownloadError(err error) string {
 	if err == nil {
 		return ""
+	}
+	var refErr *fileRefRefreshError
+	if errors.As(err, &refErr) && refErr.refreshErr != nil {
+		if wait, ok := parseFloodWaitDuration(refErr.refreshErr); ok {
+			secs := int(wait.Seconds())
+			if secs < 1 {
+				secs = 1
+			}
+			return fmt.Sprintf("刷新文件引用触发限流，请约 %d 秒后点击重试", secs)
+		}
+		if errors.Is(refErr.refreshErr, context.DeadlineExceeded) {
+			return "刷新文件引用超时，请检查网络后点击重试"
+		}
+		if errors.Is(refErr.refreshErr, context.Canceled) {
+			return "刷新文件引用已取消，请点击重试"
+		}
+		return "刷新文件引用失败（" + refErr.refreshErr.Error() + "），请点击重试"
 	}
 	if isFileReferenceExpiredError(err) {
 		return "文件引用已过期且无法刷新（原消息可能已被删除或无权访问）"
@@ -46,6 +185,7 @@ func mergeRefreshedMediaLocator(base, fresh domain.MediaAttachment) domain.Media
 	out.FileReference = cloneBytes(fresh.FileReference)
 	if fresh.FileID != 0 {
 		out.FileID = fresh.FileID
+		out.IsDocument = fresh.IsDocument
 	}
 	if fresh.AccessHash != 0 {
 		out.AccessHash = fresh.AccessHash
@@ -116,9 +256,36 @@ func (m *AccountManager) updateMessageMediaReference(id domain.AccountID, peer d
 	}
 }
 
-// refreshMessageMediaReference obtains a fresh FileReference for msg, checking SQLite cache first
-// (in case concurrent history sync or thumbnail refresh already updated it) and falling back to
-// Telegram GetMessage / LoadHistoryWithOffset before persisting the refreshed locator.
+func callGetMessageWithFloodRetry(ctx context.Context, b backend.Backend, peer domain.PeerKey, msgID int64) (*domain.Message, error) {
+	msg, err := b.GetMessage(ctx, peer, msgID)
+	if err != nil {
+		if wait, ok := parseFloodWaitDuration(err); ok && wait <= maxAutoFloodWait {
+			if serr := floodWaitSleep(ctx, wait+150*time.Millisecond); serr == nil {
+				msg, err = b.GetMessage(ctx, peer, msgID)
+			}
+		}
+	}
+	return msg, err
+}
+
+func callLoadHistoryOffsetWithFloodRetry(ctx context.Context, b backend.Backend, peer domain.PeerKey, offsetID int64, addOffset int, limit int) ([]domain.Message, error) {
+	hist, err := b.LoadHistoryWithOffset(ctx, peer, offsetID, addOffset, limit)
+	if err != nil {
+		if wait, ok := parseFloodWaitDuration(err); ok && wait <= maxAutoFloodWait {
+			if serr := floodWaitSleep(ctx, wait+150*time.Millisecond); serr == nil {
+				hist, err = b.LoadHistoryWithOffset(ctx, peer, offsetID, addOffset, limit)
+			}
+		}
+	}
+	return hist, err
+}
+
+// refreshMessageMediaReference obtains a fresh FileReference for msg using:
+//  0. SQLite cache fast paths on attempt 0 (same message + newest alternate message sharing FileID)
+//  1. Per-message singleflight deduplication so concurrent media/thumb workers don't stampede RPCs
+//  2. GetMessage with automatic FLOOD_WAIT backoff
+//  3. LoadHistoryWithOffset(msg.ID+1, 0, 5) fallback whenever GetMessage fails, returns nil, or returns an unchanged ref
+//  4. Multi-source FileID refresh via alternate cached messages (per Telegram's official File References spec)
 func (m *AccountManager) refreshMessageMediaReference(
 	ctx context.Context,
 	id domain.AccountID,
@@ -126,58 +293,201 @@ func (m *AccountManager) refreshMessageMediaReference(
 	b backend.Backend,
 	msg domain.Message,
 	failedMedia domain.MediaAttachment,
-) (domain.MediaAttachment, bool) {
+	tried map[mediaLocatorSig]bool,
+	allowCacheFastPath bool,
+) (domain.MediaAttachment, bool, error) {
 	if msg.ID <= 0 || peer.IsZero() || b == nil {
-		return failedMedia, false
+		return failedMedia, false, nil
 	}
 
-	// Fast path: check if cache already received a newer FileReference while this download was running.
+	// Stage 0: Collect alternate FileID sources from SQLite and (on attempt 0) try any fresher cached locator first.
+	var altSources []storage.MediaSourceRef
 	m.mu.Lock()
-	if rt, ok := m.runtimes[id]; ok {
-		cached := latestCachedMediaLocatorLocked(rt, peer, msg.ID, failedMedia)
-		if len(cached.FileReference) > 0 && !bytesEqual(cached.FileReference, failedMedia.FileReference) {
-			m.mu.Unlock()
-			return cached, true
+	if rt, ok := m.runtimes[id]; ok && rt.Cache != nil {
+		if allowCacheFastPath {
+			cached := latestCachedMediaLocatorLocked(rt, peer, msg.ID, failedMedia)
+			if isUsableRefreshedLocator(failedMedia, cached, tried) {
+				m.mu.Unlock()
+				return cached, true, nil
+			}
 		}
-	}
-	m.mu.Unlock()
-
-	refreshCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-
-	var freshMedia *domain.MediaAttachment
-	if freshMsg, err := b.GetMessage(refreshCtx, peer, msg.ID); err == nil && freshMsg != nil && freshMsg.Media != nil {
-		freshMedia = freshMsg.Media
-	}
-	if freshMedia == nil {
-		// Fallback to LoadHistoryWithOffset around msg.ID if GetMessage returned empty.
-		if hist, err := b.LoadHistoryWithOffset(refreshCtx, peer, msg.ID, -1, 3); err == nil {
-			for _, hm := range hist {
-				if hm.ID == msg.ID && hm.Media != nil {
-					cp := *hm.Media
-					freshMedia = &cp
-					break
+		if failedMedia.FileID != 0 {
+			altSources = rt.Cache.FindMediaSourcesByFileID(failedMedia.FileID, 8)
+			if allowCacheFastPath {
+				for _, src := range altSources {
+					if src.Peer == peer && src.MsgID == msg.ID {
+						continue
+					}
+					cand := mergeRefreshedMediaLocator(failedMedia, src.Media)
+					if isUsableRefreshedLocator(failedMedia, cand, tried) {
+						m.mu.Unlock()
+						m.updateMessageMediaReference(id, peer, msg.ID, cand)
+						return cand, true, nil
+					}
 				}
 			}
 		}
 	}
-	if freshMedia == nil {
-		return failedMedia, false
+	m.mu.Unlock()
+
+	// Stage 1: Per-(account, peer, msgID) singleflight so concurrent photo/thumb/stream workers share one refresh.
+	sfKey := string(id) + ":" + peer.String() + ":" + int64ToStr(msg.ID)
+	var call *fileRefRefreshCall
+	for {
+		m.refRefreshMu.Lock()
+		if m.refRefreshInFlight == nil {
+			m.refRefreshInFlight = make(map[string]*fileRefRefreshCall)
+		}
+		existing, busy := m.refRefreshInFlight[sfKey]
+		if !busy {
+			call = &fileRefRefreshCall{done: make(chan struct{})}
+			m.refRefreshInFlight[sfKey] = call
+			m.refRefreshMu.Unlock()
+			break
+		}
+		m.refRefreshMu.Unlock()
+
+		select {
+		case <-existing.done:
+			if existing.ok {
+				cand := mergeRefreshedMediaLocator(failedMedia, existing.refreshed)
+				if isUsableRefreshedLocator(failedMedia, cand, tried) {
+					return cand, true, nil
+				}
+				// Shared call returned a locator we already tried; loop to acquire a fresh refresh round.
+				continue
+			}
+			return failedMedia, false, existing.err
+		case <-ctx.Done():
+			return failedMedia, false, ctx.Err()
+		}
 	}
 
-	refreshed := mergeRefreshedMediaLocator(failedMedia, *freshMedia)
-	// Avoid pointless retry loops when the server returned the exact same expired locator.
-	if bytesEqual(refreshed.FileReference, failedMedia.FileReference) &&
-		refreshed.AccessHash == failedMedia.AccessHash &&
-		refreshed.DCID == failedMedia.DCID {
-		return failedMedia, false
+	refreshed, ok, refErr := m.executeMessageMediaRefresh(ctx, id, peer, b, msg, failedMedia, tried, altSources)
+
+	call.refreshed = refreshed
+	call.ok = ok
+	call.err = refErr
+	close(call.done)
+
+	m.refRefreshMu.Lock()
+	if m.refRefreshInFlight[sfKey] == call {
+		delete(m.refRefreshInFlight, sfKey)
 	}
-	m.updateMessageMediaReference(id, peer, msg.ID, refreshed)
-	return refreshed, true
+	m.refRefreshMu.Unlock()
+
+	return refreshed, ok, refErr
+}
+
+func (m *AccountManager) executeMessageMediaRefresh(
+	ctx context.Context,
+	id domain.AccountID,
+	peer domain.PeerKey,
+	b backend.Backend,
+	msg domain.Message,
+	failedMedia domain.MediaAttachment,
+	tried map[mediaLocatorSig]bool,
+	altSources []storage.MediaSourceRef,
+) (domain.MediaAttachment, bool, error) {
+	refreshCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+
+	var (
+		lastErr          error
+		serverSawMessage bool
+	)
+
+	// Stage 2: Direct GetMessage lookup (channels.getMessages / messages.getMessages).
+	freshMsg, err := callGetMessageWithFloodRetry(refreshCtx, b, peer, msg.ID)
+	if err != nil {
+		lastErr = err
+	} else if freshMsg != nil && freshMsg.Media != nil {
+		serverSawMessage = true
+		cand := mergeRefreshedMediaLocator(failedMedia, *freshMsg.Media)
+		if isUsableRefreshedLocator(failedMedia, cand, tried) {
+			m.updateMessageMediaReference(id, peer, msg.ID, cand)
+			return cand, true, nil
+		}
+	}
+
+	// Stage 3: Reliable history window fallback around msg.ID (id < msg.ID + 1 => id <= msg.ID).
+	// Always executed when GetMessage errored, returned nil, OR returned an unchanged/already-tried locator.
+	hist, herr := callLoadHistoryOffsetWithFloodRetry(refreshCtx, b, peer, msg.ID+1, 0, 5)
+	foundInHist := false
+	if herr != nil {
+		if lastErr == nil {
+			lastErr = herr
+		}
+	} else {
+		for _, hm := range hist {
+			if hm.ID != msg.ID || hm.Media == nil {
+				continue
+			}
+			foundInHist = true
+			serverSawMessage = true
+			cand := mergeRefreshedMediaLocator(failedMedia, *hm.Media)
+			if isUsableRefreshedLocator(failedMedia, cand, tried) {
+				m.updateMessageMediaReference(id, peer, msg.ID, cand)
+				return cand, true, nil
+			}
+			break
+		}
+	}
+	if !foundInHist && herr == nil && refreshCtx.Err() == nil {
+		// Secondary history fallback for backends or edge windows that only match negative addOffset.
+		if hist2, herr2 := callLoadHistoryOffsetWithFloodRetry(refreshCtx, b, peer, msg.ID, -1, 5); herr2 == nil {
+			for _, hm := range hist2 {
+				if hm.ID != msg.ID || hm.Media == nil {
+					continue
+				}
+				serverSawMessage = true
+				cand := mergeRefreshedMediaLocator(failedMedia, *hm.Media)
+				if isUsableRefreshedLocator(failedMedia, cand, tried) {
+					m.updateMessageMediaReference(id, peer, msg.ID, cand)
+					return cand, true, nil
+				}
+				break
+			}
+		}
+	}
+
+	// Stage 4: Multi-source FileID recovery (Telegram FileId -> []FileSource spec).
+	// If another message in the same or another chat references the exact same FileID (forwarded/reposted/bot media),
+	// refresh that source message to obtain a fresh FileReference for this file.
+	if failedMedia.FileID != 0 && len(altSources) > 0 && refreshCtx.Err() == nil {
+		probed := 0
+		for _, src := range altSources {
+			if src.Peer == peer && src.MsgID == msg.ID {
+				continue
+			}
+			if probed >= maxAlternateFileSourcesToProbe || refreshCtx.Err() != nil {
+				break
+			}
+			probed++
+			altMsg, aerr := callGetMessageWithFloodRetry(refreshCtx, b, src.Peer, src.MsgID)
+			if aerr != nil || altMsg == nil || altMsg.Media == nil {
+				continue
+			}
+			if altMsg.Media.FileID != 0 && altMsg.Media.FileID != failedMedia.FileID {
+				continue
+			}
+			cand := mergeRefreshedMediaLocator(failedMedia, *altMsg.Media)
+			if isUsableRefreshedLocator(failedMedia, cand, tried) {
+				m.updateMessageMediaReference(id, src.Peer, src.MsgID, *altMsg.Media)
+				m.updateMessageMediaReference(id, peer, msg.ID, cand)
+				return cand, true, nil
+			}
+		}
+	}
+
+	if !serverSawMessage && lastErr != nil {
+		return failedMedia, false, lastErr
+	}
+	return failedMedia, false, nil
 }
 
 // downloadMediaWithFileRefRefresh downloads media and transparently refreshes expired Telegram
-// FileReferences (400 FILE_REFERENCE_EXPIRED) by refetching the parent message and retrying.
+// FileReferences (400 FILE_REFERENCE_EXPIRED) by refetching the parent message (or alternate FileID sources) and retrying.
 func (m *AccountManager) downloadMediaWithFileRefRefresh(
 	ctx context.Context,
 	id domain.AccountID,
@@ -190,8 +500,10 @@ func (m *AccountManager) downloadMediaWithFileRefRefresh(
 ) (string, domain.MediaAttachment, error) {
 	cur := media
 	cur.FileReference = cloneBytes(cur.FileReference)
+	tried := make(map[mediaLocatorSig]bool, maxFileReferenceRefreshRetries+1)
 
 	for attempt := 0; attempt <= maxFileReferenceRefreshRetries; attempt++ {
+		tried[locatorSig(cur)] = true
 		localPath, err := b.DownloadMedia(ctx, cur, destPath, onProgress)
 		if err == nil {
 			return localPath, cur, nil
@@ -202,8 +514,11 @@ func (m *AccountManager) downloadMediaWithFileRefRefresh(
 		_ = os.Remove(destPath)
 		_ = os.Remove(destPath + ".part")
 
-		refreshed, ok := m.refreshMessageMediaReference(ctx, id, peer, b, msg, cur)
+		refreshed, ok, refErr := m.refreshMessageMediaReference(ctx, id, peer, b, msg, cur, tried, attempt == 0)
 		if !ok {
+			if refErr != nil {
+				return "", cur, &fileRefRefreshError{downloadErr: err, refreshErr: refErr}
+			}
 			return "", cur, err
 		}
 		cur = refreshed
@@ -224,8 +539,10 @@ func (m *AccountManager) downloadThumbnailWithFileRefRefresh(
 ) (string, domain.MediaAttachment, error) {
 	cur := media
 	cur.FileReference = cloneBytes(cur.FileReference)
+	tried := make(map[mediaLocatorSig]bool, maxFileReferenceRefreshRetries+1)
 
 	for attempt := 0; attempt <= maxFileReferenceRefreshRetries; attempt++ {
+		tried[locatorSig(cur)] = true
 		thumbPath, err := b.DownloadThumbnail(ctx, cur, destPath)
 		if err == nil {
 			return thumbPath, cur, nil
@@ -236,8 +553,11 @@ func (m *AccountManager) downloadThumbnailWithFileRefRefresh(
 		_ = os.Remove(destPath)
 		_ = os.Remove(destPath + ".part")
 
-		refreshed, ok := m.refreshMessageMediaReference(ctx, id, peer, b, msg, cur)
+		refreshed, ok, refErr := m.refreshMessageMediaReference(ctx, id, peer, b, msg, cur, tried, attempt == 0)
 		if !ok {
+			if refErr != nil {
+				return "", cur, &fileRefRefreshError{downloadErr: err, refreshErr: refErr}
+			}
 			return "", cur, err
 		}
 		cur = refreshed

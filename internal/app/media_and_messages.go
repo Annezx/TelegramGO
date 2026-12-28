@@ -572,6 +572,19 @@ func (m *AccountManager) downloadMediaToCache(id domain.AccountID, peer domain.P
 			if !m.isMediaPrefetchRelevant(id, peer) {
 				return
 			}
+			// Re-check local cache & re-hydrate FileReference after waiting in queue (history sync may have refreshed it).
+			m.mu.Lock()
+			if rt, ok := m.runtimes[id]; ok && rt.Cache != nil {
+				if cachedPath, found := rt.Cache.LookupMedia(fileKey); found {
+					delete(m.mediaFailed, inFlightKey)
+					m.mu.Unlock()
+					m.updateMessageMediaProgress(id, peer, msg.StableKey(), 1, cachedPath, false, "")
+					return
+				}
+				mediaCopy = latestCachedMediaLocatorLocked(rt, peer, msg.ID, mediaCopy)
+				mediaCopy.FileKey = fileKey
+			}
+			m.mu.Unlock()
 			m.updateMessageMediaProgress(id, peer, msg.StableKey(), 0.05, "", true, "")
 		}
 
@@ -704,6 +717,19 @@ func (m *AccountManager) downloadThumbnailToCache(id domain.AccountID, peer doma
 			if !m.isMediaPrefetchRelevant(id, peer) {
 				return
 			}
+			// Re-check local cache & re-hydrate FileReference after waiting in queue.
+			m.mu.Lock()
+			if rt, ok := m.runtimes[id]; ok && rt.Cache != nil {
+				if cachedThumb, found := rt.Cache.LookupMedia(thumbKey); found {
+					delete(m.mediaFailed, inFlightKey)
+					m.mu.Unlock()
+					m.updateMessageThumbPath(id, peer, msg.StableKey(), cachedThumb, 0, 0, 0)
+					return
+				}
+				mediaCopy = latestCachedMediaLocatorLocked(rt, peer, msg.ID, mediaCopy)
+				mediaCopy.ThumbFileKey = thumbKey
+			}
+			m.mu.Unlock()
 		}
 
 		var (

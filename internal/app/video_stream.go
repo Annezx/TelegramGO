@@ -374,6 +374,21 @@ func (s *videoStreamSession) backgroundPrefetchLoop() {
 			if s.ctx.Err() != nil {
 				return
 			}
+			// Stop infinite retries and surface a clear message when FileReference refresh failed permanently.
+			var refErr *fileRefRefreshError
+			if errors.As(err, &refErr) || isFileReferenceExpiredError(err) {
+				errMsg := formatMediaDownloadError(err)
+				s.mgr.updateMessageMediaProgress(s.accountID, s.peer, s.msg.StableKey(), 0, "", false, errMsg)
+				s.mgr.post(func() {
+					if s.mgr.State.LightboxOpen.Peek() && s.mgr.State.LightboxMsgKey.Peek() == s.msg.StableKey() &&
+						s.mgr.State.LightboxPath.Peek() == "" {
+						s.mgr.State.LightboxStreamURL.Set("")
+						s.mgr.State.LightboxDownloading.Set(false)
+						s.mgr.State.LightboxError.Set(errMsg)
+					}
+				})
+				return
+			}
 			// Back off briefly before retrying a transient network error in background pre-buffering.
 			timer := time.NewTimer(600 * time.Millisecond)
 			select {
@@ -441,7 +456,9 @@ func (s *videoStreamSession) fetchAndStoreChunk(idx int, curMedia domain.MediaAt
 		data []byte
 		err  error
 	)
+	tried := make(map[mediaLocatorSig]bool, maxFileReferenceRefreshRetries+1)
 	for attempt := 0; attempt <= maxFileReferenceRefreshRetries; attempt++ {
+		tried[locatorSig(curMedia)] = true
 		fetchCtx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
 		data, err = s.reader.ReadMediaChunk(fetchCtx, curMedia, offset, streamChunkSize)
 		cancel()
@@ -451,8 +468,11 @@ func (s *videoStreamSession) fetchAndStoreChunk(idx int, curMedia domain.MediaAt
 		if !isFileReferenceExpiredError(err) || attempt == maxFileReferenceRefreshRetries || s.ctx.Err() != nil {
 			return err
 		}
-		refreshed, ok := s.mgr.refreshMessageMediaReference(s.ctx, s.accountID, s.peer, s.b, s.msg, curMedia)
+		refreshed, ok, refErr := s.mgr.refreshMessageMediaReference(s.ctx, s.accountID, s.peer, s.b, s.msg, curMedia, tried, attempt == 0)
 		if !ok {
+			if refErr != nil {
+				return &fileRefRefreshError{downloadErr: err, refreshErr: refErr}
+			}
 			return err
 		}
 		curMedia = refreshed

@@ -157,7 +157,7 @@ func (c *Client) newTelegramClient(
 		Device: telegram.DeviceConfig{
 			DeviceModel:    "TelegramGO Desktop",
 			SystemVersion:  "Pure Go / MyGo",
-			AppVersion:     "0.2.0",
+			AppVersion:     "1.0.0",
 			SystemLangCode: "zh",
 			LangCode:       "zh",
 		},
@@ -724,7 +724,7 @@ func (c *Client) loadDialogsByFolder(ctx context.Context, api *tg.Client, folder
 	for _, u := range rawUsers {
 		if user, ok := u.(*tg.User); ok {
 			users[user.ID] = user
-			c.rememberPeer(domain.PeerKey{Type: domain.PeerUser, ID: user.ID}, user.AccessHash, formatUserName(user))
+			c.rememberUser(user)
 		}
 	}
 	chats := make(map[int64]*tg.Chat)
@@ -733,10 +733,10 @@ func (c *Client) loadDialogsByFolder(ctx context.Context, api *tg.Client, folder
 		switch v := ch.(type) {
 		case *tg.Chat:
 			chats[v.ID] = v
-			c.rememberPeer(domain.PeerKey{Type: domain.PeerChat, ID: v.ID}, 0, v.Title)
+			c.rememberPeerFull(domain.PeerKey{Type: domain.PeerChat, ID: v.ID}, 0, v.Title, "")
 		case *tg.Channel:
 			channels[v.ID] = v
-			c.rememberPeer(domain.PeerKey{Type: domain.PeerChannel, ID: v.ID}, v.AccessHash, v.Title)
+			c.rememberChannel(v)
 		}
 	}
 
@@ -786,7 +786,11 @@ func (c *Client) loadDialogsByFolder(ctx context.Context, api *tg.Client, folder
 		switch peer.Type {
 		case domain.PeerUser:
 			if u, ok := users[peer.ID]; ok {
-				item.AccessHash = u.AccessHash
+				if !u.Min && u.AccessHash != 0 {
+					item.AccessHash = u.AccessHash
+				} else {
+					item.AccessHash = c.resolveAccessHash(peer)
+				}
 				item.Title = formatUserName(u)
 				item.Username = u.Username
 				item.IsBot = u.Bot
@@ -812,7 +816,11 @@ func (c *Client) loadDialogsByFolder(ctx context.Context, api *tg.Client, folder
 			}
 		case domain.PeerChannel:
 			if ch, ok := channels[peer.ID]; ok {
-				item.AccessHash = ch.AccessHash
+				if !ch.Min && ch.AccessHash != 0 {
+					item.AccessHash = ch.AccessHash
+				} else {
+					item.AccessHash = c.resolveAccessHash(peer)
+				}
 				item.Title = ch.Title
 				item.Username = ch.Username
 				item.IsVerified = ch.Verified
@@ -855,6 +863,10 @@ func (c *Client) LoadHistoryWithOffset(ctx context.Context, peer domain.PeerKey,
 	if limit <= 0 {
 		limit = 40
 	}
+	if (peer.Type == domain.PeerChannel || peer.Type == domain.PeerUser) && c.resolveAccessHash(peer) == 0 {
+		_, _ = c.recoverPeerAccessHash(ctx, api, peer, 0)
+	}
+	failedHash := c.resolveAccessHash(peer)
 	inputPeer, err := c.toInputPeer(peer)
 	if err != nil {
 		return nil, err
@@ -865,6 +877,18 @@ func (c *Client) LoadHistoryWithOffset(ctx context.Context, peer domain.PeerKey,
 		AddOffset: addOffset,
 		Limit:     limit,
 	})
+	if err != nil && isPeerAccessHashError(err) && (peer.Type == domain.PeerChannel || peer.Type == domain.PeerUser) {
+		if _, ok := c.recoverPeerAccessHash(ctx, api, peer, failedHash); ok {
+			if retryPeer, perr := c.toInputPeer(peer); perr == nil {
+				resp, err = api.MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{
+					Peer:      retryPeer,
+					OffsetID:  int(offsetID),
+					AddOffset: addOffset,
+					Limit:     limit,
+				})
+			}
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -872,23 +896,24 @@ func (c *Client) LoadHistoryWithOffset(ctx context.Context, peer domain.PeerKey,
 	var (
 		rawMessages []tg.MessageClass
 		rawUsers    []tg.UserClass
+		rawChats    []tg.ChatClass
 	)
 	switch r := resp.(type) {
 	case *tg.MessagesMessages:
-		rawMessages, rawUsers = r.Messages, r.Users
+		rawMessages, rawUsers, rawChats = r.Messages, r.Users, r.Chats
 	case *tg.MessagesMessagesSlice:
-		rawMessages, rawUsers = r.Messages, r.Users
+		rawMessages, rawUsers, rawChats = r.Messages, r.Users, r.Chats
 	case *tg.MessagesChannelMessages:
-		rawMessages, rawUsers = r.Messages, r.Users
+		rawMessages, rawUsers, rawChats = r.Messages, r.Users, r.Chats
 	}
 
 	names := make(map[int64]string, len(rawUsers))
 	for _, u := range rawUsers {
 		if user, ok := u.(*tg.User); ok {
-			names[user.ID] = formatUserName(user)
-			c.rememberPeer(domain.PeerKey{Type: domain.PeerUser, ID: user.ID}, user.AccessHash, names[user.ID])
+			names[user.ID] = c.rememberUser(user)
 		}
 	}
+	c.rememberChats(rawChats)
 
 	var out []domain.Message
 	for _, m := range rawMessages {
@@ -1262,8 +1287,17 @@ func (c *Client) ReadMediaChunk(ctx context.Context, media domain.MediaAttachmen
 	if err != nil {
 		return nil, err
 	}
+	const (
+		partAlign  = 4 * 1024
+		partWindow = 1024 * 1024
+	)
+	l := int64(limit)
+	needPrecise := offset%partAlign != 0 ||
+		l%partAlign != 0 ||
+		partWindow%l != 0 ||
+		offset/partWindow != (offset+l-1)/partWindow
 	req := &tg.UploadGetFileRequest{
-		Precise:  true,
+		Precise:  needPrecise,
 		Location: loc,
 		Offset:   offset,
 		Limit:    limit,
@@ -1436,19 +1470,17 @@ func (c *Client) rememberEntities(e tg.Entities) map[int64]string {
 			if u == nil {
 				continue
 			}
-			name := formatUserName(u)
-			names[u.ID] = name
-			c.rememberPeer(domain.PeerKey{Type: domain.PeerUser, ID: u.ID}, u.AccessHash, name)
+			names[u.ID] = c.rememberUser(u)
 		}
 	}
 	for _, ch := range e.Chats {
 		if ch != nil {
-			c.rememberPeer(domain.PeerKey{Type: domain.PeerChat, ID: ch.ID}, 0, ch.Title)
+			c.rememberPeerFull(domain.PeerKey{Type: domain.PeerChat, ID: ch.ID}, 0, ch.Title, "")
 		}
 	}
 	for _, ch := range e.Channels {
 		if ch != nil {
-			c.rememberPeer(domain.PeerKey{Type: domain.PeerChannel, ID: ch.ID}, ch.AccessHash, ch.Title)
+			c.rememberChannel(ch)
 		}
 	}
 	return names
@@ -1682,6 +1714,15 @@ func (c *Client) convertMessage(peer domain.PeerKey, msg *tg.Message, names map[
 				if err := os.WriteFile(thumbDest, inlineThumb, 0o600); err == nil {
 					_ = c.cfg.Cache.PutMedia(cacheKey, thumbDest, thumbMime, int64(len(inlineThumb)))
 					media.ThumbLocalPath = thumbDest
+					// If a photo only carried an inline PhotoCachedSize (no downloadable ThumbSize),
+					// treat the cached inline image as LocalPath directly instead of issuing an empty ThumbSize RPC.
+					if media.Kind == domain.MediaPhoto && !media.IsDocument && media.LocalPath == "" && media.ThumbSize == "" && !thumbStripped {
+						media.LocalPath = thumbDest
+						media.Progress = 1
+						if media.FileKey != "" {
+							_ = c.cfg.Cache.PutMedia(media.FileKey, thumbDest, thumbMime, int64(len(inlineThumb)))
+						}
+					}
 				}
 			}
 		}
@@ -1741,6 +1782,52 @@ func convertEntities(raw []tg.MessageEntityClass) []domain.TextEntity {
 	return out
 }
 
+func pickBestAltDocument(docs []tg.DocumentClass) *tg.Document {
+	var best *tg.Document
+	for _, raw := range docs {
+		d, ok := raw.(*tg.Document)
+		if !ok || d == nil || d.ID == 0 {
+			continue
+		}
+		if best == nil {
+			best = d
+			continue
+		}
+		bestHasRef := len(best.FileReference) > 0
+		candHasRef := len(d.FileReference) > 0
+		if candHasRef && !bestHasRef {
+			best = d
+			continue
+		}
+		if candHasRef == bestHasRef && d.Size > best.Size {
+			best = d
+		}
+	}
+	return best
+}
+
+func extractInlinePhotoThumb(sizes []tg.PhotoSizeClass) (inline []byte, stripped bool) {
+	var strippedBytes []byte
+	for _, sz := range sizes {
+		switch s := sz.(type) {
+		case *tg.PhotoCachedSize:
+			if len(s.Bytes) > len(inline) {
+				inline = append([]byte(nil), s.Bytes...)
+			}
+		case *tg.PhotoStrippedSize:
+			if len(s.Bytes) > 0 && len(strippedBytes) == 0 {
+				if expanded, err := thumbnail.Expand(s.Bytes); err == nil && len(expanded) > 0 {
+					strippedBytes = expanded
+				}
+			}
+		}
+	}
+	if len(inline) == 0 && len(strippedBytes) > 0 {
+		return strippedBytes, true
+	}
+	return inline, false
+}
+
 func convertMedia(m tg.MessageMediaClass, caption string) (*domain.MediaAttachment, []byte, bool) {
 	if m == nil {
 		return nil, nil, false
@@ -1756,6 +1843,8 @@ func convertMedia(m tg.MessageMediaClass, caption string) (*domain.MediaAttachme
 			bestW         int
 			bestH         int
 			bestSize      int64
+			cachedW       int
+			cachedH       int
 			inlineThumb   []byte
 			strippedThumb []byte
 		)
@@ -1775,6 +1864,7 @@ func convertMedia(m tg.MessageMediaClass, caption string) (*domain.MediaAttachme
 			case *tg.PhotoCachedSize:
 				if len(s.Bytes) > len(inlineThumb) {
 					inlineThumb = append([]byte(nil), s.Bytes...)
+					cachedW, cachedH = s.W, s.H
 				}
 			case *tg.PhotoStrippedSize:
 				if len(s.Bytes) > 0 && len(strippedThumb) == 0 {
@@ -1788,6 +1878,12 @@ func convertMedia(m tg.MessageMediaClass, caption string) (*domain.MediaAttachme
 		if len(inlineThumb) == 0 && len(strippedThumb) > 0 {
 			inlineThumb = strippedThumb
 			isStripped = true
+		}
+		if bestW == 0 && cachedW > 0 {
+			bestW, bestH = cachedW, cachedH
+		}
+		if bestSize == 0 && len(inlineThumb) > 0 {
+			bestSize = int64(len(inlineThumb))
 		}
 		return &domain.MediaAttachment{
 			Kind:          domain.MediaPhoto,
@@ -1808,7 +1904,10 @@ func convertMedia(m tg.MessageMediaClass, caption string) (*domain.MediaAttachme
 
 	case *tg.MessageMediaDocument:
 		doc, ok := v.Document.(*tg.Document)
-		if !ok {
+		if !ok || doc == nil || doc.ID == 0 {
+			doc = pickBestAltDocument(v.AltDocuments)
+		}
+		if doc == nil {
 			return nil, nil, false
 		}
 		kind := domain.MediaDocument
@@ -1925,6 +2024,11 @@ func convertMedia(m tg.MessageMediaClass, caption string) (*domain.MediaAttachme
 			inlineThumb = strippedThumb
 			isStripped = true
 		}
+		if len(inlineThumb) == 0 {
+			if cover, ok := v.VideoCover.(*tg.Photo); ok && cover != nil {
+				inlineThumb, isStripped = extractInlinePhotoThumb(cover.Sizes)
+			}
+		}
 		thumbFileKey := ""
 		if thumbType != "" {
 			thumbFileKey = fmt.Sprintf("doc_thumb_%d_%s", doc.ID, thumbType)
@@ -2001,14 +2105,118 @@ func isVideoExt(ext string) bool {
 }
 
 func (c *Client) rememberPeer(key domain.PeerKey, accessHash int64, title string) {
+	c.rememberPeerFull(key, accessHash, title, "")
+}
+
+func (c *Client) rememberPeerFull(key domain.PeerKey, accessHash int64, title string, username string) {
+	if key.IsZero() {
+		return
+	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	prevHash := c.accessHashes[key]
 	if accessHash != 0 {
 		c.accessHashes[key] = accessHash
 	}
 	if title != "" {
 		c.peerTitles[key] = title
 	}
+	cache := c.cfg.Cache
+	c.mu.Unlock()
+
+	if cache != nil && ((accessHash != 0 && accessHash != prevHash) || username != "") {
+		_ = cache.SavePeerAccessHash(key, accessHash, title, username)
+	}
+}
+
+func (c *Client) rememberUser(u *tg.User) string {
+	if u == nil {
+		return ""
+	}
+	name := formatUserName(u)
+	hash := u.AccessHash
+	if u.Min {
+		// Telegram Min entities carry a restricted access_hash that is invalid for getMessages/getHistory.
+		hash = 0
+	}
+	c.rememberPeerFull(domain.PeerKey{Type: domain.PeerUser, ID: u.ID}, hash, name, u.Username)
+	return name
+}
+
+func (c *Client) rememberChannel(ch *tg.Channel) {
+	if ch == nil {
+		return
+	}
+	hash := ch.AccessHash
+	if ch.Min {
+		// Never overwrite a real channel access_hash with a Min hash (which causes 400 CHANNEL_INVALID).
+		hash = 0
+	}
+	c.rememberPeerFull(domain.PeerKey{Type: domain.PeerChannel, ID: ch.ID}, hash, ch.Title, ch.Username)
+}
+
+func (c *Client) rememberChats(rawChats []tg.ChatClass) {
+	for _, ch := range rawChats {
+		switch v := ch.(type) {
+		case *tg.Chat:
+			c.rememberPeerFull(domain.PeerKey{Type: domain.PeerChat, ID: v.ID}, 0, v.Title, "")
+		case *tg.Channel:
+			c.rememberChannel(v)
+		}
+	}
+}
+
+func isPeerAccessHashError(err error) bool {
+	return tgerr.Is(err, "CHANNEL_INVALID", "CHANNEL_PRIVATE", "PEER_ID_INVALID", "USER_ID_INVALID")
+}
+
+// recoverPeerAccessHash attempts to refresh a missing or rejected AccessHash for a channel/user
+// via cached public @username resolution or fresh main/archive dialog snapshots.
+func (c *Client) recoverPeerAccessHash(ctx context.Context, api *tg.Client, peer domain.PeerKey, failedHash int64) (int64, bool) {
+	if api == nil || (peer.Type != domain.PeerChannel && peer.Type != domain.PeerUser) {
+		return 0, false
+	}
+	recCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	// 0. Check SQLite peers cache in case memory held a stale/empty hash.
+	if c.cfg.Cache != nil {
+		if h := c.cfg.Cache.PeerAccessHash(peer); h != 0 && h != failedHash {
+			c.rememberPeerFull(peer, h, "", "")
+			return h, true
+		}
+	}
+
+	// 1. Try resolving cached @username (fast single RPC for public channels/users).
+	if c.cfg.Cache != nil {
+		if username := c.cfg.Cache.PeerUsername(peer); username != "" {
+			if res, err := api.ContactsResolveUsername(recCtx, &tg.ContactsResolveUsernameRequest{Username: username}); err == nil && res != nil {
+				for _, u := range res.Users {
+					if user, ok := u.(*tg.User); ok {
+						c.rememberUser(user)
+					}
+				}
+				c.rememberChats(res.Chats)
+				if h := c.resolveAccessHash(peer); h != 0 && h != failedHash {
+					return h, true
+				}
+			}
+		}
+	}
+
+	// 2. Refresh main & archived dialogs plus custom chat folders so channels outside startup cache recover their full AccessHash.
+	_, _ = c.loadDialogsByFolder(recCtx, api, domain.PeerFolderMain, 100)
+	if h := c.resolveAccessHash(peer); h != 0 && h != failedHash {
+		return h, true
+	}
+	_, _ = c.loadDialogsByFolder(recCtx, api, domain.PeerFolderArchive, 50)
+	if h := c.resolveAccessHash(peer); h != 0 && h != failedHash {
+		return h, true
+	}
+	_, _ = c.LoadDialogFilters(recCtx)
+	if h := c.resolveAccessHash(peer); h != 0 && h != failedHash {
+		return h, true
+	}
+	return 0, false
 }
 
 func (c *Client) resolveAccessHash(peer domain.PeerKey) int64 {

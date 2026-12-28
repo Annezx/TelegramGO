@@ -116,7 +116,8 @@ func buildBotCallbackRequest(inputPeer tg.InputPeerClass, msgID int64, data []by
 	return req
 }
 
-// GetMessage fetches the latest server copy of a single message so stale inline keyboards can be refreshed immediately.
+// GetMessage fetches the latest server copy of a single message so stale inline keyboards
+// and expired Telegram FileReferences can be refreshed reliably.
 func (c *Client) GetMessage(ctx context.Context, peer domain.PeerKey, msgID int64) (*domain.Message, error) {
 	if peer.IsZero() || msgID <= 0 {
 		return nil, nil
@@ -129,10 +130,23 @@ func (c *Client) GetMessage(ctx context.Context, peer domain.PeerKey, msgID int6
 	var resp tg.MessagesMessagesClass
 	if peer.Type == domain.PeerChannel {
 		hash := c.resolveAccessHash(peer)
+		if hash == 0 {
+			if recovered, ok := c.recoverPeerAccessHash(ctx, api, peer, 0); ok {
+				hash = recovered
+			}
+		}
 		resp, err = api.ChannelsGetMessages(ctx, &tg.ChannelsGetMessagesRequest{
 			Channel: &tg.InputChannel{ChannelID: peer.ID, AccessHash: hash},
 			ID:      ids,
 		})
+		if err != nil && isPeerAccessHashError(err) {
+			if recovered, ok := c.recoverPeerAccessHash(ctx, api, peer, hash); ok {
+				resp, err = api.ChannelsGetMessages(ctx, &tg.ChannelsGetMessagesRequest{
+					Channel: &tg.InputChannel{ChannelID: peer.ID, AccessHash: recovered},
+					ID:      ids,
+				})
+			}
+		}
 	} else {
 		resp, err = api.MessagesGetMessages(ctx, ids)
 	}
@@ -143,23 +157,24 @@ func (c *Client) GetMessage(ctx context.Context, peer domain.PeerKey, msgID int6
 	var (
 		rawMessages []tg.MessageClass
 		rawUsers    []tg.UserClass
+		rawChats    []tg.ChatClass
 	)
 	switch r := resp.(type) {
 	case *tg.MessagesMessages:
-		rawMessages, rawUsers = r.Messages, r.Users
+		rawMessages, rawUsers, rawChats = r.Messages, r.Users, r.Chats
 	case *tg.MessagesMessagesSlice:
-		rawMessages, rawUsers = r.Messages, r.Users
+		rawMessages, rawUsers, rawChats = r.Messages, r.Users, r.Chats
 	case *tg.MessagesChannelMessages:
-		rawMessages, rawUsers = r.Messages, r.Users
+		rawMessages, rawUsers, rawChats = r.Messages, r.Users, r.Chats
 	}
 
 	names := make(map[int64]string, len(rawUsers))
 	for _, u := range rawUsers {
 		if user, ok := u.(*tg.User); ok {
-			names[user.ID] = formatUserName(user)
-			c.rememberPeer(domain.PeerKey{Type: domain.PeerUser, ID: user.ID}, user.AccessHash, names[user.ID])
+			names[user.ID] = c.rememberUser(user)
 		}
 	}
+	c.rememberChats(rawChats)
 	for _, m := range rawMessages {
 		if msg, ok := m.(*tg.Message); ok && int64(msg.ID) == msgID {
 			converted := c.convertMessage(peer, msg, names)
@@ -322,11 +337,14 @@ func (c *Client) dialogFromResolvedEntities(peer domain.PeerKey, users []tg.User
 			if !ok || user.ID != peer.ID {
 				continue
 			}
-			title := formatUserName(user)
-			c.rememberPeer(peer, user.AccessHash, title)
+			title := c.rememberUser(user)
+			accessHash := user.AccessHash
+			if user.Min || accessHash == 0 {
+				accessHash = c.resolveAccessHash(peer)
+			}
 			dlg := &domain.Dialog{
 				Peer:          peer,
-				AccessHash:    user.AccessHash,
+				AccessHash:    accessHash,
 				Title:         title,
 				Username:      user.Username,
 				AvatarColor:   pickColor(peer.ID),
@@ -363,7 +381,7 @@ func (c *Client) dialogFromChatClass(ch tg.ChatClass) *domain.Dialog {
 	switch v := ch.(type) {
 	case *tg.Chat:
 		peer := domain.PeerKey{Type: domain.PeerChat, ID: v.ID}
-		c.rememberPeer(peer, 0, v.Title)
+		c.rememberPeerFull(peer, 0, v.Title, "")
 		dlg := &domain.Dialog{
 			Peer:          peer,
 			Title:         v.Title,
@@ -385,10 +403,14 @@ func (c *Client) dialogFromChatClass(ch tg.ChatClass) *domain.Dialog {
 
 	case *tg.Channel:
 		peer := domain.PeerKey{Type: domain.PeerChannel, ID: v.ID}
-		c.rememberPeer(peer, v.AccessHash, v.Title)
+		c.rememberChannel(v)
+		accessHash := v.AccessHash
+		if v.Min || accessHash == 0 {
+			accessHash = c.resolveAccessHash(peer)
+		}
 		dlg := &domain.Dialog{
 			Peer:          peer,
-			AccessHash:    v.AccessHash,
+			AccessHash:    accessHash,
 			Title:         v.Title,
 			Username:      v.Username,
 			AvatarColor:   pickColor(v.ID),

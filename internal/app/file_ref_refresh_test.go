@@ -439,3 +439,412 @@ func TestFileReferenceExpiredDeletedMessageShowsFriendlyError(t *testing.T) {
 		t.Fatalf("expected friendly Chinese FileReference error, got %q", gotErr)
 	}
 }
+
+type advancedFileRefTestBackend struct {
+	backend.Backend
+
+	mu                sync.Mutex
+	initialByPeer     map[domain.PeerKey][]domain.Message
+	getMsgFn          func(ctx context.Context, peer domain.PeerKey, msgID int64) (*domain.Message, error)
+	loadHistOffsetFn  func(ctx context.Context, peer domain.PeerKey, offsetID int64, addOffset int, limit int) ([]domain.Message, error)
+	payloads          map[string][]byte
+	requiredRef       []byte
+	observedHistCalls []struct {
+		peer      domain.PeerKey
+		offsetID  int64
+		addOffset int
+	}
+}
+
+func (b *advancedFileRefTestBackend) LoadHistory(ctx context.Context, peer domain.PeerKey, offsetID int64, limit int) ([]domain.Message, error) {
+	b.mu.Lock()
+	msgs, ok := b.initialByPeer[peer]
+	b.mu.Unlock()
+	if ok && offsetID == 0 {
+		out := make([]domain.Message, len(msgs))
+		for i, m := range msgs {
+			cp := m
+			if m.Media != nil {
+				mc := *m.Media
+				mc.FileReference = append([]byte(nil), m.Media.FileReference...)
+				cp.Media = &mc
+			}
+			out[i] = cp
+		}
+		return out, nil
+	}
+	return b.Backend.LoadHistory(ctx, peer, offsetID, limit)
+}
+
+func (b *advancedFileRefTestBackend) LoadHistoryWithOffset(ctx context.Context, peer domain.PeerKey, offsetID int64, addOffset int, limit int) ([]domain.Message, error) {
+	b.mu.Lock()
+	b.observedHistCalls = append(b.observedHistCalls, struct {
+		peer      domain.PeerKey
+		offsetID  int64
+		addOffset int
+	}{peer: peer, offsetID: offsetID, addOffset: addOffset})
+	fn := b.loadHistOffsetFn
+	b.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, peer, offsetID, addOffset, limit)
+	}
+	return b.Backend.LoadHistoryWithOffset(ctx, peer, offsetID, addOffset, limit)
+}
+
+func (b *advancedFileRefTestBackend) GetMessage(ctx context.Context, peer domain.PeerKey, msgID int64) (*domain.Message, error) {
+	b.mu.Lock()
+	fn := b.getMsgFn
+	b.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, peer, msgID)
+	}
+	return b.Backend.GetMessage(ctx, peer, msgID)
+}
+
+func (b *advancedFileRefTestBackend) DownloadMedia(ctx context.Context, media domain.MediaAttachment, destPath string, onProgress func(float64)) (string, error) {
+	if raw, ok := b.payloads[media.FileKey]; ok {
+		if !bytes.Equal(media.FileReference, b.requiredRef) {
+			return "", errors.New(rawFileRefExpiredErr)
+		}
+		if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+			return "", err
+		}
+		if err := os.WriteFile(destPath, raw, 0o600); err != nil {
+			return "", err
+		}
+		if onProgress != nil {
+			onProgress(1)
+		}
+		return destPath, nil
+	}
+	return b.Backend.DownloadMedia(ctx, media, destPath, onProgress)
+}
+
+func TestFileReferenceRefreshHistoryFallbackWhenGetMessageReturnsUnchangedRef(t *testing.T) {
+	reg, err := storage.OpenRegistry(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenRegistry: %v", err)
+	}
+	disp := newQueueDispatcher()
+	peer := domain.PeerKey{Type: domain.PeerChat, ID: 2001}
+	expiredRef := []byte("stale_unchanged_ref")
+	freshRef := []byte("fresh_from_history_ref")
+	photoRaw := makeSamplePNGBytes(t, 10, 120, 220)
+
+	photoMsg := domain.Message{
+		ID:         9101,
+		Peer:       peer,
+		SenderName: "Maya",
+		Date:       time.Now().Add(-time.Minute),
+		Status:     domain.StatusRead,
+		Media: &domain.MediaAttachment{
+			Kind:          domain.MediaPhoto,
+			FileKey:       "hist_fb_9101",
+			FileID:        910101,
+			AccessHash:    101,
+			FileReference: expiredRef,
+			ThumbSize:     "y",
+			FileName:      "fallback.png",
+			MimeType:      "image/png",
+			SizeBytes:     int64(len(photoRaw)),
+			Width:         48,
+			Height:        36,
+		},
+	}
+
+	var tb *advancedFileRefTestBackend
+	baseFactory := mock.NewFactory(mock.WithSyncDelay(5*time.Millisecond), mock.WithAutoReply(false))
+	factory := func(cfg backend.Config) (backend.Backend, error) {
+		base, err := baseFactory(cfg)
+		if err != nil {
+			return nil, err
+		}
+		tb = &advancedFileRefTestBackend{
+			Backend: base,
+			initialByPeer: map[domain.PeerKey][]domain.Message{
+				peer: {photoMsg},
+			},
+			// GetMessage returns the EXACT SAME stale FileReference (previously aborted without history fallback!).
+			getMsgFn: func(_ context.Context, p domain.PeerKey, id int64) (*domain.Message, error) {
+				if p == peer && id == photoMsg.ID {
+					cp := photoMsg
+					mc := *photoMsg.Media
+					mc.FileReference = append([]byte(nil), expiredRef...)
+					cp.Media = &mc
+					return &cp, nil
+				}
+				return nil, nil
+			},
+			// LoadHistoryWithOffset(peer, msg.ID+1, 0, 5) supplies the fresh FileReference!
+			loadHistOffsetFn: func(_ context.Context, p domain.PeerKey, offsetID int64, addOffset int, _ int) ([]domain.Message, error) {
+				if p == peer && offsetID == photoMsg.ID+1 && addOffset == 0 {
+					cp := photoMsg
+					mc := *photoMsg.Media
+					mc.FileReference = append([]byte(nil), freshRef...)
+					cp.Media = &mc
+					return []domain.Message{cp}, nil
+				}
+				return nil, nil
+			},
+			payloads:    map[string][]byte{photoMsg.Media.FileKey: photoRaw},
+			requiredRef: freshRef,
+		}
+		return tb, nil
+	}
+
+	mgr, err := app.NewAccountManager(app.ManagerOptions{
+		Registry:        reg,
+		Factory:         factory,
+		Dispatcher:      disp,
+		DisconnectGrace: 10 * time.Millisecond,
+		SeedAccounts:    mock.SeedAccounts(),
+		MockMode:        true,
+	})
+	if err != nil {
+		t.Fatalf("NewAccountManager: %v", err)
+	}
+	defer mgr.Close()
+	mgr.Start()
+
+	waitUntil(t, disp, 4*time.Second, func() bool {
+		for _, m := range mgr.State.Messages.Peek() {
+			if m.ID == photoMsg.ID && m.Media != nil && m.Media.LocalPath != "" && m.Media.Error == "" &&
+				bytes.Equal(m.Media.FileReference, freshRef) {
+				return true
+			}
+		}
+		return false
+	}, "photo recovered via LoadHistoryWithOffset(msg.ID+1, 0, 5) after unchanged GetMessage")
+
+	tb.mu.Lock()
+	sawIDPlus1 := false
+	for _, call := range tb.observedHistCalls {
+		if call.peer == peer && call.offsetID == photoMsg.ID+1 && call.addOffset == 0 {
+			sawIDPlus1 = true
+			break
+		}
+	}
+	tb.mu.Unlock()
+	if !sawIDPlus1 {
+		t.Fatalf("expected LoadHistoryWithOffset to be invoked with offsetID=%d addOffset=0", photoMsg.ID+1)
+	}
+}
+
+func TestFileReferenceRefreshMultiSourceFileIDRecovery(t *testing.T) {
+	reg, err := storage.OpenRegistry(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenRegistry: %v", err)
+	}
+	disp := newQueueDispatcher()
+	peerA := domain.PeerKey{Type: domain.PeerChat, ID: 2001}
+	peerB := domain.PeerKey{Type: domain.PeerUser, ID: 1002}
+	expiredRef := []byte("expired_multi_src_ref")
+	freshRef := []byte("fresh_from_peerB_source")
+	photoRaw := makeSamplePNGBytes(t, 200, 80, 40)
+
+	const sharedFileID int64 = 777001
+
+	msgA := domain.Message{
+		ID:         9201,
+		Peer:       peerA,
+		SenderName: "Maya",
+		Date:       time.Now().Add(-5 * time.Minute),
+		Status:     domain.StatusRead,
+		Media: &domain.MediaAttachment{
+			Kind:          domain.MediaPhoto,
+			FileKey:       "multi_photo_777001",
+			FileID:        sharedFileID,
+			AccessHash:    505,
+			FileReference: expiredRef,
+			ThumbSize:     "y",
+			FileName:      "forwarded.png",
+			MimeType:      "image/png",
+			SizeBytes:     int64(len(photoRaw)),
+			Width:         48,
+			Height:        36,
+		},
+	}
+	msgB := domain.Message{
+		ID:         9302,
+		Peer:       peerB,
+		SenderName: "Alex",
+		Date:       time.Now().Add(-2 * time.Minute),
+		Status:     domain.StatusRead,
+		Media: &domain.MediaAttachment{
+			Kind:          domain.MediaPhoto,
+			FileKey:       "multi_photo_777001",
+			FileID:        sharedFileID,
+			AccessHash:    505,
+			FileReference: expiredRef, // Initially also expired in SQLite so Stage 4 server refresh is exercised!
+			ThumbSize:     "y",
+			FileName:      "forwarded.png",
+			MimeType:      "image/png",
+			SizeBytes:     int64(len(photoRaw)),
+			Width:         48,
+			Height:        36,
+		},
+	}
+
+	// Pre-populate peerB's cached message in SQLite for the active seeded account (acc_work).
+	accDir, err := reg.EnsureAccountDir(mock.SeedAccounts()[0].ID)
+	if err != nil {
+		t.Fatalf("EnsureAccountDir: %v", err)
+	}
+	seedCache, err := storage.OpenAccountCache(accDir)
+	if err != nil {
+		t.Fatalf("OpenAccountCache: %v", err)
+	}
+	if err := seedCache.SaveMessages(peerB, []domain.Message{msgB}); err != nil {
+		t.Fatalf("SaveMessages peerB: %v", err)
+	}
+	_ = seedCache.Close()
+
+	var altProbed atomic.Int32
+	baseFactory := mock.NewFactory(mock.WithSyncDelay(5*time.Millisecond), mock.WithAutoReply(false))
+	factory := func(cfg backend.Config) (backend.Backend, error) {
+		base, err := baseFactory(cfg)
+		if err != nil {
+			return nil, err
+		}
+		return &advancedFileRefTestBackend{
+			Backend: base,
+			initialByPeer: map[domain.PeerKey][]domain.Message{
+				peerA: {msgA},
+			},
+			// Direct GetMessage and LoadHistory for peerA#9201 fail/return empty, while peerB#9302 yields freshRef!
+			getMsgFn: func(_ context.Context, p domain.PeerKey, id int64) (*domain.Message, error) {
+				if p == peerB && id == msgB.ID {
+					altProbed.Add(1)
+					cp := msgB
+					mc := *msgB.Media
+					mc.FileReference = append([]byte(nil), freshRef...)
+					cp.Media = &mc
+					return &cp, nil
+				}
+				return nil, nil
+			},
+			loadHistOffsetFn: func(_ context.Context, _ domain.PeerKey, _ int64, _ int, _ int) ([]domain.Message, error) {
+				return nil, nil
+			},
+			payloads:    map[string][]byte{msgA.Media.FileKey: photoRaw},
+			requiredRef: freshRef,
+		}, nil
+	}
+
+	mgr, err := app.NewAccountManager(app.ManagerOptions{
+		Registry:        reg,
+		Factory:         factory,
+		Dispatcher:      disp,
+		DisconnectGrace: 10 * time.Millisecond,
+		SeedAccounts:    mock.SeedAccounts(),
+		MockMode:        true,
+	})
+	if err != nil {
+		t.Fatalf("NewAccountManager: %v", err)
+	}
+	defer mgr.Close()
+	mgr.Start()
+
+	waitUntil(t, disp, 4*time.Second, func() bool {
+		for _, m := range mgr.State.Messages.Peek() {
+			if m.ID == msgA.ID && m.Media != nil && m.Media.LocalPath != "" && m.Media.Error == "" &&
+				bytes.Equal(m.Media.FileReference, freshRef) {
+				return true
+			}
+		}
+		return false
+	}, "photo in peerA recovered using alternate FileID source message in peerB")
+
+	if altProbed.Load() == 0 {
+		t.Fatalf("expected alternate source peerB#%d to be queried via GetMessage", msgB.ID)
+	}
+}
+
+func TestFileReferenceRefreshTransientErrorReportsRealCauseInsteadOfDeleted(t *testing.T) {
+	reg, err := storage.OpenRegistry(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenRegistry: %v", err)
+	}
+	disp := newQueueDispatcher()
+	peer := domain.PeerKey{Type: domain.PeerChat, ID: 2001}
+	expiredRef := []byte("expired_transient_err_ref")
+
+	photoMsg := domain.Message{
+		ID:         9401,
+		Peer:       peer,
+		SenderName: "Maya",
+		Date:       time.Now().Add(-time.Minute),
+		Status:     domain.StatusRead,
+		Media: &domain.MediaAttachment{
+			Kind:          domain.MediaPhoto,
+			FileKey:       "transient_err_9401",
+			FileID:        940101,
+			AccessHash:    606,
+			FileReference: expiredRef,
+			ThumbSize:     "y",
+			FileName:      "channel_pic.png",
+			MimeType:      "image/png",
+			SizeBytes:     200,
+			Width:         48,
+			Height:        36,
+		},
+	}
+
+	baseFactory := mock.NewFactory(mock.WithSyncDelay(5*time.Millisecond), mock.WithAutoReply(false))
+	factory := func(cfg backend.Config) (backend.Backend, error) {
+		base, err := baseFactory(cfg)
+		if err != nil {
+			return nil, err
+		}
+		return &advancedFileRefTestBackend{
+			Backend: base,
+			initialByPeer: map[domain.PeerKey][]domain.Message{
+				peer: {photoMsg},
+			},
+			getMsgFn: func(_ context.Context, _ domain.PeerKey, _ int64) (*domain.Message, error) {
+				return nil, errors.New("rpcDoRequest: rpc error code 400: CHANNEL_INVALID")
+			},
+			loadHistOffsetFn: func(_ context.Context, _ domain.PeerKey, _ int64, _ int, _ int) ([]domain.Message, error) {
+				return nil, errors.New("rpcDoRequest: rpc error code 400: CHANNEL_INVALID")
+			},
+			payloads:    map[string][]byte{photoMsg.Media.FileKey: makeSamplePNGBytes(t, 1, 2, 3)},
+			requiredRef: []byte("never_matching"),
+		}, nil
+	}
+
+	mgr, err := app.NewAccountManager(app.ManagerOptions{
+		Registry:        reg,
+		Factory:         factory,
+		Dispatcher:      disp,
+		DisconnectGrace: 10 * time.Millisecond,
+		SeedAccounts:    mock.SeedAccounts(),
+		MockMode:        true,
+	})
+	if err != nil {
+		t.Fatalf("NewAccountManager: %v", err)
+	}
+	defer mgr.Close()
+	mgr.Start()
+
+	waitUntil(t, disp, 4*time.Second, func() bool {
+		for _, m := range mgr.State.Messages.Peek() {
+			if m.ID == photoMsg.ID && m.Media != nil && m.Media.Error != "" {
+				return true
+			}
+		}
+		return false
+	}, "transient refresh error surfaced")
+
+	var gotErr string
+	for _, m := range mgr.State.Messages.Peek() {
+		if m.ID == photoMsg.ID && m.Media != nil {
+			gotErr = m.Media.Error
+		}
+	}
+	if strings.Contains(gotErr, "原消息可能已被删除") {
+		t.Fatalf("transient RPC error must NOT blame message deletion, got %q", gotErr)
+	}
+	if !strings.Contains(gotErr, "刷新文件引用失败") || !strings.Contains(gotErr, "CHANNEL_INVALID") {
+		t.Fatalf("expected truthful refresh failure diagnostic containing CHANNEL_INVALID, got %q", gotErr)
+	}
+}
