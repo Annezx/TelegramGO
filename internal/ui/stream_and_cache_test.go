@@ -300,7 +300,7 @@ func TestUISettingsClearCacheAndProgressiveVideoLightbox(t *testing.T) {
 	}
 
 	// Render Accounts tab in Dark mode as well, switch back to 常规设置, then close via X button.
-	mgr.State.DarkMode.Set(true)
+	mgr.State.ThemeMode.Set(domain.ThemeDark)
 	tester.Frame()
 	if err := tester.Click("常规设置"); err != nil {
 		t.Fatalf("click '常规设置' tab: %v", err)

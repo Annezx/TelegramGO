@@ -371,7 +371,7 @@ func TestUIWebPWebMStickersAutoPreviewAndDownloadsButton(t *testing.T) {
 		t.Fatalf("expected non-empty Light mode render")
 	}
 	tester.SetDark(true)
-	mgr.ToggleDarkMode()
+	mgr.SetThemeMode(domain.ThemeDark)
 	tester.Frame()
 	if img := tester.Image(); img == nil || img.Bounds().Dx() <= 0 {
 		t.Fatalf("expected non-empty Dark mode render")

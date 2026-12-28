@@ -188,7 +188,7 @@ func NewAccountManager(opts ManagerOptions) (*AccountManager, error) {
 	}
 	m.State.ProxyUserInput.Set(cfg.GlobalProxy.Username)
 	m.State.ProxyPassInput.Set(cfg.GlobalProxy.Password)
-	m.State.DarkMode.Set(cfg.DarkMode)
+	m.State.ThemeMode.Set(domain.NormalizeThemeMode(cfg.ThemeMode, cfg.DarkMode))
 	m.State.CloseToTray.Set(cfg.CloseToTray)
 
 	for i := range cfg.Accounts {
@@ -1415,14 +1415,21 @@ func (m *AccountManager) ClearReply() {
 	})
 }
 
-// ToggleDarkMode flips light/dark mode and persists the preference.
-func (m *AccountManager) ToggleDarkMode() {
-	next := !m.State.DarkMode.Peek()
+// PersistThemeMode writes the appearance mode preference into accounts.json without mutating signals.
+func (m *AccountManager) PersistThemeMode(mode domain.ThemeMode) {
+	mode = domain.NormalizeThemeMode(mode, false)
 	_ = m.registry.Update(func(c *storage.GlobalConfig) {
-		c.DarkMode = next
+		c.ThemeMode = mode
+		c.DarkMode = mode == domain.ThemeDark
 	})
+}
+
+// SetThemeMode updates the reactive appearance preference (auto / light / dark) and persists it to disk.
+func (m *AccountManager) SetThemeMode(mode domain.ThemeMode) {
+	mode = domain.NormalizeThemeMode(mode, false)
+	m.PersistThemeMode(mode)
 	m.post(func() {
-		m.State.DarkMode.Set(next)
+		m.State.ThemeMode.Set(mode)
 	})
 }
 
@@ -1983,7 +1990,9 @@ func (m *AccountManager) SaveSettings() {
 			Username: strings.TrimSpace(m.State.ProxyUserInput.Peek()),
 			Password: strings.TrimSpace(m.State.ProxyPassInput.Peek()),
 		}
-		c.DarkMode = m.State.DarkMode.Peek()
+		themeMode := domain.NormalizeThemeMode(m.State.ThemeMode.Peek(), false)
+		c.ThemeMode = themeMode
+		c.DarkMode = themeMode == domain.ThemeDark
 		c.CloseToTray = m.State.CloseToTray.Peek()
 	})
 	m.post(func() {

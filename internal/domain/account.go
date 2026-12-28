@@ -22,6 +22,54 @@ const (
 	ConnError        ConnectionState = "error"
 )
 
+// ThemeMode configures the application's light/dark appearance preference.
+type ThemeMode string
+
+const (
+	ThemeAuto  ThemeMode = "auto"
+	ThemeLight ThemeMode = "light"
+	ThemeDark  ThemeMode = "dark"
+)
+
+// NormalizeThemeMode resolves a persisted ThemeMode, falling back cleanly for legacy
+// configs that only stored the boolean dark_mode flag.
+func NormalizeThemeMode(mode ThemeMode, legacyDarkMode bool) ThemeMode {
+	switch mode {
+	case ThemeAuto, ThemeLight, ThemeDark:
+		return mode
+	default:
+		if legacyDarkMode {
+			return ThemeDark
+		}
+		return ThemeAuto
+	}
+}
+
+// ThemeModeIndex maps ThemeMode to the 3-way segmented control order:
+// 0 = Auto (自动), 1 = Light (浅色), 2 = Dark (深色).
+func ThemeModeIndex(mode ThemeMode) int {
+	switch mode {
+	case ThemeLight:
+		return 1
+	case ThemeDark:
+		return 2
+	default:
+		return 0
+	}
+}
+
+// ThemeModeFromIndex maps a 3-way segmented control index back to ThemeMode.
+func ThemeModeFromIndex(idx int) ThemeMode {
+	switch idx {
+	case 1:
+		return ThemeLight
+	case 2:
+		return ThemeDark
+	default:
+		return ThemeAuto
+	}
+}
+
 // ProxyType defines supported proxy protocols.
 type ProxyType string
 

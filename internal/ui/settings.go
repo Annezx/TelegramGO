@@ -23,6 +23,20 @@ func settingsDialog(mgr *app.AccountManager) {
 	ui.Watch(mgr.State.CloseToTray.Get, func(enabled, _ bool) {
 		mgr.PersistCloseToTray(enabled)
 	})
+	themeIdx := ui.NewSignal(domain.ThemeModeIndex(mgr.State.ThemeMode.Peek()))
+	ui.Watch(themeIdx.Get, func(idx, _ int) {
+		next := domain.ThemeModeFromIndex(idx)
+		if mgr.State.ThemeMode.Peek() != next {
+			mgr.PersistThemeMode(next)
+			mgr.State.ThemeMode.Set(next)
+		}
+	})
+	ui.Watch(mgr.State.ThemeMode.Get, func(mode, _ domain.ThemeMode) {
+		idx := domain.ThemeModeIndex(mode)
+		if themeIdx.Peek() != idx {
+			themeIdx.Set(idx)
+		}
+	})
 
 	ui.Dialog(mgr.State.ShowSettings, func(panel ui.Element) {
 		tgSchemeRegistered := ui.NewSignal(queryTGURLScheme())
@@ -43,10 +57,9 @@ func settingsDialog(mgr *app.AccountManager) {
 				s.Gap(14),
 			))
 
-		// Dialog header: title, dark mode toggle, and subtle circular X close icon button.
+		// Dialog header: title and subtle circular X close icon button.
 		ui.Row().Style(s.Of(s.Width(s.Fill), s.Align(s.Center), s.Gap(12))).Children(func() {
 			ui.Text("TelegramGO 设置").Style(s.Of(s.FontSize(17), s.FontWeight(s.Bold), s.Grow(1)))
-			ui.Switch(mgr.State.DarkMode, "深色模式")
 			ui.ButtonBase().
 				Label("关闭设置").
 				Tooltip("关闭").
@@ -81,13 +94,30 @@ func settingsDialog(mgr *app.AccountManager) {
 				renderSettingsAccountsTab(mgr)
 				return
 			}
-			renderSettingsGeneralTab(mgr, hasStatus, tgSchemeRegistered)
+			renderSettingsGeneralTab(mgr, hasStatus, tgSchemeRegistered, themeIdx)
 		})
 	})
 }
 
-func renderSettingsGeneralTab(mgr *app.AccountManager, hasStatus *ui.Memo[bool], tgSchemeRegistered *ui.Signal[bool]) {
+func renderSettingsGeneralTab(mgr *app.AccountManager, hasStatus *ui.Memo[bool], tgSchemeRegistered *ui.Signal[bool], themeIdx *ui.Signal[int]) {
 	ui.Column().Style(s.Of(s.Width(s.Fill), s.Gap(12))).Children(func() {
+		// Appearance theme mode selector: Auto (follow OS), Light, or Dark.
+		ui.Row().Style(s.Of(s.Width(s.Fill), s.Align(s.Center), s.Gap(12))).Children(func() {
+			ui.Column().Style(s.Of(s.Grow(1), s.MinWidth(0), s.Gap(2))).Children(func() {
+				ui.Text("外观主题").Style(s.Of(s.FontSize(13), s.FontWeight(s.Semibold)))
+				ui.Text("自动跟随系统外观，或手动切换为浅色 / 深色模式").Style(s.Of(
+					s.FontSize(11),
+					s.TextColor(s.Palette.TextMuted),
+				))
+			})
+			ui.Segmented(themeIdx, "自动", "浅色", "深色").
+				FillEqually().
+				Label("外观主题选择").
+				Style(s.Of(s.Width(180), s.NoShrink(true)))
+		})
+
+		ui.Divider()
+
 		// Telegram API credentials section.
 		ui.Text("Telegram API 凭证（从 my.telegram.org 获取）").Style(s.Of(
 			s.FontSize(13),

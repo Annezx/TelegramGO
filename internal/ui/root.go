@@ -5,6 +5,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/Annezx/TelegramGO/internal/app"
+	"github.com/Annezx/TelegramGO/internal/domain"
 )
 
 // RootView builds the main TelegramGO native UI view for a MyGo window (or ui.NewTester).
@@ -12,7 +13,19 @@ func RootView(mgr *app.AccountManager) func() {
 	return func() {
 		ctx := ui.Current()
 		mgr.SetDispatcher(ctx)
-		ctx.SetThemes(appleLightTheme(), appleDarkTheme())
+
+		lightTheme := appleLightTheme()
+		darkTheme := appleDarkTheme()
+		ui.Watch(mgr.State.ThemeMode.Get, func(mode, _ domain.ThemeMode) {
+			switch mode {
+			case domain.ThemeLight:
+				ctx.SetTheme(lightTheme)
+			case domain.ThemeDark:
+				ctx.SetTheme(darkTheme)
+			default:
+				ctx.SetThemes(lightTheme, darkTheme)
+			}
+		})
 
 		// Let OS Vibrancy (Windows 11 Acrylic / macOS Vibrancy) show through wherever views are translucent.
 		vibrant := ctx.Vibrancy()

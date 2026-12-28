@@ -4,6 +4,10 @@ import (
 	"bytes"
 	"image/png"
 	"testing"
+
+	"github.com/egoist/mygo"
+
+	"github.com/Annezx/TelegramGO/internal/domain"
 )
 
 func TestBuildTrayIconPNGDownscalesForWindowsTray(t *testing.T) {
@@ -20,5 +24,23 @@ func TestBuildTrayIconPNGDownscalesForWindowsTray(t *testing.T) {
 	}
 	if appVersion != "1.0.2" {
 		t.Fatalf("expected appVersion 1.0.2, got %q", appVersion)
+	}
+}
+
+func TestMygoThemeSourceMapping(t *testing.T) {
+	cases := []struct {
+		mode domain.ThemeMode
+		want mygo.ThemeSource
+	}{
+		{domain.ThemeAuto, mygo.ThemeSystem},
+		{domain.ThemeLight, mygo.ThemeLight},
+		{domain.ThemeDark, mygo.ThemeDark},
+		{"", mygo.ThemeSystem},
+		{"unknown", mygo.ThemeSystem},
+	}
+	for _, tc := range cases {
+		if got := mygoThemeSource(tc.mode); got != tc.want {
+			t.Fatalf("mygoThemeSource(%q) = %q, want %q", tc.mode, got, tc.want)
+		}
 	}
 }

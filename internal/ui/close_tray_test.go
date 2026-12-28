@@ -8,6 +8,7 @@ import (
 
 	"github.com/Annezx/TelegramGO/internal/app"
 	"github.com/Annezx/TelegramGO/internal/backend/mock"
+	"github.com/Annezx/TelegramGO/internal/domain"
 	"github.com/Annezx/TelegramGO/internal/storage"
 	tgview "github.com/Annezx/TelegramGO/internal/ui"
 )
@@ -129,7 +130,7 @@ func TestUICloseConfirmationDialogAndDefaultMinimizeToTraySetting(t *testing.T) 
 
 	// 6. Turn CloseToTray back off in Settings -> confirmation dialog appears again -> verify "记住默认最小化到托盘" checkbox + dark mode + quit.
 	mgr.State.ShowSettings.Set(true)
-	mgr.State.DarkMode.Set(true)
+	mgr.State.ThemeMode.Set(domain.ThemeDark)
 	tester.Frame()
 	if err := tester.Click("关闭按钮默认最小化到托盘"); err != nil {
 		t.Fatalf("turn off CloseToTray switch: %v", err)

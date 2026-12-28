@@ -147,11 +147,7 @@ func main() {
 		return
 	}
 
-	if mgr.State.DarkMode.Peek() {
-		mygo.Theme.SetSource(mygo.ThemeDark)
-	} else {
-		mygo.Theme.SetSource(mygo.ThemeSystem)
-	}
+	mygo.Theme.SetSource(mygoThemeSource(mgr.State.ThemeMode.Peek()))
 
 	handleIncomingLink := func(raw string) {
 		mgr.RestoreFromTray()
@@ -257,13 +253,9 @@ func main() {
 			}
 		})
 
-		// Sync runtime theme switches with native window appearance.
-		ui.Watch(mgr.State.DarkMode.Get, func(dark, _ bool) {
-			if dark {
-				mygo.Theme.SetSource(mygo.ThemeDark)
-			} else {
-				mygo.Theme.SetSource(mygo.ThemeLight)
-			}
+		// Sync runtime theme switches (auto / light / dark) with native window appearance.
+		ui.Watch(mgr.State.ThemeMode.Get, func(mode, _ domain.ThemeMode) {
+			mygo.Theme.SetSource(mygoThemeSource(mode))
 		})
 
 		mgr.Start()
@@ -279,5 +271,16 @@ func main() {
 
 	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)
+	}
+}
+
+func mygoThemeSource(mode domain.ThemeMode) mygo.ThemeSource {
+	switch mode {
+	case domain.ThemeLight:
+		return mygo.ThemeLight
+	case domain.ThemeDark:
+		return mygo.ThemeDark
+	default:
+		return mygo.ThemeSystem
 	}
 }

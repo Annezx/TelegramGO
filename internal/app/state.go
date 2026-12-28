@@ -120,7 +120,7 @@ type RootState struct {
 	ShowSettings        *ui.Signal[bool]
 	ShowAddAccount      *ui.Signal[bool]
 	ShowCloseConfirm    *ui.Signal[bool]
-	DarkMode            *ui.Signal[bool]
+	ThemeMode           *ui.Signal[domain.ThemeMode]
 	CloseToTray         *ui.Signal[bool]
 	SplitSize           *ui.Signal[float32]
 	WindowMaximized     *ui.Signal[bool]
@@ -223,7 +223,7 @@ func NewRootState() *RootState {
 		ShowSettings:        ui.NewSignal(false),
 		ShowAddAccount:      ui.NewSignal(false),
 		ShowCloseConfirm:    ui.NewSignal(false),
-		DarkMode:            ui.NewSignal(false),
+		ThemeMode:           ui.NewSignal(domain.ThemeAuto),
 		CloseToTray:         ui.NewSignal(false),
 		SplitSize:           ui.NewSignal(float32(310)),
 		WindowMaximized:     ui.NewSignal(false),

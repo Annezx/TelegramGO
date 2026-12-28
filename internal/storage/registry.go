@@ -16,6 +16,7 @@ type GlobalConfig struct {
 	Accounts        []domain.AccountProfile `json:"accounts"`
 	Credentials     domain.APICredentials   `json:"credentials,omitempty"`
 	GlobalProxy     domain.ProxyConfig      `json:"global_proxy,omitempty"`
+	ThemeMode       domain.ThemeMode        `json:"theme_mode,omitempty"`
 	DarkMode        bool                    `json:"dark_mode"`
 	CloseToTray     bool                    `json:"close_to_tray"`
 }
