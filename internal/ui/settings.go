@@ -23,12 +23,13 @@ func settingsDialog(mgr *app.AccountManager) {
 
 	ui.Dialog(mgr.State.ShowSettings, func(panel ui.Element) {
 		tgSchemeRegistered := ui.NewSignal(queryTGURLScheme())
+		activeTab := ui.NewSignal(0)
 		mgr.RefreshCacheStats()
 
 		panel.
 			Material(glassMatPopover).
 			Style(s.Of(
-				s.Width(492),
+				s.Width(504),
 				s.MaxHeight(640),
 				s.Overflow(s.Scroll),
 				s.Padding(22),
@@ -36,19 +37,54 @@ func settingsDialog(mgr *app.AccountManager) {
 				s.BorderColor(colorPopoverBorder),
 				s.BorderWidth(1),
 				shadowFloatingPanel,
-				s.Gap(12),
+				s.Gap(14),
 			))
 
-		ui.Row().Style(s.Of(s.Width(s.Fill), s.Align(s.Center))).Children(func() {
+		// Dialog header: title, dark mode toggle, and subtle circular X close icon button.
+		ui.Row().Style(s.Of(s.Width(s.Fill), s.Align(s.Center), s.Gap(12))).Children(func() {
 			ui.Text("TelegramGO 设置").Style(s.Of(s.FontSize(17), s.FontWeight(s.Bold), s.Grow(1)))
 			ui.Switch(mgr.State.DarkMode, "深色模式")
-			ui.Button("关闭").OnClick(func() {
-				mgr.State.ShowSettings.Set(false)
-			})
+			ui.ButtonBase().
+				Label("关闭设置").
+				Tooltip("关闭").
+				Style(s.Of(
+					s.Size(28, 28),
+					s.NoShrink(true),
+					s.Radius(14),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.TextColor(s.Palette.TextMuted),
+					s.Hover(s.Of(
+						s.Background(colorHeaderBtnHover),
+						s.TextColor(s.Palette.Text),
+					)),
+					s.Pressed(s.Background(colorHeaderBtnPress)),
+				)).
+				OnClick(func() {
+					mgr.State.ShowSettings.Set(false)
+				}).
+				Children(func() {
+					ui.Icon(svgWindowClose).Style(s.Size(12, 12))
+				})
 		})
 
-		ui.Divider()
+		// Top-level segmented pagination separating general settings from multi-account management.
+		ui.Segmented(activeTab, "常规设置", "已登录账号").
+			FillEqually().
+			Label("设置分页")
 
+		ui.DynamicOn(activeTab.Get, func(tab int) {
+			if tab == 1 {
+				renderSettingsAccountsTab(mgr)
+				return
+			}
+			renderSettingsGeneralTab(mgr, hasStatus, tgSchemeRegistered)
+		})
+	})
+}
+
+func renderSettingsGeneralTab(mgr *app.AccountManager, hasStatus *ui.Memo[bool], tgSchemeRegistered *ui.Signal[bool]) {
+	ui.Column().Style(s.Of(s.Width(s.Fill), s.Gap(12))).Children(func() {
 		// Telegram API credentials section.
 		ui.Text("Telegram API 凭证（从 my.telegram.org 获取）").Style(s.Of(
 			s.FontSize(13),
@@ -172,46 +208,126 @@ func settingsDialog(mgr *app.AccountManager) {
 					mgr.ClearCache()
 				})
 		})
+	})
+}
 
-		ui.Divider()
-
-		// Multi-account overview.
-		ui.Row().Style(s.Of(s.Width(s.Fill), s.Align(s.Center))).Children(func() {
-			ui.Text("已登录账号（策略：仅活跃账号保活）").Style(s.Of(
-				s.FontSize(13),
-				s.FontWeight(s.Semibold),
-				s.Grow(1),
-			))
-			ui.Button("+ 添加账号").OnClick(func() {
+func renderSettingsAccountsTab(mgr *app.AccountManager) {
+	ui.Column().Style(s.Of(s.Width(s.Fill), s.MinHeight(340), s.Gap(12))).Children(func() {
+		ui.Row().Style(s.Of(s.Width(s.Fill), s.Align(s.Center), s.Gap(8))).Children(func() {
+			ui.Column().Style(s.Of(s.Grow(1), s.Gap(2))).Children(func() {
+				ui.Text("多账号管理").Style(s.Of(s.FontSize(14), s.FontWeight(s.Semibold)))
+				ui.Text("仅当前活跃账号保持长连接，其余账号自动休眠省电").Style(s.Of(
+					s.FontSize(11),
+					s.TextColor(s.Palette.TextMuted),
+				))
+			})
+			ui.PrimaryButton("+ 添加账号").OnClick(func() {
 				mgr.State.ShowSettings.Set(false)
 				mgr.OpenAddAccountModal()
 			})
 		})
 
-		ui.Column().Style(s.Of(s.Width(s.Fill), s.Gap(6))).Children(func() {
+		ui.Divider()
+
+		ui.Show(func() bool {
+			return len(mgr.State.Accounts.Get()) == 0
+		}, func() {
+			ui.Box().Style(s.Of(
+				s.Width(s.Fill),
+				s.Padding(28, 16),
+				s.Radius(12),
+				s.Background(s.Palette.SurfaceHover),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+			)).Children(func() {
+				ui.Text("尚未登录任何账号，点击右上角“+ 添加账号”登录").Style(s.Of(
+					s.FontSize(12),
+					s.TextColor(s.Palette.TextMuted),
+				))
+			})
+		})
+
+		ui.Column().Style(s.Of(s.Width(s.Fill), s.Gap(8))).Children(func() {
 			ui.For(mgr.State.Accounts, func(a domain.AccountProfile) domain.AccountID {
 				return a.ID
 			}, func(acc domain.AccountProfile) {
 				id := acc.ID
+				isActive := func() bool {
+					return mgr.State.ActiveAccountID.Get() == id
+				}
+				sub := accountSubtitle(acc)
+				conn := connectionLabel(acc.Connection)
+				detail := conn
+				if sub != "" && sub != conn {
+					detail = sub + " · " + conn
+				}
+
 				ui.Row().Style(s.Of(
 					s.Width(s.Fill),
-					s.Padding(8, 10),
-					s.Radius(8),
+					s.Padding(10, 12),
+					s.Radius(12),
 					s.Background(s.Palette.SurfaceHover),
+					s.BorderColor(colorCodeBorder),
+					s.BorderWidth(1),
 					s.Align(s.Center),
-					s.Gap(8),
+					s.Gap(10),
 				)).Children(func() {
-					ui.Column().Style(s.Of(s.Grow(1), s.Gap(2))).Children(func() {
-						ui.Text(acc.DisplayName()).Style(s.Of(s.FontSize(13), s.FontWeight(s.Semibold)))
-						ui.Text(connectionLabel(acc.Connection)).Style(s.Of(s.FontSize(11), s.TextColor(s.Palette.TextMuted)))
+					// Circular initial avatar badge matching the bottom account bar.
+					ui.Box().Style(s.Of(
+						s.Size(34, 34),
+						s.NoShrink(true),
+						s.Radius(17),
+						s.Background(parseHexOrBrand(acc.AvatarColor)),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+					)).Children(func() {
+						ui.Text(acc.Initials()).Style(s.Of(
+							s.TextColor(s.Hex("#FFFFFF")),
+							s.FontSize(12),
+							s.FontWeight(s.Bold),
+						))
 					})
-					ui.Button("切换").OnClick(func() {
-						mgr.SwitchAccount(id)
-						mgr.State.ShowSettings.Set(false)
+
+					ui.Column().Style(s.Of(s.Grow(1), s.MinWidth(0), s.Gap(2))).Children(func() {
+						ui.Row().Style(s.Of(s.Align(s.Center), s.Gap(6))).Children(func() {
+							ui.Text(acc.DisplayName()).Style(s.Of(
+								s.FontSize(13),
+								s.FontWeight(s.Semibold),
+								s.SingleLine(true),
+								s.Ellipsis("…"),
+							))
+							ui.Show(isActive, func() {
+								ui.Text("当前").Style(s.Of(
+									s.FontSize(10),
+									s.FontWeight(s.Semibold),
+									s.TextColor(colorBrand),
+									s.Padding(2, 6),
+									s.Radius(6),
+									s.Background(colorInlinePrimaryBg),
+									s.NoShrink(true),
+								))
+							})
+						})
+						ui.Text(detail).Style(s.Of(
+							s.FontSize(11),
+							s.TextColor(s.Palette.TextMuted),
+							s.SingleLine(true),
+							s.Ellipsis("…"),
+						))
 					})
-					ui.Button("退出").OnClick(func() {
-						mgr.LogoutAccount(id)
-					})
+
+					ui.Button("切换").
+						Label("切换账号 " + acc.DisplayName()).
+						Disabled(isActive).
+						OnClick(func() {
+							mgr.SwitchAccount(id)
+							mgr.State.ShowSettings.Set(false)
+						})
+					ui.Button("退出").
+						Label("退出账号 " + acc.DisplayName()).
+						OnClick(func() {
+							mgr.LogoutAccount(id)
+						})
 				})
 			})
 		})

@@ -273,11 +273,43 @@ func TestUISettingsClearCacheAndProgressiveVideoLightbox(t *testing.T) {
 		t.Fatalf("expected cleared CacheStatsText, got %q", got)
 	}
 
-	// Render Settings in Dark mode as well and close cleanly.
+	// Verify general tab hides "+ 添加账号" and uses the X icon close button ("关闭设置").
+	if _, ok := tester.Find("关闭设置"); !ok {
+		t.Fatalf("expected X icon close button '关闭设置' in Settings header")
+	}
+	if _, ok := tester.Find("+ 添加账号"); ok {
+		t.Fatalf("expected '+ 添加账号' to be in the '已登录账号' tab, not on '常规设置'")
+	}
+
+	// Switch to "已登录账号" tab -> accounts management appears while general tab controls hide.
+	if err := tester.Click("已登录账号"); err != nil {
+		t.Fatalf("click '已登录账号' tab: %v", err)
+	}
+	tester.Frame()
+	if _, ok := tester.Find("+ 添加账号"); !ok {
+		t.Fatalf("expected '+ 添加账号' button on '已登录账号' tab")
+	}
+	if _, ok := tester.Find("清除本地缓存"); ok {
+		t.Fatalf("expected '清除本地缓存' to be hidden on '已登录账号' tab")
+	}
+
+	// Render Accounts tab in Dark mode as well, switch back to 常规设置, then close via X button.
 	mgr.State.DarkMode.Set(true)
 	tester.Frame()
-	mgr.State.ShowSettings.Set(false)
+	if err := tester.Click("常规设置"); err != nil {
+		t.Fatalf("click '常规设置' tab: %v", err)
+	}
 	tester.Frame()
+	if _, ok := tester.Find("清除本地缓存"); !ok {
+		t.Fatalf("expected '清除本地缓存' after switching back to '常规设置' tab")
+	}
+	if err := tester.Click("关闭设置"); err != nil {
+		t.Fatalf("click X close button '关闭设置': %v", err)
+	}
+	tester.Frame()
+	if mgr.State.ShowSettings.Peek() {
+		t.Fatalf("expected ShowSettings=false after clicking X close button")
+	}
 
 	if memos := tester.DisposedMemos(); len(memos) > 0 {
 		t.Fatalf("unexpected disposed memos: %v", memos)
