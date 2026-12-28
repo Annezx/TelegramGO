@@ -216,7 +216,7 @@ func (m *AccountManager) startVoiceForMessage(msg domain.Message, seekFraction f
 	}
 	destPath := filepath.Join(rt.Cache.MediaDir(), sanitizeFileName(fileKey+".ogg"))
 	b := rt.Backend
-	mediaCopy := *msg.Media
+	mediaCopy := latestCachedMediaLocatorLocked(rt, peer, msg.ID, *msg.Media)
 	mediaCopy.FileKey = fileKey
 	m.mu.Unlock()
 
@@ -224,12 +224,13 @@ func (m *AccountManager) startVoiceForMessage(msg domain.Message, seekFraction f
 	m.goRun(func() {
 		ctx, cancel := context.WithTimeout(m.rootCtx, 45*time.Second)
 		defer cancel()
-		localPath, err := b.DownloadMedia(ctx, mediaCopy, destPath, func(p float64) {
+		localPath, _, err := m.downloadMediaWithFileRefRefresh(ctx, id, peer, b, msg, mediaCopy, destPath, func(p float64) {
 			m.updateMessageMediaProgress(id, peer, key, p, "", true, "")
 		})
 		if err != nil {
-			m.updateMessageMediaProgress(id, peer, key, 0, "", false, err.Error())
-			m.showNotice("语音下载失败：" + err.Error())
+			errMsg := formatMediaDownloadError(err)
+			m.updateMessageMediaProgress(id, peer, key, 0, "", false, errMsg)
+			m.showNotice("语音下载失败：" + errMsg)
 			return
 		}
 		var sizeBytes int64

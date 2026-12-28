@@ -96,7 +96,7 @@ func (m *AccountManager) DownloadFileToDownloads(msg domain.Message) {
 	}
 
 	b := rt.Backend
-	mediaCopy := *msg.Media
+	mediaCopy := latestCachedMediaLocatorLocked(rt, peer, msg.ID, *msg.Media)
 	mediaCopy.FileKey = fileKey
 	m.mu.Unlock()
 
@@ -151,13 +151,14 @@ func (m *AccountManager) DownloadFileToDownloads(msg domain.Message) {
 		ctx, cancel := context.WithTimeout(m.rootCtx, 10*time.Minute)
 		defer cancel()
 
-		downloadedPath, err := b.DownloadMedia(ctx, mediaCopy, partPath, func(p float64) {
+		downloadedPath, _, err := m.downloadMediaWithFileRefRefresh(ctx, id, peer, b, msg, mediaCopy, partPath, func(p float64) {
 			m.updateMessageMediaProgress(id, peer, msg.StableKey(), p, "", true, "")
 		})
 		if err != nil {
 			_ = os.Remove(partPath)
-			m.updateMessageMediaProgress(id, peer, msg.StableKey(), 0, "", false, err.Error())
-			m.showNotice("下载失败：" + err.Error())
+			errMsg := formatMediaDownloadError(err)
+			m.updateMessageMediaProgress(id, peer, msg.StableKey(), 0, "", false, errMsg)
+			m.showNotice("下载失败：" + errMsg)
 			return
 		}
 
@@ -263,6 +264,7 @@ func (m *AccountManager) updateMessageSavedPath(id domain.AccountID, peer domain
 		}
 	}
 	if changed {
+		m.setMediaRuntimeLocked(id, peer, stableKey, 1, false, "")
 		_ = rt.Cache.SaveMessages(peer, msgs)
 	}
 	stillActive := m.activeID == id
@@ -270,16 +272,8 @@ func (m *AccountManager) updateMessageSavedPath(id domain.AccountID, peer domain
 
 	if changed && stillActive {
 		m.post(func() {
-			if m.State.ActivePeer.Peek() == peer {
-				m.mu.Lock()
-				var latest []domain.Message
-				if rt, ok := m.runtimes[id]; ok && m.activeID == id && rt.Cache != nil {
-					latest = rt.Cache.Messages(peer)
-				}
-				m.mu.Unlock()
-				if latest != nil {
-					m.State.Messages.Set(latest)
-				}
+			if m.State.ActiveAccountID.Peek() == id && m.State.ActivePeer.Peek() == peer {
+				m.State.Messages.Set(m.latestCachedMessagesForActivePeer(id, peer, msgs))
 			}
 			if m.State.LightboxOpen.Peek() && m.State.LightboxMsgKey.Peek() == stableKey {
 				m.State.LightboxDownloading.Set(false)

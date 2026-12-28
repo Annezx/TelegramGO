@@ -546,7 +546,7 @@ func (m *AccountManager) downloadMediaToCache(id domain.AccountID, peer domain.P
 	safeName := sanitizeFileName(fileKey + ext)
 	destPath := filepath.Join(rt.Cache.MediaDir(), safeName)
 	b := rt.Backend
-	mediaCopy := *msg.Media
+	mediaCopy := latestCachedMediaLocatorLocked(rt, peer, msg.ID, *msg.Media)
 	mediaCopy.FileKey = fileKey
 	m.mu.Unlock()
 
@@ -577,14 +577,15 @@ func (m *AccountManager) downloadMediaToCache(id domain.AccountID, peer domain.P
 
 		ctx, cancel := context.WithTimeout(m.rootCtx, 2*time.Minute)
 		defer cancel()
-		localPath, err := b.DownloadMedia(ctx, mediaCopy, destPath, func(p float64) {
+		localPath, updatedMedia, err := m.downloadMediaWithFileRefRefresh(ctx, id, peer, b, msg, mediaCopy, destPath, func(p float64) {
 			m.updateMessageMediaProgress(id, peer, msg.StableKey(), p, "", true, "")
 		})
+		mediaCopy = updatedMedia
 		if err != nil {
 			m.mu.Lock()
 			m.mediaFailed[inFlightKey] = true
 			m.mu.Unlock()
-			m.updateMessageMediaProgress(id, peer, msg.StableKey(), 0, "", false, err.Error())
+			m.updateMessageMediaProgress(id, peer, msg.StableKey(), 0, "", false, formatMediaDownloadError(err))
 			return
 		}
 
@@ -682,7 +683,7 @@ func (m *AccountManager) downloadThumbnailToCache(id domain.AccountID, peer doma
 
 	destPath := filepath.Join(rt.Cache.MediaDir(), sanitizeFileName(thumbKey+".png"))
 	b := rt.Backend
-	mediaCopy := *msg.Media
+	mediaCopy := latestCachedMediaLocatorLocked(rt, peer, msg.ID, *msg.Media)
 	mediaCopy.ThumbFileKey = thumbKey
 	m.mu.Unlock()
 
@@ -717,7 +718,7 @@ func (m *AccountManager) downloadThumbnailToCache(id domain.AccountID, peer doma
 		if thumbPath == "" && mediaCopy.ThumbSize != "" {
 			ctx, cancel := context.WithTimeout(m.rootCtx, 30*time.Second)
 			defer cancel()
-			thumbPath, err = b.DownloadThumbnail(ctx, mediaCopy, destPath)
+			thumbPath, mediaCopy, err = m.downloadThumbnailWithFileRefRefresh(ctx, id, peer, b, msg, mediaCopy, destPath)
 		}
 		if err != nil || thumbPath == "" {
 			m.mu.Lock()
@@ -1041,16 +1042,8 @@ func (m *AccountManager) updateMessageThumbPath(id domain.AccountID, peer domain
 
 	if changed && stillActive {
 		m.post(func() {
-			if m.State.ActivePeer.Peek() == peer {
-				m.mu.Lock()
-				var latest []domain.Message
-				if rt, ok := m.runtimes[id]; ok && m.activeID == id && rt.Cache != nil {
-					latest = rt.Cache.Messages(peer)
-				}
-				m.mu.Unlock()
-				if latest != nil {
-					m.State.Messages.Set(latest)
-				}
+			if m.State.ActiveAccountID.Peek() == id && m.State.ActivePeer.Peek() == peer {
+				m.State.Messages.Set(m.latestCachedMessagesForActivePeer(id, peer, msgs))
 			}
 			if m.State.LightboxOpen.Peek() && m.State.LightboxMsgKey.Peek() == stableKey && m.State.LightboxThumbPath.Peek() == "" {
 				m.State.LightboxThumbPath.Set(thumbPath)
@@ -1084,6 +1077,7 @@ func (m *AccountManager) updateMessageMediaProgress(id domain.AccountID, peer do
 		}
 	}
 	if changed {
+		m.setMediaRuntimeLocked(id, peer, stableKey, progress, downloading, errText)
 		_ = rt.Cache.SaveMessages(peer, msgs)
 	}
 	stillActive := m.activeID == id
@@ -1091,16 +1085,8 @@ func (m *AccountManager) updateMessageMediaProgress(id domain.AccountID, peer do
 
 	if changed && stillActive {
 		m.post(func() {
-			if m.State.ActivePeer.Peek() == peer {
-				m.mu.Lock()
-				var latest []domain.Message
-				if rt, ok := m.runtimes[id]; ok && m.activeID == id && rt.Cache != nil {
-					latest = rt.Cache.Messages(peer)
-				}
-				m.mu.Unlock()
-				if latest != nil {
-					m.State.Messages.Set(latest)
-				}
+			if m.State.ActiveAccountID.Peek() == id && m.State.ActivePeer.Peek() == peer {
+				m.State.Messages.Set(m.latestCachedMessagesForActivePeer(id, peer, msgs))
 			}
 			if m.State.LightboxOpen.Peek() && m.State.LightboxMsgKey.Peek() == stableKey {
 				m.State.LightboxDownloading.Set(downloading)
@@ -1154,6 +1140,10 @@ func (m *AccountManager) OpenMediaLightbox(msg domain.Message) {
 			title = "图片预览"
 		}
 	}
+	errText := media.Error
+	if needsDownload {
+		errText = ""
+	}
 	m.post(func() {
 		m.State.LightboxKind.Set(kind)
 		m.State.LightboxMsgKey.Set(msg.StableKey())
@@ -1162,7 +1152,7 @@ func (m *AccountManager) OpenMediaLightbox(msg domain.Message) {
 		m.State.LightboxTitle.Set(title)
 		m.State.LightboxCaption.Set(msg.Text)
 		m.State.LightboxDuration.Set(media.Duration)
-		m.State.LightboxError.Set(media.Error)
+		m.State.LightboxError.Set(errText)
 		m.State.LightboxDownloading.Set(media.Downloading || needsDownload)
 		if displayPath != "" {
 			m.State.LightboxProgress.Set(1)

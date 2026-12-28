@@ -365,6 +365,7 @@ func (m *AccountManager) loadHistoryAsync(id domain.AccountID, peer domain.PeerK
 		}
 
 		_ = rt.Cache.SaveMessages(peer, merged)
+		m.clearMediaFailedForMessagesLocked(id, msgs)
 		latestDlg, _ := m.findDialogSnapshotLocked(rt, peer)
 		lastMsgID := max(dlg.LastMessageID, latestDlg.LastMessageID)
 		stillActive := m.activeID == id
@@ -423,7 +424,9 @@ func (m *AccountManager) latestCachedMessagesForActivePeer(id domain.AccountID, 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if rt, ok := m.runtimes[id]; ok && m.activeID == id && rt.Cache != nil {
-		return rt.Cache.Messages(peer)
+		msgs := rt.Cache.Messages(peer)
+		m.applyMediaRuntimeLocked(id, peer, msgs)
+		return msgs
 	}
 	return fallback
 }
@@ -519,6 +522,7 @@ func (m *AccountManager) LoadOlderHistory() {
 
 		merged := mergeChronologicalMessages(freshOlder, existing)
 		_ = rt.Cache.SaveMessages(peer, merged)
+		m.clearMediaFailedForMessagesLocked(id, freshOlder)
 		stillActive := m.activeID == id
 		m.mu.Unlock()
 
@@ -635,6 +639,7 @@ func (m *AccountManager) LoadNewerHistory() {
 		existing := rt.Cache.Messages(peer)
 		merged := mergeChronologicalMessages(existing, freshNewer)
 		_ = rt.Cache.SaveMessages(peer, merged)
+		m.clearMediaFailedForMessagesLocked(id, freshNewer)
 		latestDlg, _ := m.findDialogSnapshotLocked(rt, peer)
 		lastMsgID := max(dlg.LastMessageID, latestDlg.LastMessageID)
 		stillActive := m.activeID == id
@@ -729,6 +734,7 @@ func (m *AccountManager) JumpToLatest() {
 			merged = mergeChronologicalMessages(msgs)
 		}
 		_ = rt.Cache.SaveMessages(peer, merged)
+		m.clearMediaFailedForMessagesLocked(id, msgs)
 		stillActive := m.activeID == id
 		m.mu.Unlock()
 

@@ -70,6 +70,7 @@ type AccountManager struct {
 	avatarInFlight    map[string]bool
 	mediaInFlight     map[string]bool
 	mediaFailed       map[string]bool
+	mediaRuntime      map[string]mediaRuntimeStatus
 	mediaPrefetchSem  chan struct{}
 	pendingTGLink     string
 	nextLocalID       atomic.Int64
@@ -150,6 +151,7 @@ func NewAccountManager(opts ManagerOptions) (*AccountManager, error) {
 		avatarInFlight:     make(map[string]bool),
 		mediaInFlight:      make(map[string]bool),
 		mediaFailed:        make(map[string]bool),
+		mediaRuntime:       make(map[string]mediaRuntimeStatus),
 		mediaPrefetchSem:   make(chan struct{}, 4),
 		rootCtx:            ctx,
 		rootCancel:         cancel,
