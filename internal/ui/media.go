@@ -721,14 +721,37 @@ func imageLightboxDialog(mgr *app.AccountManager) {
 				})
 			})
 
+			// Streaming cache progress pill when playing a video progressively ("边下边播").
 			ui.Show(func() bool {
-				return mgr.State.LightboxPath.Get() != ""
+				return mgr.State.LightboxStreamURL.Get() != "" && mgr.State.LightboxDownloading.Get()
+			}, func() {
+				ui.Text(func() string {
+					pct := int(math.Round(mgr.State.LightboxProgress.Get() * 100))
+					return fmt.Sprintf("边下边播 · 已缓存 %d%%", pct)
+				}).Label("边下边播缓冲状态").Style(s.Of(
+					s.FontSize(11),
+					s.FontWeight(s.Semibold),
+					s.TextColor(colorBrand),
+					s.Padding(4, 10),
+					s.Radius(10),
+					s.Background(colorInlinePrimaryBg),
+					s.NoShrink(true),
+				))
+			})
+
+			ui.Show(func() bool {
+				return mgr.State.LightboxPath.Get() != "" || mgr.State.LightboxStreamURL.Get() != ""
 			}, func() {
 				ui.Button("保存到下载").
 					Label("保存到下载文件夹").
 					OnClick(func() {
 						mgr.SaveLightboxMediaToDownloads()
 					})
+			})
+
+			ui.Show(func() bool {
+				return mgr.State.LightboxPath.Get() != ""
+			}, func() {
 				ui.Button(func() string {
 					if mgr.State.LightboxKind.Get() == domain.MediaVideo {
 						return "外部播放"
@@ -758,11 +781,16 @@ func imageLightboxDialog(mgr *app.AccountManager) {
 				})
 		})
 
-		// Main preview stage.
+		// Main preview stage: prefer LightboxStreamURL while streaming so background caching hitting 100%
+		// (setting LightboxPath) never destroys or restarts the active video player back to 0:00.
 		stageKey := func() lightboxStageKey {
+			source := mgr.State.LightboxStreamURL.Get()
+			if source == "" {
+				source = mgr.State.LightboxPath.Get()
+			}
 			return lightboxStageKey{
 				Kind: mgr.State.LightboxKind.Get(),
-				Path: mgr.State.LightboxPath.Get(),
+				Path: source,
 			}
 		}
 
@@ -874,9 +902,10 @@ func renderLightboxImageStage(mgr *app.AccountManager, path string, zoom *ui.Sig
 }
 
 func renderLightboxVideoStage(mgr *app.AccountManager, path string) {
+	isStream := strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://")
 	player, err := openMediaVideoPlayer(path)
 	if err != nil || player == nil {
-		// Graceful fallback (e.g. Linux environment without GStreamer): show poster + system open button.
+		// Graceful fallback (e.g. Linux environment without GStreamer): show poster, background cache progress, and system open button.
 		ui.Column().Style(s.Of(
 			s.Width(s.Fill),
 			s.Height(420),
@@ -889,16 +918,37 @@ func renderLightboxVideoStage(mgr *app.AccountManager, path string) {
 		)).Children(func() {
 			if thumb := mgr.State.LightboxThumbPath.Peek(); thumb != "" {
 				if bmp, berr := mgr.LoadBitmap(thumb, 720); berr == nil && bmp != nil {
-					ui.Image(bmp).Fit(ui.Contain).Style(s.Of(s.MaxWidth(640), s.MaxHeight(260), s.Radius(10)))
+					ui.Image(bmp).Fit(ui.Contain).Style(s.Of(s.MaxWidth(640), s.MaxHeight(240), s.Radius(10)))
 				}
 			}
-			msg := "当前系统不支持内嵌解码此视频格式，可使用系统播放器打开"
-			if err != nil {
-				msg = fmt.Sprintf("%s（%v）", msg, err)
-			}
-			ui.Text(msg).Style(s.Of(s.FontSize(12), s.TextColor(s.Hex("#CBD5E1"))))
-			ui.PrimaryButton("用系统播放器打开").OnClick(func() {
-				_ = mygo.Shell.OpenPath(path)
+			ui.Text(func() string {
+				if isStream && mgr.State.LightboxPath.Get() == "" {
+					pct := int(math.Round(mgr.State.LightboxProgress.Get() * 100))
+					return fmt.Sprintf("当前系统不支持内嵌流式解码，正在后台缓存视频… %d%%", pct)
+				}
+				msg := "当前系统不支持内嵌解码此视频格式，可使用系统播放器打开"
+				if err != nil {
+					msg = fmt.Sprintf("%s（%v）", msg, err)
+				}
+				return msg
+			}).Style(s.Of(s.FontSize(12), s.TextColor(s.Hex("#CBD5E1"))))
+			ui.Show(func() bool {
+				return isStream && mgr.State.LightboxPath.Get() == "" && mgr.State.LightboxDownloading.Get()
+			}, func() {
+				ui.ProgressBar(mgr.State.LightboxProgress).Style(s.Of(s.Width(280), s.Height(6), s.TextColor(colorBrand)))
+			})
+			ui.Show(func() bool {
+				return !isStream || mgr.State.LightboxPath.Get() != ""
+			}, func() {
+				ui.PrimaryButton("用系统播放器打开").OnClick(func() {
+					openTarget := path
+					if isStream {
+						openTarget = mgr.State.LightboxPath.Peek()
+					}
+					if openTarget != "" {
+						_ = mygo.Shell.OpenPath(openTarget)
+					}
+				})
 			})
 		})
 		return
@@ -1093,10 +1143,15 @@ func renderLightboxVideoStage(mgr *app.AccountManager, path string) {
 	})
 }
 
-// openMediaVideoPlayer opens GIF, APNG, animated WebP, and WebM (VP8/VP9 + alpha) clips with
-// pure-Go decoders (working identically across Windows, macOS, and Linux without external codecs),
-// and opens MP4/MOV/MKV/AVI videos with MyGo's native GPU media framework.
+// openMediaVideoPlayer opens HTTP/HTTPS progressive streams via MyGo's native GPU media framework
+// (video.OpenURL), opens GIF, APNG, animated WebP, and WebM (VP8/VP9 + alpha) clips with pure-Go
+// decoders (working identically across Windows, macOS, and Linux without external codecs), and opens
+// local MP4/MOV/MKV/AVI videos with MyGo's native GPU media framework.
 func openMediaVideoPlayer(path string) (*ui.VideoPlayer, error) {
+	if strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://") {
+		return video.OpenURL(path)
+	}
+
 	header := make([]byte, 16)
 	f, err := os.Open(path)
 	if err != nil {

@@ -113,6 +113,12 @@ type Backend interface {
 	DeleteOrLeaveDialog(ctx context.Context, peer domain.PeerKey, revoke bool) error
 }
 
+// MediaChunkReader is optionally implemented by backends that support aligned random-access
+// chunk reads (MTProto upload.getFile) for progressive "download-while-playing" video streaming.
+type MediaChunkReader interface {
+	ReadMediaChunk(ctx context.Context, media domain.MediaAttachment, offset int64, limit int) ([]byte, error)
+}
+
 // Config passes per-account runtime dependencies to a Backend Factory.
 type Config struct {
 	Account      domain.AccountProfile

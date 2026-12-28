@@ -89,6 +89,10 @@ type AccountManager struct {
 	voiceMu           sync.Mutex
 	voicePlay         *voicePlaybackSession
 	voiceRec          *voiceRecordSession
+	streamMu          sync.Mutex
+	streamSrv         *videoStreamServer
+	activeStreamToken string
+	clearingCache     atomic.Bool
 	rootCtx           context.Context
 	rootCancel        context.CancelFunc
 	closed            bool
@@ -303,6 +307,7 @@ func (m *AccountManager) Close() {
 	m.mu.Unlock()
 	m.CancelVoiceRecording()
 	m.StopVoicePlayback()
+	m.closeVideoStreamServer()
 	m.wg.Wait()
 
 	m.mu.Lock()
@@ -338,6 +343,7 @@ func (m *AccountManager) goRun(fn func()) {
 func (m *AccountManager) SwitchAccount(targetID domain.AccountID) {
 	m.CancelVoiceRecording()
 	m.StopVoicePlayback()
+	m.stopActiveVideoStream()
 	m.mu.Lock()
 	target, ok := m.runtimes[targetID]
 	if !ok {
@@ -444,6 +450,10 @@ func (m *AccountManager) SwitchAccount(targetID domain.AccountID) {
 		m.State.PendingFileThumb.Set("")
 		m.State.LightboxOpen.Set(false)
 		m.State.LightboxMsgKey.Set(0)
+		m.State.LightboxPath.Set("")
+		m.State.LightboxStreamURL.Set("")
+		m.State.LightboxDownloading.Set(false)
+		m.State.LightboxError.Set("")
 		m.State.HighlightedMsgID.Set(0)
 		m.State.ActiveBotInfo.Set(nil)
 		m.State.ReplyKeyboard.Set(nil)

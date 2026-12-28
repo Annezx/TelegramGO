@@ -100,6 +100,7 @@ type RootState struct {
 	LightboxOpen        *ui.Signal[bool]
 	LightboxKind        *ui.Signal[domain.MediaKind]
 	LightboxPath        *ui.Signal[string]
+	LightboxStreamURL   *ui.Signal[string]
 	LightboxThumbPath   *ui.Signal[string]
 	LightboxTitle       *ui.Signal[string]
 	LightboxCaption     *ui.Signal[string]
@@ -136,7 +137,7 @@ type RootState struct {
 	RecordingDuration  *ui.Signal[float64]
 	RecordingLevels    *ui.Signal[[]float32]
 
-	// Settings form signals.
+	// Settings form & storage cache signals.
 	APIIDInput      *ui.Signal[string]
 	APIHashInput    *ui.Signal[string]
 	ProxyTypeInput  *ui.Signal[string]
@@ -145,6 +146,8 @@ type RootState struct {
 	ProxyUserInput  *ui.Signal[string]
 	ProxyPassInput  *ui.Signal[string]
 	SettingsMessage *ui.Signal[string]
+	CacheStatsText  *ui.Signal[string]
+	ClearingCache   *ui.Signal[bool]
 }
 
 // NewRootState initializes all MyGo UI signals with sensible defaults.
@@ -198,6 +201,7 @@ func NewRootState() *RootState {
 		LightboxOpen:        ui.NewSignal(false),
 		LightboxKind:        ui.NewSignal(domain.MediaPhoto),
 		LightboxPath:        ui.NewSignal(""),
+		LightboxStreamURL:   ui.NewSignal(""),
 		LightboxThumbPath:   ui.NewSignal(""),
 		LightboxTitle:       ui.NewSignal(""),
 		LightboxCaption:     ui.NewSignal(""),
@@ -240,6 +244,8 @@ func NewRootState() *RootState {
 		ProxyUserInput:  ui.NewSignal(""),
 		ProxyPassInput:  ui.NewSignal(""),
 		SettingsMessage: ui.NewSignal(""),
+		CacheStatsText:  ui.NewSignal("本地媒体缓存：正在统计…"),
+		ClearingCache:   ui.NewSignal(false),
 	}
 }
 

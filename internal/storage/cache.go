@@ -613,3 +613,227 @@ func (c *AccountCache) PruneMediaLRU(maxBytes int64) error {
 	}
 	return nil
 }
+
+// CacheStats summarizes disk usage for an account's local media cache directory and SQLite database.
+type CacheStats struct {
+	MediaBytes int64
+	MediaFiles int
+	DBBytes    int64
+}
+
+// WalkMediaDirStats calculates total byte size and regular file count inside a media cache directory.
+func WalkMediaDirStats(mediaDir string) (totalBytes int64, fileCount int) {
+	if mediaDir == "" {
+		return 0, 0
+	}
+	_ = filepath.WalkDir(mediaDir, func(_ string, d os.DirEntry, err error) error {
+		if err != nil || d == nil || d.IsDir() {
+			return nil
+		}
+		if info, ierr := d.Info(); ierr == nil && info.Mode().IsRegular() {
+			totalBytes += info.Size()
+			fileCount++
+		}
+		return nil
+	})
+	return totalBytes, fileCount
+}
+
+// ClearMediaDirFiles removes all cached files inside mediaDir while preserving mediaDir itself.
+func ClearMediaDirFiles(mediaDir string) (freedBytes int64, removedFiles int, err error) {
+	if mediaDir == "" {
+		return 0, 0, nil
+	}
+	entries, rerr := os.ReadDir(mediaDir)
+	if rerr != nil {
+		if os.IsNotExist(rerr) {
+			_ = os.MkdirAll(mediaDir, 0o700)
+			return 0, 0, nil
+		}
+		return 0, 0, rerr
+	}
+	var firstErr error
+	for _, entry := range entries {
+		full := filepath.Join(mediaDir, entry.Name())
+		if entry.IsDir() {
+			subBytes, subFiles := WalkMediaDirStats(full)
+			if rmErr := os.RemoveAll(full); rmErr != nil {
+				if firstErr == nil {
+					firstErr = rmErr
+				}
+				continue
+			}
+			freedBytes += subBytes
+			removedFiles += subFiles
+			continue
+		}
+		var sz int64
+		if info, ierr := entry.Info(); ierr == nil {
+			sz = info.Size()
+		}
+		if rmErr := os.Remove(full); rmErr != nil {
+			if firstErr == nil {
+				firstErr = rmErr
+			}
+			continue
+		}
+		freedBytes += sz
+		removedFiles++
+	}
+	return freedBytes, removedFiles, firstErr
+}
+
+// MediaCacheStats reports local media cache file size, file count, and SQLite cache DB size.
+func (c *AccountCache) MediaCacheStats() CacheStats {
+	c.mu.Lock()
+	mediaDir := c.mediaDir
+	accountDir := c.accountDir
+	c.mu.Unlock()
+
+	mediaBytes, mediaFiles := WalkMediaDirStats(mediaDir)
+	var dbBytes int64
+	for _, name := range []string{"cache.db", "cache.db-wal", "cache.db-shm"} {
+		if info, err := os.Stat(filepath.Join(accountDir, name)); err == nil && !info.IsDir() {
+			dbBytes += info.Size()
+		}
+	}
+	return CacheStats{
+		MediaBytes: mediaBytes,
+		MediaFiles: mediaFiles,
+		DBBytes:    dbBytes,
+	}
+}
+
+// ClearMediaCache deletes all cached media files inside this account's media/ directory, clears the
+// media_files LRU index and cached-media path references in dialogs/messages, and compacts cache.db.
+// It strictly preserves login sessions, peers.access_hash, drafts, update checkpoints, and any user
+// files saved outside mediaDir (such as OS Downloads SavedPath).
+func (c *AccountCache) ClearMediaCache() (freedBytes int64, removedFiles int, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	freedBytes, removedFiles, removeErr := ClearMediaDirFiles(c.mediaDir)
+	if c.db == nil {
+		return freedBytes, removedFiles, removeErr
+	}
+
+	tx, txErr := c.db.Begin()
+	if txErr != nil {
+		if removeErr != nil {
+			return freedBytes, removedFiles, removeErr
+		}
+		return freedBytes, removedFiles, txErr
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, e := tx.Exec(`DELETE FROM media_files`); e != nil {
+		return freedBytes, removedFiles, e
+	}
+	_, _ = tx.Exec(`UPDATE peers SET avatar_path = '' WHERE avatar_path != ''`)
+
+	// Clear cached dialog avatar paths that resided in mediaDir (or no longer exist on disk).
+	type dialogRow struct {
+		peerKey string
+		raw     string
+	}
+	var dialogRows []dialogRow
+	if rows, qerr := tx.Query(`SELECT peer_key, payload_json FROM dialogs`); qerr == nil {
+		for rows.Next() {
+			var dr dialogRow
+			if rows.Scan(&dr.peerKey, &dr.raw) == nil {
+				dialogRows = append(dialogRows, dr)
+			}
+		}
+		rows.Close()
+	}
+	for _, dr := range dialogRows {
+		var d domain.Dialog
+		if json.Unmarshal([]byte(dr.raw), &d) != nil || d.AvatarLocalPath == "" {
+			continue
+		}
+		if pathInsideDir(d.AvatarLocalPath, c.mediaDir) || !regularFileExists(d.AvatarLocalPath) {
+			d.AvatarLocalPath = ""
+			if updated, merr := json.Marshal(d); merr == nil {
+				_, _ = tx.Exec(`UPDATE dialogs SET payload_json = ? WHERE peer_key = ?`, string(updated), dr.peerKey)
+			}
+		}
+	}
+
+	// Clear cached media/thumbnail paths in messages strictly when they point inside mediaDir,
+	// preserving user-saved Downloads files (SavedPath and LocalPath outside mediaDir).
+	type msgRow struct {
+		peerKey   string
+		stableKey int64
+		raw       string
+	}
+	var msgRows []msgRow
+	if rows, qerr := tx.Query(`SELECT peer_key, stable_key, payload_json FROM messages`); qerr == nil {
+		for rows.Next() {
+			var mr msgRow
+			if rows.Scan(&mr.peerKey, &mr.stableKey, &mr.raw) == nil {
+				msgRows = append(msgRows, mr)
+			}
+		}
+		rows.Close()
+	}
+	for _, mr := range msgRows {
+		var m domain.Message
+		if json.Unmarshal([]byte(mr.raw), &m) != nil || m.Media == nil {
+			continue
+		}
+		changed := false
+		if m.Media.ThumbLocalPath != "" && (pathInsideDir(m.Media.ThumbLocalPath, c.mediaDir) || !regularFileExists(m.Media.ThumbLocalPath)) {
+			m.Media.ThumbLocalPath = ""
+			changed = true
+		}
+		if m.Media.LocalPath != "" && pathInsideDir(m.Media.LocalPath, c.mediaDir) {
+			m.Media.LocalPath = ""
+			if m.Media.SavedPath == "" {
+				m.Media.Progress = 0
+			}
+			changed = true
+		}
+		if changed {
+			if updated, merr := json.Marshal(m); merr == nil {
+				_, _ = tx.Exec(
+					`UPDATE messages SET payload_json = ? WHERE peer_key = ? AND stable_key = ?`,
+					string(updated), mr.peerKey, mr.stableKey,
+				)
+			}
+		}
+	}
+
+	if cerr := tx.Commit(); cerr != nil {
+		if removeErr != nil {
+			return freedBytes, removedFiles, removeErr
+		}
+		return freedBytes, removedFiles, cerr
+	}
+
+	// Best-effort WAL truncate & SQLite compaction to reclaim freed disk pages.
+	_, _ = c.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
+	_, _ = c.db.Exec(`VACUUM;`)
+
+	return freedBytes, removedFiles, removeErr
+}
+
+func pathInsideDir(path, dir string) bool {
+	if path == "" || dir == "" {
+		return false
+	}
+	absPath, err1 := filepath.Abs(path)
+	absDir, err2 := filepath.Abs(dir)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absDir, absPath)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func regularFileExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}

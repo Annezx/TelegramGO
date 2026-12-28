@@ -9,19 +9,28 @@ import (
 	"github.com/Annezx/TelegramGO/internal/domain"
 )
 
-// settingsDialog configures Telegram API credentials, proxy settings, tg:// URL scheme, and logged-in accounts.
+// queryTGURLScheme checks OS tg:// URL scheme registration (overridden in headless UI tests where
+// mygo.App.Run() is not running, avoiding onMain deadlock).
+var queryTGURLScheme = func() bool {
+	return mygo.App.IsURLSchemeRegistered("tg")
+}
+
+// settingsDialog configures Telegram API credentials, proxy settings, tg:// URL scheme, cache, and logged-in accounts.
 func settingsDialog(mgr *app.AccountManager) {
 	hasStatus := ui.NewMemo(func() bool {
 		return mgr.State.SettingsMessage.Get() != ""
 	})
 
 	ui.Dialog(mgr.State.ShowSettings, func(panel ui.Element) {
-		tgSchemeRegistered := ui.NewSignal(mygo.App.IsURLSchemeRegistered("tg"))
+		tgSchemeRegistered := ui.NewSignal(queryTGURLScheme())
+		mgr.RefreshCacheStats()
 
 		panel.
 			Material(glassMatPopover).
 			Style(s.Of(
 				s.Width(492),
+				s.MaxHeight(640),
+				s.Overflow(s.Scroll),
 				s.Padding(22),
 				s.Radius(18),
 				s.BorderColor(colorPopoverBorder),
@@ -137,6 +146,31 @@ func settingsDialog(mgr *app.AccountManager) {
 					mgr.State.SettingsMessage.Set("已注册系统 tg:// 短链协议")
 				}
 			})
+		})
+
+		ui.Divider()
+
+		// Local media cache usage and one-click clear cache.
+		ui.Row().Style(s.Of(s.Width(s.Fill), s.Align(s.Center), s.Gap(8))).Children(func() {
+			ui.Column().Style(s.Of(s.Grow(1), s.Gap(2))).Children(func() {
+				ui.Text("存储与缓存").Style(s.Of(s.FontSize(13), s.FontWeight(s.Semibold)))
+				ui.Text(mgr.State.CacheStatsText).Style(s.Of(s.FontSize(12), s.TextColor(s.Palette.Text)))
+				ui.Text("清除图片、视频流缓冲与缩略图缓存，不会退出账号或删除“下载”文件夹中的文件").Style(s.Of(
+					s.FontSize(11),
+					s.TextColor(s.Palette.TextMuted),
+				))
+			})
+			ui.Button(func() string {
+				if mgr.State.ClearingCache.Get() {
+					return "清理中…"
+				}
+				return "清除缓存"
+			}).
+				Label("清除本地缓存").
+				Disabled(mgr.State.ClearingCache).
+				OnClick(func() {
+					mgr.ClearCache()
+				})
 		})
 
 		ui.Divider()

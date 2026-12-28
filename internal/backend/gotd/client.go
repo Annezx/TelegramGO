@@ -1216,30 +1216,79 @@ func (c *Client) SendVoice(ctx context.Context, peer domain.PeerKey, filePath st
 	}, nil
 }
 
-// DownloadMedia streams a photo, video, or document from Telegram to destPath using gotd's FileDC downloader.
-func (c *Client) DownloadMedia(ctx context.Context, media domain.MediaAttachment, destPath string, onProgress func(float64)) (string, error) {
-	var loc tg.InputFileLocationClass
+func mediaInputLocation(media domain.MediaAttachment) (tg.InputFileLocationClass, error) {
 	if media.Kind == domain.MediaPhoto && !media.IsDocument {
 		if media.FileID == 0 {
-			return "", errors.New("缺少照片定位信息")
+			return nil, errors.New("缺少照片定位信息")
 		}
-		loc = &tg.InputPhotoFileLocation{
+		return &tg.InputPhotoFileLocation{
 			ID:            media.FileID,
 			AccessHash:    media.AccessHash,
 			FileReference: media.FileReference,
 			ThumbSize:     media.ThumbSize,
-		}
-	} else {
-		if media.FileID == 0 {
-			return "", errors.New("缺少文件定位信息")
-		}
-		loc = &tg.InputDocumentFileLocation{
-			ID:            media.FileID,
-			AccessHash:    media.AccessHash,
-			FileReference: media.FileReference,
-		}
+		}, nil
+	}
+	if media.FileID == 0 {
+		return nil, errors.New("缺少文件定位信息")
+	}
+	return &tg.InputDocumentFileLocation{
+		ID:            media.FileID,
+		AccessHash:    media.AccessHash,
+		FileReference: media.FileReference,
+	}, nil
+}
+
+// DownloadMedia streams a photo, video, or document from Telegram to destPath using gotd's FileDC downloader.
+func (c *Client) DownloadMedia(ctx context.Context, media domain.MediaAttachment, destPath string, onProgress func(float64)) (string, error) {
+	loc, err := mediaInputLocation(media)
+	if err != nil {
+		return "", err
 	}
 	return c.downloadLocation(ctx, loc, media.DCID, media.SizeBytes, destPath, onProgress)
+}
+
+// ReadMediaChunk reads a single 4 KiB-aligned chunk via MTProto upload.getFile (Precise=true)
+// using gotd's pooled FileDC invoker with automatic FILE_MIGRATE redirection, enabling
+// progressive "download-while-playing" video streaming and instant timeline seeking.
+func (c *Client) ReadMediaChunk(ctx context.Context, media domain.MediaAttachment, offset int64, limit int) ([]byte, error) {
+	if offset < 0 || limit <= 0 {
+		return nil, errors.New("无效的媒体分片范围")
+	}
+	loc, err := mediaInputLocation(media)
+	if err != nil {
+		return nil, err
+	}
+	api, err := c.fileAPI(ctx, media.DCID)
+	if err != nil {
+		return nil, err
+	}
+	req := &tg.UploadGetFileRequest{
+		Precise:  true,
+		Location: loc,
+		Offset:   offset,
+		Limit:    limit,
+	}
+	res, err := api.UploadGetFile(ctx, req)
+	if err != nil {
+		if rpcErr, ok := tgerr.AsType(err, "FILE_MIGRATE"); ok && rpcErr.Argument > 0 {
+			if cli, _, cerr := c.waitReadyClient(ctx); cerr == nil && cli != nil {
+				if inv, dcErr := cli.FileDC(ctx, rpcErr.Argument); dcErr == nil && inv != nil {
+					res, err = tg.NewClient(inv).UploadGetFile(ctx, req)
+				}
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	switch f := res.(type) {
+	case *tg.UploadFile:
+		return f.Bytes, nil
+	case *tg.UploadFileCDNRedirect:
+		return nil, errors.New("暂不支持 CDN 重定向分片流，回退为完整下载")
+	default:
+		return nil, errors.New("未知的 upload.getFile 响应类型")
+	}
 }
 
 // DownloadThumbnail downloads a lightweight preview frame (e.g., video poster thumbnail) from Telegram.

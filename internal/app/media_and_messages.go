@@ -1101,8 +1101,8 @@ func (m *AccountManager) updateMessageMediaProgress(id domain.AccountID, peer do
 }
 
 // OpenMediaLightbox opens the unified photo/sticker/video preview lightbox for a chat message.
-// If the full image or video is not yet downloaded locally, it opens immediately with poster/progress
-// and starts a priority cache download in the background.
+// For streamable uncached videos (MP4/MOV/MKV/AVI) when the backend supports random-access chunks,
+// it immediately launches a local HTTP Range progressive stream ("边下边播") while caching in the background.
 func (m *AccountManager) OpenMediaLightbox(msg domain.Message) {
 	if msg.Media == nil {
 		return
@@ -1120,13 +1120,37 @@ func (m *AccountManager) OpenMediaLightbox(msg domain.Message) {
 		return
 	}
 
+	m.stopActiveVideoStream()
+
 	localPath := media.LocalPath
 	if localPath != "" {
 		if _, err := os.Stat(localPath); err != nil {
 			localPath = ""
 		}
 	}
-	needsDownload := localPath == "" && !media.Downloading && !(media.IsTGS() && media.ThumbLocalPath != "")
+	peer := msg.Peer
+	if peer.IsZero() {
+		peer = m.State.ActivePeer.Peek()
+	}
+	m.mu.Lock()
+	id := m.activeID
+	if localPath == "" && media.FileKey != "" {
+		if rt, ok := m.runtimes[id]; ok && rt.Cache != nil {
+			if cachedPath, found := rt.Cache.LookupMedia(media.FileKey); found {
+				localPath = cachedPath
+			}
+		}
+	}
+	m.mu.Unlock()
+
+	streamURL := ""
+	if localPath == "" && kind == domain.MediaVideo && canStreamVideo(media) {
+		if url, ok := m.startVideoStream(id, peer, msg, media); ok {
+			streamURL = url
+		}
+	}
+
+	needsDownload := localPath == "" && streamURL == "" && !media.Downloading && !(media.IsTGS() && media.ThumbLocalPath != "")
 	displayPath := localPath
 	if displayPath == "" && media.IsTGS() && media.ThumbLocalPath != "" {
 		displayPath = media.ThumbLocalPath
@@ -1141,21 +1165,24 @@ func (m *AccountManager) OpenMediaLightbox(msg domain.Message) {
 		}
 	}
 	errText := media.Error
-	if needsDownload {
+	if needsDownload || streamURL != "" {
 		errText = ""
 	}
 	m.post(func() {
 		m.State.LightboxKind.Set(kind)
 		m.State.LightboxMsgKey.Set(msg.StableKey())
 		m.State.LightboxPath.Set(displayPath)
+		m.State.LightboxStreamURL.Set(streamURL)
 		m.State.LightboxThumbPath.Set(media.ThumbLocalPath)
 		m.State.LightboxTitle.Set(title)
 		m.State.LightboxCaption.Set(msg.Text)
 		m.State.LightboxDuration.Set(media.Duration)
 		m.State.LightboxError.Set(errText)
-		m.State.LightboxDownloading.Set(media.Downloading || needsDownload)
+		m.State.LightboxDownloading.Set(media.Downloading || needsDownload || streamURL != "")
 		if displayPath != "" {
 			m.State.LightboxProgress.Set(1)
+		} else if streamURL != "" {
+			m.State.LightboxProgress.Set(0.02)
 		} else if media.Downloading {
 			m.State.LightboxProgress.Set(media.Progress)
 		} else {
@@ -1164,13 +1191,6 @@ func (m *AccountManager) OpenMediaLightbox(msg domain.Message) {
 		m.State.LightboxOpen.Set(true)
 	})
 	if needsDownload {
-		peer := msg.Peer
-		if peer.IsZero() {
-			peer = m.State.ActivePeer.Peek()
-		}
-		m.mu.Lock()
-		id := m.activeID
-		m.mu.Unlock()
 		cp := msg
 		mCopy := media
 		mCopy.LocalPath = ""
@@ -1184,6 +1204,7 @@ func (m *AccountManager) OpenLightbox(localPath, caption string) {
 	if localPath == "" {
 		return
 	}
+	m.stopActiveVideoStream()
 	kind := domain.MediaPhoto
 	if IsVideoPath(localPath) {
 		kind = domain.MediaVideo
@@ -1192,6 +1213,7 @@ func (m *AccountManager) OpenLightbox(localPath, caption string) {
 		m.State.LightboxKind.Set(kind)
 		m.State.LightboxMsgKey.Set(0)
 		m.State.LightboxPath.Set(localPath)
+		m.State.LightboxStreamURL.Set("")
 		m.State.LightboxThumbPath.Set("")
 		m.State.LightboxTitle.Set(filepath.Base(localPath))
 		m.State.LightboxCaption.Set(caption)
@@ -1264,11 +1286,13 @@ func (m *AccountManager) previewableMediaMessages() []domain.Message {
 	return out
 }
 
-// CloseLightbox closes the media preview modal.
+// CloseLightbox closes the media preview modal and releases any active progressive video stream.
 func (m *AccountManager) CloseLightbox() {
+	m.stopActiveVideoStream()
 	m.post(func() {
 		m.State.LightboxOpen.Set(false)
 		m.State.LightboxMsgKey.Set(0)
+		m.State.LightboxStreamURL.Set("")
 	})
 }
 
