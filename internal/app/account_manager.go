@@ -916,11 +916,14 @@ func (m *AccountManager) handleBackendEventForGen(gen uint64, ev domain.Event) {
 		m.refreshAccountListAsync()
 		if isActive {
 			m.post(func() {
+				if m.State.ActiveAccountID.Peek() != ev.AccountID {
+					return
+				}
 				if updated {
 					m.State.Dialogs.Set(dialogs)
 				}
 				if !viewingOlderWindow && m.State.ActivePeer.Peek() == msg.Peer {
-					m.State.Messages.Set(msgs)
+					m.State.Messages.Set(m.latestCachedMessagesForActivePeer(ev.AccountID, msg.Peer, msgs))
 				}
 			})
 			if !viewingOlderWindow {
@@ -961,11 +964,14 @@ func (m *AccountManager) handleBackendEventForGen(gen uint64, ev domain.Event) {
 
 		if isActive {
 			m.post(func() {
+				if m.State.ActiveAccountID.Peek() != ev.AccountID {
+					return
+				}
 				if dialogs != nil {
 					m.State.Dialogs.Set(dialogs)
 				}
 				if found && m.State.ActivePeer.Peek() == edited.Peer {
-					m.State.Messages.Set(msgs)
+					m.State.Messages.Set(m.latestCachedMessagesForActivePeer(ev.AccountID, edited.Peer, msgs))
 				}
 			})
 			if found {
@@ -1104,8 +1110,11 @@ func (m *AccountManager) SelectPeer(peer domain.PeerKey) {
 
 	kb := latestReplyKeyboard(cachedMsgs)
 	m.post(func() {
+		if m.State.ActiveAccountID.Peek() != id {
+			return
+		}
 		m.State.ActivePeer.Set(peer)
-		m.State.Messages.Set(cachedMsgs)
+		m.State.Messages.Set(m.latestCachedMessagesForActivePeer(id, peer, cachedMsgs))
 		m.State.UnreadFirstMsgID.Set(firstUnread)
 		m.State.LoadingOlderHistory.Set(false)
 		m.State.HasMoreHistory.Set(hasOlder)

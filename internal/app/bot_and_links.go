@@ -284,6 +284,11 @@ func (m *AccountManager) PressInlineButton(msg domain.Message, btn domain.Keyboa
 				// Many Telegram bots handle inline callbacks by editing the message or sending a new reply
 				// without calling answerCallbackQuery. Check local cache first, then probe the server.
 				if m.botActedInCache(id, peer, origMsg, prevLatestID) {
+					m.post(func() {
+						if m.State.ActiveAccountID.Peek() == id && m.State.ActivePeer.Peek() == peer && !m.peerHasNewer(peer) {
+							m.State.Messages.Set(m.latestCachedMessagesForActivePeer(id, peer, nil))
+						}
+					})
 					return
 				}
 				checkTimeout := min(6*time.Second, max(cbTimeout, 500*time.Millisecond))
@@ -474,11 +479,14 @@ func (m *AccountManager) applyBotReplySnapshot(id domain.AccountID, peer domain.
 
 	if isActive {
 		m.post(func() {
+			if m.State.ActiveAccountID.Peek() != id {
+				return
+			}
 			if dialogs != nil {
 				m.State.Dialogs.Set(dialogs)
 			}
 			if m.State.ActivePeer.Peek() == peer && !m.peerHasNewer(peer) {
-				m.State.Messages.Set(msgs)
+				m.State.Messages.Set(m.latestCachedMessagesForActivePeer(id, peer, msgs))
 			}
 		})
 		m.syncReplyKeyboard(peer, msgs)
@@ -598,11 +606,14 @@ func (m *AccountManager) applyRefreshedMessage(id domain.AccountID, peer domain.
 
 	if isActive && updated {
 		m.post(func() {
+			if m.State.ActiveAccountID.Peek() != id {
+				return
+			}
 			if dialogs != nil {
 				m.State.Dialogs.Set(dialogs)
 			}
 			if m.State.ActivePeer.Peek() == peer {
-				m.State.Messages.Set(msgs)
+				m.State.Messages.Set(m.latestCachedMessagesForActivePeer(id, peer, msgs))
 			}
 		})
 		m.syncReplyKeyboard(peer, msgs)

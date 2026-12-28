@@ -401,10 +401,10 @@ func (m *AccountManager) loadHistoryAsync(id domain.AccountID, peer domain.PeerK
 		}
 
 		m.post(func() {
-			if m.State.ActivePeer.Peek() != peer {
+			if m.State.ActiveAccountID.Peek() != id || m.State.ActivePeer.Peek() != peer {
 				return
 			}
-			m.State.Messages.Set(merged)
+			m.State.Messages.Set(m.latestCachedMessagesForActivePeer(id, peer, merged))
 			m.State.HasMoreHistory.Set(hasOlder)
 			m.State.HasNewerHistory.Set(hasNewer)
 			if firstUnread > 0 {
@@ -417,6 +417,15 @@ func (m *AccountManager) loadHistoryAsync(id domain.AccountID, peer domain.PeerK
 		m.syncReplyKeyboard(peer, merged)
 		m.autoPrefetchMedia(id, peer, merged)
 	})
+}
+
+func (m *AccountManager) latestCachedMessagesForActivePeer(id domain.AccountID, peer domain.PeerKey, fallback []domain.Message) []domain.Message {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if rt, ok := m.runtimes[id]; ok && m.activeID == id && rt.Cache != nil {
+		return rt.Cache.Messages(peer)
+	}
+	return fallback
 }
 
 // LoadOlderHistory fetches the next older page of messages above the oldest currently loaded message,
@@ -520,12 +529,12 @@ func (m *AccountManager) LoadOlderHistory() {
 		stillMore := oldestServerMessageID(merged) > 1
 		holdReq := m.nextScrollReq(peer, 0, true)
 		m.post(func() {
-			if m.State.ActivePeer.Peek() != peer {
+			if m.State.ActiveAccountID.Peek() != id || m.State.ActivePeer.Peek() != peer {
 				return
 			}
 			// Request HoldPlace before updating Messages so FollowEnd never snaps down when prepending.
 			m.State.ChatScrollReq.Set(holdReq)
-			m.State.Messages.Set(merged)
+			m.State.Messages.Set(m.latestCachedMessagesForActivePeer(id, peer, merged))
 			m.State.HasMoreHistory.Set(stillMore)
 		})
 		m.autoPrefetchMedia(id, peer, freshOlder)
@@ -638,10 +647,10 @@ func (m *AccountManager) LoadNewerHistory() {
 		hasNewer := lastMsgID > 0 && maxServerMessageID(merged) < lastMsgID
 		m.setPeerHasNewer(peer, hasNewer)
 		m.post(func() {
-			if m.State.ActivePeer.Peek() != peer {
+			if m.State.ActiveAccountID.Peek() != id || m.State.ActivePeer.Peek() != peer {
 				return
 			}
-			m.State.Messages.Set(merged)
+			m.State.Messages.Set(m.latestCachedMessagesForActivePeer(id, peer, merged))
 			m.State.HasNewerHistory.Set(hasNewer)
 		})
 		m.syncReplyKeyboard(peer, merged)
@@ -732,10 +741,10 @@ func (m *AccountManager) JumpToLatest() {
 		req := m.nextScrollReq(peer, 0, false)
 		m.setPeerHasNewer(peer, false)
 		m.post(func() {
-			if m.State.ActivePeer.Peek() != peer {
+			if m.State.ActiveAccountID.Peek() != id || m.State.ActivePeer.Peek() != peer {
 				return
 			}
-			m.State.Messages.Set(merged)
+			m.State.Messages.Set(m.latestCachedMessagesForActivePeer(id, peer, merged))
 			m.State.HasNewerHistory.Set(false)
 			m.State.HasMoreHistory.Set(hasOlder)
 			m.State.ChatScrollReq.Set(req)
