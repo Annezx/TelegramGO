@@ -105,6 +105,7 @@ type RootState struct {
 	InviteInfo          *ui.Signal[*domain.ChatInviteInfo]
 	InviteLoading       *ui.Signal[bool]
 	InviteError         *ui.Signal[string]
+	JoiningPeer         *ui.Signal[bool]
 	LightboxOpen        *ui.Signal[bool]
 	LightboxKind        *ui.Signal[domain.MediaKind]
 	LightboxPath        *ui.Signal[string]
@@ -223,6 +224,7 @@ func NewRootState() *RootState {
 		InviteInfo:          ui.NewSignal[*domain.ChatInviteInfo](nil),
 		InviteLoading:       ui.NewSignal(false),
 		InviteError:         ui.NewSignal(""),
+		JoiningPeer:         ui.NewSignal(false),
 		LightboxOpen:        ui.NewSignal(false),
 		LightboxKind:        ui.NewSignal(domain.MediaPhoto),
 		LightboxPath:        ui.NewSignal(""),

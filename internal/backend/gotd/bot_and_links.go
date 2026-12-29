@@ -295,6 +295,7 @@ func (c *Client) CheckChatInvite(ctx context.Context, hash string) (*domain.Chat
 }
 
 // ImportChatInvite joins a private chat/channel via invite hash and extracts the resulting Dialog.
+// Returns (nil, nil) when Telegram responds with INVITE_REQUEST_SENT (pending administrator approval).
 func (c *Client) ImportChatInvite(ctx context.Context, hash string) (*domain.Dialog, error) {
 	hash = strings.TrimSpace(hash)
 	if hash == "" {
@@ -306,27 +307,207 @@ func (c *Client) ImportChatInvite(ctx context.Context, hash string) (*domain.Dia
 	}
 	res, err := api.MessagesImportChatInvite(ctx, hash)
 	if err != nil {
+		if isInviteRequestSentError(err) {
+			return nil, nil
+		}
+		if isAlreadyParticipantError(err) {
+			if info, cerr := c.CheckChatInvite(ctx, hash); cerr == nil && info != nil && info.Dialog != nil {
+				dlg := *info.Dialog
+				dlg.NotJoined = false
+				dlg.JoinRequestSent = false
+				return &dlg, nil
+			}
+			return nil, nil
+		}
 		return nil, err
 	}
-	okRes, ok := res.(*tg.MessagesChatInviteJoinResultOk)
-	if !ok {
-		return nil, errors.New("该邀请链接需要通过网页验证后加入")
+	dlg, err := c.extractJoinedDialogFromResult(res, domain.PeerKey{})
+	if err != nil {
+		return nil, err
 	}
-	switch u := okRes.Updates.(type) {
-	case *tg.Updates:
-		for _, ch := range u.Chats {
-			if dlg := c.dialogFromChatClass(ch); dlg != nil {
-				return dlg, nil
+	if dlg != nil {
+		dlg.NotJoined = false
+		dlg.JoinRequestSent = false
+	}
+	return dlg, nil
+}
+
+// JoinPeer joins a public group/supergroup/channel via MTProto channels.joinChannel.
+// When administrator approval is required (INVITE_REQUEST_SENT), pendingApproval is true with err == nil.
+func (c *Client) JoinPeer(ctx context.Context, peer domain.PeerKey) (*domain.Dialog, bool, error) {
+	if peer.IsZero() {
+		return nil, false, errors.New("会话标识无效")
+	}
+	if peer.Type != domain.PeerChannel {
+		return nil, false, errors.New("当前仅支持直接加入公开群组或频道")
+	}
+	api, err := c.waitReady(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+
+	hash := c.resolveAccessHash(peer)
+	if hash == 0 {
+		if recovered, ok := c.recoverPeerAccessHash(ctx, api, peer, 0); ok {
+			hash = recovered
+		}
+	}
+
+	res, err := api.ChannelsJoinChannel(ctx, &tg.ChannelsJoinChannelRequest{
+		Channel: &tg.InputChannel{
+			ChannelID:  peer.ID,
+			AccessHash: hash,
+		},
+	})
+	if err != nil && isPeerAccessHashError(err) {
+		if recovered, ok := c.recoverPeerAccessHash(ctx, api, peer, hash); ok {
+			res, err = api.ChannelsJoinChannel(ctx, &tg.ChannelsJoinChannelRequest{
+				Channel: &tg.InputChannel{
+					ChannelID:  peer.ID,
+					AccessHash: recovered,
+				},
+			})
+		}
+	}
+	if err != nil {
+		if isInviteRequestSentError(err) {
+			return nil, true, nil
+		}
+		if isAlreadyParticipantError(err) {
+			dlg, _ := c.GetPeerDialogInfo(ctx, peer)
+			if dlg != nil {
+				dlg.NotJoined = false
+				dlg.JoinRequestSent = false
+			}
+			return dlg, false, nil
+		}
+		return nil, false, err
+	}
+
+	dlg, err := c.extractJoinedDialogFromResult(res, peer)
+	if err != nil {
+		return nil, false, err
+	}
+	if dlg == nil {
+		dlg, _ = c.GetPeerDialogInfo(ctx, peer)
+	}
+	if dlg != nil {
+		dlg.NotJoined = false
+		dlg.JoinRequestSent = false
+	}
+	return dlg, false, nil
+}
+
+// GetPeerDialogInfo fetches live channel/group metadata (Left/NotJoined, Megagroup/Broadcast,
+// JoinRequest, and authoritative participant count) so newly entered or cached groups always
+// reflect real membership status.
+func (c *Client) GetPeerDialogInfo(ctx context.Context, peer domain.PeerKey) (*domain.Dialog, error) {
+	if peer.IsZero() {
+		return nil, nil
+	}
+	api, err := c.waitReady(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	switch peer.Type {
+	case domain.PeerChannel:
+		hash := c.resolveAccessHash(peer)
+		if hash == 0 {
+			if recovered, ok := c.recoverPeerAccessHash(ctx, api, peer, 0); ok {
+				hash = recovered
 			}
 		}
-	case *tg.UpdatesCombined:
-		for _, ch := range u.Chats {
-			if dlg := c.dialogFromChatClass(ch); dlg != nil {
-				return dlg, nil
+		res, err := api.ChannelsGetFullChannel(ctx, &tg.InputChannel{
+			ChannelID:  peer.ID,
+			AccessHash: hash,
+		})
+		if err != nil && isPeerAccessHashError(err) {
+			if recovered, ok := c.recoverPeerAccessHash(ctx, api, peer, hash); ok {
+				res, err = api.ChannelsGetFullChannel(ctx, &tg.InputChannel{
+					ChannelID:  peer.ID,
+					AccessHash: recovered,
+				})
 			}
 		}
+		if err != nil {
+			return nil, err
+		}
+		var dlg *domain.Dialog
+		for _, ch := range res.Chats {
+			if cand := c.dialogFromChatClass(ch); cand != nil && cand.Peer == peer {
+				dlg = cand
+				break
+			}
+		}
+		if dlg == nil {
+			return nil, nil
+		}
+		if full, ok := res.FullChat.(*tg.ChannelFull); ok {
+			if cnt, hasCnt := full.GetParticipantsCount(); hasCnt && cnt > 0 {
+				dlg.MemberCount = cnt
+			}
+		}
+		return dlg, nil
+
+	case domain.PeerChat:
+		res, err := api.MessagesGetFullChat(ctx, peer.ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, ch := range res.Chats {
+			if cand := c.dialogFromChatClass(ch); cand != nil && cand.Peer == peer {
+				return cand, nil
+			}
+		}
+		return nil, nil
 	}
 	return nil, nil
+}
+
+func (c *Client) extractJoinedDialogFromResult(res tg.MessagesChatInviteJoinResultClass, wantPeer domain.PeerKey) (*domain.Dialog, error) {
+	switch r := res.(type) {
+	case *tg.MessagesChatInviteJoinResultOk:
+		var chats []tg.ChatClass
+		switch u := r.Updates.(type) {
+		case *tg.Updates:
+			chats = u.Chats
+		case *tg.UpdatesCombined:
+			chats = u.Chats
+		}
+		var fallback *domain.Dialog
+		for _, ch := range chats {
+			dlg := c.dialogFromChatClass(ch)
+			if dlg == nil {
+				continue
+			}
+			if !wantPeer.IsZero() && dlg.Peer == wantPeer {
+				return dlg, nil
+			}
+			if fallback == nil {
+				fallback = dlg
+			}
+		}
+		return fallback, nil
+	case *tg.MessagesChatInviteJoinResultWebView:
+		return nil, errors.New("该群组/频道需要通过网页验证后加入")
+	default:
+		return nil, errors.New("该群组/频道需要通过网页验证后加入")
+	}
+}
+
+func isInviteRequestSentError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToUpper(err.Error()), "INVITE_REQUEST_SENT")
+}
+
+func isAlreadyParticipantError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToUpper(err.Error()), "USER_ALREADY_PARTICIPANT")
 }
 
 func (c *Client) dialogFromResolvedEntities(peer domain.PeerKey, users []tg.UserClass, chats []tg.ChatClass) *domain.Dialog {
@@ -386,6 +567,7 @@ func (c *Client) dialogFromChatClass(ch tg.ChatClass) *domain.Dialog {
 			Peer:          peer,
 			Title:         v.Title,
 			AvatarColor:   pickColor(v.ID),
+			NotJoined:     v.Left,
 			MemberCount:   v.ParticipantsCount,
 			LastMessageAt: time.Now(),
 		}
@@ -414,9 +596,15 @@ func (c *Client) dialogFromChatClass(ch tg.ChatClass) *domain.Dialog {
 			Title:         v.Title,
 			Username:      v.Username,
 			AvatarColor:   pickColor(v.ID),
+			IsBroadcast:   v.Broadcast,
+			IsMegagroup:   v.Megagroup || v.Gigagroup,
+			JoinRequest:   v.JoinRequest,
 			IsVerified:    v.Verified,
 			MemberCount:   v.ParticipantsCount,
 			LastMessageAt: time.Now(),
+		}
+		if !v.Min {
+			dlg.NotJoined = v.Left
 		}
 		if p, ok := v.Photo.(*tg.ChatPhoto); ok && p.PhotoID != 0 {
 			dlg.AvatarPhotoID = p.PhotoID

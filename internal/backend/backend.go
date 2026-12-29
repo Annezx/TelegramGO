@@ -88,6 +88,14 @@ type Backend interface {
 	// ImportChatInvite joins a private chat/channel using its invite hash and returns the joined Dialog.
 	ImportChatInvite(ctx context.Context, hash string) (*domain.Dialog, error)
 
+	// JoinPeer joins a public group/supergroup/channel via channels.joinChannel.
+	// When administrator approval is required (INVITE_REQUEST_SENT), pendingApproval is true with err == nil.
+	JoinPeer(ctx context.Context, peer domain.PeerKey) (dlg *domain.Dialog, pendingApproval bool, err error)
+
+	// GetPeerDialogInfo fetches live group/channel metadata including membership (Left/NotJoined),
+	// megagroup vs broadcast classification, join-request flag, and participant count.
+	GetPeerDialogInfo(ctx context.Context, peer domain.PeerKey) (*domain.Dialog, error)
+
 	// MarkRead marks messages up to maxID as read in the given peer.
 	MarkRead(ctx context.Context, peer domain.PeerKey, maxID int64) error
 

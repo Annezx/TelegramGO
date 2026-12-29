@@ -146,7 +146,13 @@ func (f DialogFilter) Matches(d Dialog) bool {
 	case PeerChat:
 		return f.Groups
 	case PeerChannel:
-		// Channels & supergroups match Broadcasts or Groups.
+		if d.IsMegagroup {
+			return f.Groups
+		}
+		if d.IsBroadcast {
+			return f.Broadcasts
+		}
+		// Legacy cached channels without explicit flag match Broadcasts or Groups.
 		return f.Broadcasts || f.Groups
 	default:
 		return false
@@ -184,6 +190,11 @@ type Dialog struct {
 	AvatarLocalPath   string    `json:"avatar_local_path,omitempty"`
 	FolderID          int       `json:"folder_id,omitempty"`
 	IsBot             bool      `json:"is_bot,omitempty"`
+	IsBroadcast       bool      `json:"is_broadcast,omitempty"`
+	IsMegagroup       bool      `json:"is_megagroup,omitempty"`
+	NotJoined         bool      `json:"not_joined,omitempty"`
+	JoinRequest       bool      `json:"join_request,omitempty"`
+	JoinRequestSent   bool      `json:"join_request_sent,omitempty"`
 	IsVerified        bool      `json:"is_verified,omitempty"`
 	IsMuted           bool      `json:"is_muted,omitempty"`
 	IsPinned          bool      `json:"is_pinned,omitempty"`
@@ -204,6 +215,41 @@ type Dialog struct {
 // IsArchived reports whether this dialog lives in Telegram's Archived Chats folder (folder_id=1).
 func (d Dialog) IsArchived() bool {
 	return d.FolderID == PeerFolderArchive
+}
+
+// IsGroup reports whether this dialog is a basic group or supergroup/megagroup (as opposed to a 1:1 chat or broadcast channel).
+func (d Dialog) IsGroup() bool {
+	return d.Peer.Type == PeerChat || (d.Peer.Type == PeerChannel && d.IsMegagroup)
+}
+
+// IsChannel reports whether this dialog is a broadcast channel (PeerChannel that is not a supergroup).
+func (d Dialog) IsChannel() bool {
+	return d.Peer.Type == PeerChannel && !d.IsMegagroup
+}
+
+// CanJoin reports whether this dialog is a public group/supergroup/channel the current user has not joined yet.
+func (d Dialog) CanJoin() bool {
+	return d.NotJoined && d.Peer.Type == PeerChannel
+}
+
+// JoinActionLabel returns the localized primary action label for joining this group or channel.
+func (d Dialog) JoinActionLabel() string {
+	if d.JoinRequestSent {
+		if d.IsGroup() {
+			return "已提交入群申请（等待审批）"
+		}
+		return "已提交加入申请（等待审批）"
+	}
+	if d.JoinRequest {
+		if d.IsGroup() {
+			return "申请加入群组"
+		}
+		return "申请加入频道"
+	}
+	if d.IsGroup() {
+		return "加入群组"
+	}
+	return "加入频道"
 }
 
 // IsUnread reports whether this dialog has unread messages or was manually marked unread.

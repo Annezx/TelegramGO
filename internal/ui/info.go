@@ -82,13 +82,35 @@ func infoDrawer(mgr *app.AccountManager) {
 					s.Gap(8),
 				)).Children(func() {
 					infoKV("会话标识", d.Peer.String())
-					kind := string(d.Peer.Type)
-					if d.IsBot {
-						kind = "机器人 (Bot)"
+					kind := "私聊"
+					switch d.Peer.Type {
+					case domain.PeerChat:
+						kind = "群组"
+					case domain.PeerChannel:
+						if d.IsGroup() {
+							kind = "超级群组"
+						} else {
+							kind = "频道"
+						}
+					default:
+						if d.IsBot {
+							kind = "机器人 (Bot)"
+						}
 					}
 					infoKV("类型", kind)
 					if d.MemberCount > 0 {
-						infoKV("成员/订阅数", fmt.Sprintf("%d", d.MemberCount))
+						memberLabel := "成员数"
+						if d.IsChannel() {
+							memberLabel = "订阅者"
+						}
+						infoKV(memberLabel, fmt.Sprintf("%d", d.MemberCount))
+					}
+					if d.NotJoined {
+						status := "未加入"
+						if d.JoinRequestSent {
+							status = "等待入群审批"
+						}
+						infoKV("成员状态", status)
 					}
 					if d.Username != "" {
 						infoKV("短链", "t.me/"+d.Username)
@@ -97,6 +119,23 @@ func infoDrawer(mgr *app.AccountManager) {
 				})
 
 				ui.Column().Style(s.Of(s.Width(s.Fill), s.Gap(8))).Children(func() {
+					if d.CanJoin() {
+						dlgSnap := *d
+						ui.PrimaryButton(func() string {
+							if mgr.State.JoiningPeer.Get() {
+								return "正在加入…"
+							}
+							return dlgSnap.JoinActionLabel()
+						}).
+							Label("详情页加入群组").
+							Style(s.Of(s.Width(s.Fill), s.Radius(10))).
+							Disabled(func() bool {
+								return mgr.State.JoiningPeer.Get() || dlgSnap.JoinRequestSent
+							}).
+							OnClick(func() {
+								mgr.JoinActivePeer()
+							})
+					}
 					if d.Username != "" {
 						shortLink := "https://t.me/" + d.Username
 						ui.Button("复制 t.me 短链").

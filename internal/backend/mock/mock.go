@@ -74,18 +74,19 @@ func SeedAccounts() []domain.AccountProfile {
 
 // Client is an in-memory multi-account mock implementation of backend.Backend.
 type Client struct {
-	mu        sync.Mutex
-	account   domain.AccountProfile
-	cache     *storage.AccountCache
-	contacts  []domain.Contact
-	dialogs   []domain.Dialog
-	messages  map[string][]domain.Message
-	nextMsgID int64
-	onEvent   func(domain.Event)
-	cancel    context.CancelFunc
-	connected bool
-	syncDelay time.Duration
-	autoReply bool
+	mu             sync.Mutex
+	account        domain.AccountProfile
+	cache          *storage.AccountCache
+	contacts       []domain.Contact
+	dialogs        []domain.Dialog
+	previewDialogs map[string]domain.Dialog
+	messages       map[string][]domain.Message
+	nextMsgID      int64
+	onEvent        func(domain.Event)
+	cancel         context.CancelFunc
+	connected      bool
+	syncDelay      time.Duration
+	autoReply      bool
 }
 
 // Option customizes Mock behavior (for deterministic unit tests vs interactive demo).
@@ -124,12 +125,13 @@ func NewFactory(opts ...Option) backend.Factory {
 
 func newMockClient(acc domain.AccountProfile, cache *storage.AccountCache, opts ...Option) *Client {
 	c := &Client{
-		account:   acc,
-		cache:     cache,
-		messages:  make(map[string][]domain.Message),
-		nextMsgID: 1000,
-		syncDelay: 120 * time.Millisecond,
-		autoReply: true,
+		account:        acc,
+		cache:          cache,
+		previewDialogs: make(map[string]domain.Dialog),
+		messages:       make(map[string][]domain.Message),
+		nextMsgID:      1000,
+		syncDelay:      120 * time.Millisecond,
+		autoReply:      true,
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -203,6 +205,7 @@ func (c *Client) seedData() {
 				AvatarColor:     "#F59E0B",
 				AvatarPhotoID:   7002003,
 				AvatarFileKey:   "mock_avatar_channel_2003_7002003",
+				IsBroadcast:     true,
 				IsVerified:      true,
 				MemberCount:     18420,
 				LastMessageID:   302,
@@ -226,6 +229,7 @@ func (c *Client) seedData() {
 				Username:        "oss_archive_log",
 				AvatarColor:     "#64748B",
 				FolderID:        domain.PeerFolderArchive,
+				IsBroadcast:     true,
 				IsMuted:         true,
 				MemberCount:     3280,
 				LastMessageID:   601,
@@ -411,6 +415,7 @@ func (c *Client) seedData() {
 				Title:           "独立设计灵感站",
 				Username:        "indie_ui_daily",
 				AvatarColor:     "#14B8A6",
+				IsBroadcast:     true,
 				MemberCount:     42900,
 				LastMessageID:   701,
 				LastMessageText: "极简原生桌面应用的视觉层次与留白技巧",
@@ -672,6 +677,10 @@ func (c *Client) LoadHistoryWithOffset(_ context.Context, peer domain.PeerKey, o
 // SendMessage appends a message, updates dialog summary, and optionally emits a demo reply + read receipt.
 func (c *Client) SendMessage(_ context.Context, peer domain.PeerKey, text string, replyToID int64, randomID int64) (*domain.Message, error) {
 	c.mu.Lock()
+	if prev, ok := c.previewDialogs[peer.String()]; ok && prev.NotJoined {
+		c.mu.Unlock()
+		return nil, errors.New("rpc error code 400: CHAT_GUEST_SEND_FORBIDDEN")
+	}
 	c.nextMsgID++
 	msg := domain.Message{
 		ID:         c.nextMsgID,

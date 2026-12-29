@@ -1460,3 +1460,133 @@ func TestBotEditedInlineKeyboardAndDataInvalidRecovery(t *testing.T) {
 		return false
 	}, "removed button refreshed message to nil ReplyMarkup with friendly Chinese notice")
 }
+
+func TestJoinPublicGroupChannelAndApprovalFlow(t *testing.T) {
+	reg, err := storage.OpenRegistry(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenRegistry: %v", err)
+	}
+	disp := newQueueDispatcher()
+
+	mgr, err := app.NewAccountManager(app.ManagerOptions{
+		Registry:        reg,
+		Factory:         mock.NewFactory(mock.WithSyncDelay(0), mock.WithAutoReply(false)),
+		Dispatcher:      disp,
+		DisconnectGrace: 0,
+		SeedAccounts:    mock.SeedAccounts(),
+		MockMode:        true,
+	})
+	if err != nil {
+		t.Fatalf("NewAccountManager: %v", err)
+	}
+	defer mgr.Close()
+	mgr.Start()
+
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		return mgr.State.Connection.Peek() == domain.ConnConnected && len(mgr.State.Dialogs.Peek()) > 0
+	}, "initial account connected")
+
+	// 1. Open a new public supergroup via t.me/go_native_ui -> starts as unjoined preview.
+	if !mgr.OpenTGLink("t.me/go_native_ui") {
+		t.Fatalf("expected OpenTGLink to handle t.me/go_native_ui")
+	}
+	var groupPeer domain.PeerKey
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		active := mgr.State.ActivePeer.Peek()
+		for _, d := range mgr.State.Dialogs.Peek() {
+			if d.Peer == active && d.Username == "go_native_ui" && d.NotJoined && d.IsGroup() && d.CanJoin() {
+				groupPeer = d.Peer
+				return true
+			}
+		}
+		return false
+	}, "resolved unjoined public supergroup t.me/go_native_ui")
+
+	// 2. Join via JoinActivePeer -> NotJoined clears, member count increments, welcome message loads, and SendDraft works.
+	mgr.JoinActivePeer()
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		if mgr.State.JoiningPeer.Peek() {
+			return false
+		}
+		for _, d := range mgr.State.Dialogs.Peek() {
+			if d.Peer == groupPeer && !d.NotJoined && d.MemberCount >= 129 {
+				return strings.Contains(mgr.State.BotNotice.Peek(), "已加入")
+			}
+		}
+		return false
+	}, "joined public supergroup via JoinActivePeer")
+
+	mgr.State.Draft.Set("大家好，刚加入群组！")
+	mgr.SendDraft()
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		for _, m := range mgr.State.Messages.Peek() {
+			if m.Text == "大家好，刚加入群组！" && m.Status == domain.StatusSent {
+				return true
+			}
+		}
+		return false
+	}, "message sent successfully after joining group")
+
+	// 3. Open an approval-required group -> JoinActivePeer sets JoinRequestSent=true without clearing NotJoined.
+	if !mgr.OpenTGLink("t.me/go_approval_group") {
+		t.Fatalf("expected OpenTGLink to handle t.me/go_approval_group")
+	}
+	var approvalPeer domain.PeerKey
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		active := mgr.State.ActivePeer.Peek()
+		for _, d := range mgr.State.Dialogs.Peek() {
+			if d.Peer == active && d.Username == "go_approval_group" && d.NotJoined && d.JoinRequest {
+				approvalPeer = d.Peer
+				return true
+			}
+		}
+		return false
+	}, "resolved approval-required group")
+
+	mgr.JoinActivePeer()
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		for _, d := range mgr.State.Dialogs.Peek() {
+			if d.Peer == approvalPeer && d.NotJoined && d.JoinRequestSent {
+				return strings.Contains(mgr.State.BotNotice.Peek(), "等待管理员审批")
+			}
+		}
+		return false
+	}, "submitted join request for approval-required group")
+
+	// 4. Closing an unjoined preview removes it cleanly without surfacing a leave-channel error banner.
+	mgr.DeleteOrLeaveDialog(approvalPeer)
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		for _, d := range mgr.State.Dialogs.Peek() {
+			if d.Peer == approvalPeer {
+				return false
+			}
+		}
+		return mgr.State.StatusBanner.Peek() == ""
+	}, "closed unjoined preview cleanly")
+
+	// 5. Open a public broadcast channel -> JoinActionLabel is '加入频道' and joining succeeds.
+	if !mgr.OpenTGLink("t.me/go_news_channel") {
+		t.Fatalf("expected OpenTGLink to handle t.me/go_news_channel")
+	}
+	var chPeer domain.PeerKey
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		active := mgr.State.ActivePeer.Peek()
+		for _, d := range mgr.State.Dialogs.Peek() {
+			if d.Peer == active && d.Username == "go_news_channel" && d.NotJoined && d.IsChannel() && d.JoinActionLabel() == "加入频道" {
+				chPeer = d.Peer
+				return true
+			}
+		}
+		return false
+	}, "resolved unjoined public broadcast channel")
+
+	mgr.JoinActivePeer()
+	waitUntil(t, disp, 2*time.Second, func() bool {
+		for _, d := range mgr.State.Dialogs.Peek() {
+			if d.Peer == chPeer && !d.NotJoined {
+				return true
+			}
+		}
+		return false
+	}, "joined public broadcast channel")
+}

@@ -853,6 +853,13 @@ func buildDialogContextMenu(mgr *app.AccountManager, fallback domain.Dialog, m *
 
 	m.Separator()
 
+	if d.CanJoin() {
+		m.Item(d.JoinActionLabel()).Disabled(d.JoinRequestSent).OnClick(func() {
+			mgr.JoinPeer(peer)
+		})
+		m.Separator()
+	}
+
 	m.Item("查看会话详情").Icon(menuIconInfo).OnClick(func() {
 		mgr.OpenDialogInfo(peer)
 	})
@@ -863,10 +870,11 @@ func buildDialogContextMenu(mgr *app.AccountManager, fallback domain.Dialog, m *
 	m.Separator()
 
 	deleteLabel := "删除会话"
-	switch d.Peer.Type {
-	case domain.PeerChat:
+	if d.NotJoined {
+		deleteLabel = "关闭预览"
+	} else if d.IsGroup() {
 		deleteLabel = "退出群组"
-	case domain.PeerChannel:
+	} else if d.Peer.Type == domain.PeerChannel {
 		deleteLabel = "退出频道"
 	}
 	m.Item(deleteLabel).Icon(menuIconTrash).Danger().OnClick(func() {
@@ -878,7 +886,7 @@ func dialogRow(mgr *app.AccountManager, d domain.Dialog, r ui.ListRow) {
 	preview := d.LastMessageText
 	if d.Draft != "" {
 		preview = "[草稿] " + d.Draft
-	} else if d.LastMessageSender != "" && d.Peer.Type == domain.PeerChat {
+	} else if d.LastMessageSender != "" && d.IsGroup() {
 		preview = d.LastMessageSender + ": " + preview
 	}
 
@@ -953,6 +961,21 @@ func dialogRow(mgr *app.AccountManager, d domain.Dialog, r ui.ListRow) {
 										}
 										return s.TextColor(colorBubbleMuted)
 									}),
+								))
+							}
+							if d.NotJoined {
+								tag := "未加入"
+								if d.JoinRequestSent {
+									tag = "待审批"
+								}
+								ui.Text(tag).Style(s.Of(
+									s.NoShrink(true),
+									s.FontSize(9),
+									s.FontWeight(s.Bold),
+									s.Padding(1, 5),
+									s.Radius(5),
+									s.Background(colorInlinePrimaryBg),
+									s.TextColor(colorInlinePrimaryTxt),
 								))
 							}
 							if d.IsBot {

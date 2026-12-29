@@ -364,3 +364,87 @@ func TestFormatTGUserStatusAndSortContacts(t *testing.T) {
 		t.Fatalf("unexpected sorted contact order: %+v", contacts)
 	}
 }
+
+func TestDialogFromChatClassMembershipAndJoinHelpers(t *testing.T) {
+	cache, err := storage.OpenAccountCache(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenAccountCache: %v", err)
+	}
+	defer func() { _ = cache.Close() }()
+
+	c, err := NewClient(backend.Config{
+		Account: domain.AccountProfile{ID: "acc_join"},
+		Credentials: domain.APICredentials{
+			APIID:   12345,
+			APIHash: "0123456789abcdef0123456789abcdef",
+		},
+		Cache:        cache,
+		SessionStore: storage.NewEncryptedSessionFile(t.TempDir(), t.TempDir()),
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	// 1. Unjoined public supergroup.
+	grp := c.dialogFromChatClass(&tg.Channel{
+		ID:                7001,
+		AccessHash:        11223344,
+		Title:             "Go 开源交流群",
+		Username:          "go_open_group",
+		Megagroup:         true,
+		Left:              true,
+		ParticipantsCount: 320,
+	})
+	if grp == nil || !grp.NotJoined || !grp.IsMegagroup || !grp.IsGroup() || !grp.CanJoin() {
+		t.Fatalf("expected unjoined supergroup, got %+v", grp)
+	}
+	if grp.JoinActionLabel() != "加入群组" {
+		t.Fatalf("expected JoinActionLabel '加入群组', got %q", grp.JoinActionLabel())
+	}
+
+	// 2. Approval-required unjoined supergroup.
+	reqGrp := c.dialogFromChatClass(&tg.Channel{
+		ID:          7002,
+		AccessHash:  22334455,
+		Title:       "审核群组",
+		Megagroup:   true,
+		Left:        true,
+		JoinRequest: true,
+	})
+	if reqGrp == nil || !reqGrp.JoinRequest || reqGrp.JoinActionLabel() != "申请加入群组" {
+		t.Fatalf("expected approval-required supergroup label '申请加入群组', got %+v", reqGrp)
+	}
+
+	// 3. Unjoined public broadcast channel.
+	ch := c.dialogFromChatClass(&tg.Channel{
+		ID:          7003,
+		AccessHash:  33445566,
+		Title:       "技术公告频道",
+		Broadcast:   true,
+		Left:        true,
+		JoinRequest: false,
+	})
+	if ch == nil || !ch.NotJoined || !ch.IsBroadcast || !ch.IsChannel() || !ch.CanJoin() || ch.JoinActionLabel() != "加入频道" {
+		t.Fatalf("expected unjoined broadcast channel, got %+v", ch)
+	}
+
+	// 4. Min channel must not synthesize NotJoined=true from an unreliable min flag.
+	minCh := c.dialogFromChatClass(&tg.Channel{
+		ID:        7004,
+		Min:       true,
+		Left:      true,
+		Megagroup: true,
+		Title:     "Min Supergroup",
+	})
+	if minCh == nil || minCh.NotJoined {
+		t.Fatalf("Min channel must not set NotJoined=true, got %+v", minCh)
+	}
+
+	// 5. MTProto join/invite special RPC errors.
+	if !isInviteRequestSentError(errors.New("rpcDoRequest: rpc error code 400: INVITE_REQUEST_SENT")) {
+		t.Fatalf("expected INVITE_REQUEST_SENT to be detected")
+	}
+	if !isAlreadyParticipantError(errors.New("rpcDoRequest: rpc error code 400: USER_ALREADY_PARTICIPANT")) {
+		t.Fatalf("expected USER_ALREADY_PARTICIPANT to be detected")
+	}
+}

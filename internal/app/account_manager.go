@@ -100,6 +100,7 @@ type AccountManager struct {
 	contactsLoaded     map[domain.AccountID]bool
 	contactsLoading    map[domain.AccountID]bool
 	profileSaving      atomic.Bool
+	joiningPeer        atomic.Bool
 	rootCtx            context.Context
 	rootCancel         context.CancelFunc
 	closed             bool
@@ -941,7 +942,15 @@ func (m *AccountManager) handleBackendEventForGen(gen uint64, ev domain.Event) {
 		}
 
 	case domain.EventDialogsSynced:
-		dialogs := ev.Dialogs
+		dialogs := append([]domain.Dialog(nil), ev.Dialogs...)
+		m.historyMu.Lock()
+		curActivePeer := m.activePeer
+		m.historyMu.Unlock()
+		if isActive && !curActivePeer.IsZero() && findDialogIndex(dialogs, curActivePeer) < 0 {
+			if prevDlg, ok := m.findDialogSnapshotLocked(rt, curActivePeer); ok && prevDlg.NotJoined {
+				dialogs = append(dialogs, prevDlg)
+			}
+		}
 		for i := range dialogs {
 			if dialogs[i].AvatarLocalPath == "" && dialogs[i].AvatarFileKey != "" {
 				if cachedAvatar, found := rt.Cache.LookupMedia(dialogs[i].AvatarFileKey); found {
@@ -962,9 +971,6 @@ func (m *AccountManager) handleBackendEventForGen(gen uint64, ev domain.Event) {
 			}
 		})
 		selectedPeer := rt.Cache.LastPeer()
-		m.historyMu.Lock()
-		curActivePeer := m.activePeer
-		m.historyMu.Unlock()
 		if isActive && !curActivePeer.IsZero() {
 			selectedPeer = curActivePeer
 		}
@@ -1012,6 +1018,7 @@ func (m *AccountManager) handleBackendEventForGen(gen uint64, ev domain.Event) {
 			} else if !selectedPeer.IsZero() {
 				m.loadHistoryAsync(ev.AccountID, selectedPeer)
 				m.loadBotInfoAsync(ev.AccountID, selectedPeer)
+				m.refreshPeerDialogInfoAsync(ev.AccountID, selectedPeer)
 			}
 		}
 
@@ -1324,10 +1331,12 @@ func (m *AccountManager) SelectPeer(peer domain.PeerKey) {
 		m.State.ShowReplyKeyboard.Set(kb != nil)
 		m.State.ShowChatSearch.Set(false)
 		m.State.ChatSearchQuery.Set("")
+		m.State.JoiningPeer.Set(false)
 	})
 	m.autoPrefetchMedia(id, peer, cachedMsgs)
 	m.loadHistoryAsync(id, peer)
 	m.loadBotInfoAsync(id, peer)
+	m.refreshPeerDialogInfoAsync(id, peer)
 }
 
 // SendDraft commits a pending edit, uploads a staged attachment, or sends an optimistic text message.
@@ -1446,6 +1455,9 @@ func (m *AccountManager) SendDraft() {
 					m.State.Messages.Set(cur)
 				}
 			})
+			if err != nil {
+				m.handleSendNotMemberError(id, peer, err)
+			}
 		}
 	}()
 }

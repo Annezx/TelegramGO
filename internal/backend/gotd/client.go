@@ -809,6 +809,7 @@ func (c *Client) loadDialogsByFolder(ctx context.Context, api *tg.Client, folder
 			if ch, ok := chats[peer.ID]; ok {
 				item.Title = ch.Title
 				item.MemberCount = ch.ParticipantsCount
+				item.NotJoined = ch.Left
 				if p, ok := ch.Photo.(*tg.ChatPhoto); ok && p.PhotoID != 0 {
 					item.AvatarPhotoID = p.PhotoID
 					item.AvatarDCID = p.DCID
@@ -825,6 +826,12 @@ func (c *Client) loadDialogsByFolder(ctx context.Context, api *tg.Client, folder
 				item.Title = ch.Title
 				item.Username = ch.Username
 				item.IsVerified = ch.Verified
+				item.IsBroadcast = ch.Broadcast
+				item.IsMegagroup = ch.Megagroup || ch.Gigagroup
+				item.JoinRequest = ch.JoinRequest
+				if !ch.Min {
+					item.NotJoined = ch.Left
+				}
 				item.MemberCount = ch.ParticipantsCount
 				if p, ok := ch.Photo.(*tg.ChatPhoto); ok && p.PhotoID != 0 {
 					item.AvatarPhotoID = p.PhotoID

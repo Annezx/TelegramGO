@@ -756,6 +756,7 @@ func (m *AccountManager) OpenTGLink(raw string) bool {
 				m.showNotice(fmt.Sprintf("解析 @%s 失败：%s", link.Username, errMsg))
 				return
 			}
+			m.DismissBotNotice()
 			m.upsertDialog(id, *dlg)
 			m.openPeerWithTarget(id, dlg.Peer, link.PostID, link.Text, link.StartParam)
 		})
@@ -860,6 +861,309 @@ func (m *AccountManager) CloseBotAlert() {
 	m.post(func() {
 		m.State.BotAlertOpen.Set(false)
 	})
+}
+
+// JoinActivePeer joins the currently open unjoined public group/supergroup/channel.
+func (m *AccountManager) JoinActivePeer() {
+	peer := m.State.ActivePeer.Peek()
+	if peer.IsZero() {
+		return
+	}
+	m.JoinPeer(peer)
+}
+
+// JoinPeer invokes channels.joinChannel for an unjoined public group/supergroup/channel,
+// handles admin-approval join requests (INVITE_REQUEST_SENT), and transitions the UI into
+// active member mode once joined.
+func (m *AccountManager) JoinPeer(peer domain.PeerKey) {
+	if peer.IsZero() {
+		return
+	}
+	if !m.joiningPeer.CompareAndSwap(false, true) {
+		return
+	}
+
+	m.mu.Lock()
+	id := m.activeID
+	rt, ok := m.runtimes[id]
+	if !ok || rt.Backend == nil || rt.Cache == nil {
+		m.mu.Unlock()
+		m.joiningPeer.Store(false)
+		return
+	}
+	existing, hasExisting := m.findDialogSnapshotLocked(rt, peer)
+	b := rt.Backend
+	m.mu.Unlock()
+
+	if hasExisting && !existing.NotJoined {
+		m.joiningPeer.Store(false)
+		return
+	}
+
+	m.post(func() {
+		m.State.JoiningPeer.Set(true)
+	})
+
+	m.goRun(func() {
+		defer func() {
+			m.joiningPeer.Store(false)
+			m.post(func() {
+				m.State.JoiningPeer.Set(false)
+			})
+		}()
+
+		ctx, cancel := context.WithTimeout(m.rootCtx, 20*time.Second)
+		defer cancel()
+
+		joinedDlg, pendingApproval, err := b.JoinPeer(ctx, peer)
+		if err != nil {
+			m.showNotice(formatJoinPeerError(err))
+			return
+		}
+
+		if pendingApproval {
+			m.mu.Lock()
+			rt, ok := m.runtimes[id]
+			if ok && rt.Cache != nil {
+				dialogs := rt.Cache.Dialogs()
+				updated := false
+				for i := range dialogs {
+					if dialogs[i].Peer == peer {
+						dialogs[i].NotJoined = true
+						dialogs[i].JoinRequest = true
+						dialogs[i].JoinRequestSent = true
+						updated = true
+						break
+					}
+				}
+				if updated {
+					_ = rt.Cache.SaveDialogs(dialogs)
+					stillActive := m.activeID == id
+					m.mu.Unlock()
+					if stillActive {
+						m.post(func() {
+							if m.State.ActiveAccountID.Peek() == id {
+								m.State.Dialogs.Set(dialogs)
+							}
+						})
+					}
+				} else {
+					m.mu.Unlock()
+				}
+			} else {
+				m.mu.Unlock()
+			}
+			m.showNotice("已提交加入申请，等待管理员审批")
+			return
+		}
+
+		var finalDlg domain.Dialog
+		if hasExisting {
+			finalDlg = existing
+		} else {
+			finalDlg = domain.Dialog{Peer: peer, LastMessageAt: time.Now()}
+		}
+		if joinedDlg != nil {
+			finalDlg = mergeJoinedDialog(finalDlg, *joinedDlg)
+		}
+		finalDlg.NotJoined = false
+		finalDlg.JoinRequestSent = false
+
+		m.upsertDialog(id, finalDlg)
+		m.loadHistoryAsync(id, peer)
+		m.loadBotInfoAsync(id, peer)
+
+		title := strings.TrimSpace(finalDlg.Title)
+		if title == "" {
+			title = peer.String()
+		}
+		m.showNotice("已加入「" + title + "」")
+	})
+}
+
+func mergeJoinedDialog(base, fresh domain.Dialog) domain.Dialog {
+	out := base
+	if fresh.Peer != (domain.PeerKey{}) {
+		out.Peer = fresh.Peer
+	}
+	if fresh.AccessHash != 0 {
+		out.AccessHash = fresh.AccessHash
+	}
+	if fresh.Title != "" {
+		out.Title = fresh.Title
+	}
+	if fresh.Username != "" {
+		out.Username = fresh.Username
+	}
+	if fresh.AvatarColor != "" && out.AvatarColor == "" {
+		out.AvatarColor = fresh.AvatarColor
+	}
+	if fresh.AvatarPhotoID != 0 {
+		out.AvatarPhotoID = fresh.AvatarPhotoID
+		out.AvatarDCID = fresh.AvatarDCID
+		out.AvatarFileKey = fresh.AvatarFileKey
+	}
+	if fresh.AvatarLocalPath != "" {
+		out.AvatarLocalPath = fresh.AvatarLocalPath
+	}
+	out.IsBroadcast = fresh.IsBroadcast
+	out.IsMegagroup = fresh.IsMegagroup
+	out.IsVerified = fresh.IsVerified
+	out.JoinRequest = fresh.JoinRequest
+	out.NotJoined = fresh.NotJoined
+	if fresh.MemberCount > 0 {
+		out.MemberCount = fresh.MemberCount
+	}
+	if fresh.LastMessageID > out.LastMessageID {
+		out.LastMessageID = fresh.LastMessageID
+		if fresh.LastMessageText != "" {
+			out.LastMessageText = fresh.LastMessageText
+		}
+		if !fresh.LastMessageAt.IsZero() {
+			out.LastMessageAt = fresh.LastMessageAt
+		}
+	}
+	return out
+}
+
+// refreshPeerDialogInfoAsync refreshes live group/channel membership (NotJoined/Left),
+// megagroup/broadcast classification, join-request flag, and participant count when opening a peer.
+func (m *AccountManager) refreshPeerDialogInfoAsync(id domain.AccountID, peer domain.PeerKey) {
+	if peer.IsZero() || (peer.Type != domain.PeerChannel && peer.Type != domain.PeerChat) {
+		return
+	}
+	m.mu.Lock()
+	rt, ok := m.runtimes[id]
+	if !ok || rt.Backend == nil || rt.Cache == nil {
+		m.mu.Unlock()
+		return
+	}
+	b := rt.Backend
+	m.mu.Unlock()
+
+	m.goRun(func() {
+		ctx, cancel := context.WithTimeout(m.rootCtx, 12*time.Second)
+		defer cancel()
+
+		fresh, err := b.GetPeerDialogInfo(ctx, peer)
+		if err != nil || fresh == nil {
+			return
+		}
+
+		m.mu.Lock()
+		rt, ok := m.runtimes[id]
+		if !ok || rt.Cache == nil {
+			m.mu.Unlock()
+			return
+		}
+		dialogs := rt.Cache.Dialogs()
+		idx := findDialogIndex(dialogs, peer)
+		changed := false
+		if idx >= 0 {
+			prev := dialogs[idx]
+			merged := mergeJoinedDialog(prev, *fresh)
+			if merged.NotJoined {
+				merged.JoinRequestSent = prev.JoinRequestSent || fresh.JoinRequestSent
+			} else {
+				merged.JoinRequestSent = false
+			}
+			if merged.NotJoined != prev.NotJoined ||
+				merged.IsBroadcast != prev.IsBroadcast ||
+				merged.IsMegagroup != prev.IsMegagroup ||
+				merged.JoinRequest != prev.JoinRequest ||
+				merged.JoinRequestSent != prev.JoinRequestSent ||
+				merged.MemberCount != prev.MemberCount ||
+				merged.Title != prev.Title ||
+				merged.Username != prev.Username ||
+				merged.AccessHash != prev.AccessHash {
+				dialogs[idx] = merged
+				changed = true
+			}
+		} else {
+			m.historyMu.Lock()
+			isCurPeer := m.activePeer == peer
+			m.historyMu.Unlock()
+			if isCurPeer {
+				dialogs = append(dialogs, *fresh)
+				sortDialogs(dialogs)
+				changed = true
+			}
+		}
+		if !changed {
+			m.mu.Unlock()
+			return
+		}
+		_ = rt.Cache.SaveDialogs(dialogs)
+		stillActive := m.activeID == id
+		m.mu.Unlock()
+
+		if stillActive {
+			m.post(func() {
+				if m.State.ActiveAccountID.Peek() == id {
+					m.State.Dialogs.Set(dialogs)
+				}
+			})
+		}
+	})
+}
+
+func formatJoinPeerError(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	upper := strings.ToUpper(msg)
+	switch {
+	case strings.Contains(upper, "CHANNELS_TOO_MUCH"), strings.Contains(upper, "USER_CHANNELS_TOO_MUCH"):
+		return "加入失败：已加入的群组或频道数量达到上限"
+	case strings.Contains(upper, "CHANNEL_PRIVATE"):
+		return "加入失败：该群组或频道为私密会话，请通过有效邀请链接加入"
+	case strings.Contains(upper, "USER_BANNED_IN_CHANNEL"):
+		return "加入失败：当前账号已被限制加入该群组或频道"
+	case strings.Contains(upper, "INVITE_HASH_EXPIRED"), strings.Contains(upper, "INVITE_HASH_INVALID"):
+		return "加入失败：邀请链接无效或已过期"
+	case strings.Contains(upper, "EOF"), strings.Contains(upper, "CONNECTION RESET"), strings.Contains(msg, "MTProto"):
+		return "MTProto 连接已断开，请稍后重试加入"
+	default:
+		return "加入失败：" + msg
+	}
+}
+
+func (m *AccountManager) handleSendNotMemberError(id domain.AccountID, peer domain.PeerKey, err error) {
+	if err == nil || peer.Type != domain.PeerChannel {
+		return
+	}
+	upper := strings.ToUpper(err.Error())
+	if !strings.Contains(upper, "CHAT_GUEST_SEND_FORBIDDEN") &&
+		!strings.Contains(upper, "USER_NOT_PARTICIPANT") &&
+		!strings.Contains(upper, "CHANNEL_PRIVATE") {
+		return
+	}
+	m.mu.Lock()
+	rt, ok := m.runtimes[id]
+	if !ok || rt.Cache == nil {
+		m.mu.Unlock()
+		return
+	}
+	dialogs := rt.Cache.Dialogs()
+	idx := findDialogIndex(dialogs, peer)
+	updated := false
+	if idx >= 0 && !dialogs[idx].NotJoined {
+		dialogs[idx].NotJoined = true
+		_ = rt.Cache.SaveDialogs(dialogs)
+		updated = true
+	}
+	stillActive := m.activeID == id
+	m.mu.Unlock()
+
+	if stillActive && updated {
+		m.post(func() {
+			if m.State.ActiveAccountID.Peek() == id {
+				m.State.Dialogs.Set(dialogs)
+			}
+		})
+	}
+	m.showNotice("请先点击下方「加入群组」按钮后再发送消息")
 }
 
 func (m *AccountManager) upsertDialog(id domain.AccountID, dlg domain.Dialog) {
@@ -1030,6 +1334,9 @@ func (m *AccountManager) sendTextToPeer(peer domain.PeerKey, text string, replyT
 					m.State.Messages.Set(cur)
 				}
 			})
+			if err != nil {
+				m.handleSendNotMemberError(id, peer, err)
+			}
 		}
 	})
 }

@@ -417,6 +417,7 @@ func (m *AccountManager) DeleteOrLeaveDialog(peer domain.PeerKey) {
 		return
 	}
 	wasArchived := dialogs[idx].IsArchived()
+	wasNotJoined := dialogs[idx].NotJoined
 	dialogs = slices.Delete(dialogs, idx, idx+1)
 	_ = rt.Cache.SaveDialogs(dialogs)
 	_ = rt.Cache.SaveMessages(peer, nil)
@@ -473,7 +474,7 @@ func (m *AccountManager) DeleteOrLeaveDialog(peer domain.PeerKey) {
 		m.SelectPeer(nextPeer)
 	}
 
-	if b != nil {
+	if b != nil && !wasNotJoined {
 		m.goRun(func() {
 			ctx, cancel := context.WithTimeout(m.rootCtx, 15*time.Second)
 			defer cancel()

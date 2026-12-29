@@ -206,7 +206,7 @@ func (c *Client) StartBot(ctx context.Context, botPeer domain.PeerKey, startPara
 	return err
 }
 
-// ResolveUsername resolves an existing mock dialog by username or creates a new resolved preview dialog.
+// ResolveUsername resolves an existing mock dialog by username or creates a new unjoined preview group/channel dialog.
 func (c *Client) ResolveUsername(_ context.Context, username string) (*domain.Dialog, error) {
 	username = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(username), "@"))
 	if username == "" {
@@ -220,7 +220,13 @@ func (c *Client) ResolveUsername(_ context.Context, username string) (*domain.Di
 			return &cp, nil
 		}
 	}
-	// Dynamically materialize a resolved dialog for arbitrary t.me/<username> links in mock mode.
+	for _, d := range c.previewDialogs {
+		if strings.EqualFold(d.Username, username) {
+			cp := d
+			return &cp, nil
+		}
+	}
+	// Dynamically materialize an unjoined public supergroup/channel preview (or bot user) for t.me/<username>.
 	isBot := strings.HasSuffix(username, "bot")
 	peerType := domain.PeerChannel
 	if isBot {
@@ -235,16 +241,33 @@ func (c *Client) ResolveUsername(_ context.Context, username string) (*domain.Di
 	}
 	id = 8000 + (id % 90000)
 	peer := domain.PeerKey{Type: peerType, ID: id}
+	isBroadcast := !isBot && (strings.Contains(username, "channel") || strings.Contains(username, "news"))
+	isMegagroup := !isBot && !isBroadcast
+	joinRequest := !isBot && (strings.Contains(username, "approval") || strings.Contains(username, "request"))
+	memberCount := 0
+	if !isBot {
+		memberCount = 128
+	}
 	dlg := domain.Dialog{
 		Peer:            peer,
 		Title:           "@" + username,
 		Username:        username,
 		AvatarColor:     "#0EA5E9",
 		IsBot:           isBot,
+		IsBroadcast:     isBroadcast,
+		IsMegagroup:     isMegagroup,
+		NotJoined:       !isBot,
+		JoinRequest:     joinRequest,
+		MemberCount:     memberCount,
+		LastMessageID:   1,
 		LastMessageText: "通过 Telegram 短链解析打开的会话",
 		LastMessageAt:   time.Now(),
 	}
-	c.dialogs = append(c.dialogs, dlg)
+	if isBot {
+		c.dialogs = append(c.dialogs, dlg)
+	} else {
+		c.previewDialogs[peer.String()] = dlg
+	}
 	c.messages[peer.String()] = []domain.Message{
 		{
 			ID:         1,
@@ -257,6 +280,80 @@ func (c *Client) ResolveUsername(_ context.Context, username string) (*domain.Di
 		},
 	}
 	return &dlg, nil
+}
+
+// JoinPeer joins an unjoined preview supergroup/channel in mock mode.
+func (c *Client) JoinPeer(_ context.Context, peer domain.PeerKey) (*domain.Dialog, bool, error) {
+	if peer.IsZero() {
+		return nil, false, errors.New("会话标识无效")
+	}
+	if peer.Type != domain.PeerChannel {
+		return nil, false, errors.New("当前仅支持直接加入公开群组或频道")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	for i := range c.dialogs {
+		if c.dialogs[i].Peer == peer {
+			c.dialogs[i].NotJoined = false
+			c.dialogs[i].JoinRequestSent = false
+			cp := c.dialogs[i]
+			return &cp, false, nil
+		}
+	}
+
+	dlg, ok := c.previewDialogs[peer.String()]
+	if !ok {
+		return nil, false, errors.New("未找到该群组或频道")
+	}
+	if dlg.JoinRequest {
+		dlg.JoinRequestSent = true
+		c.previewDialogs[peer.String()] = dlg
+		return nil, true, nil
+	}
+
+	dlg.NotJoined = false
+	dlg.JoinRequestSent = false
+	dlg.MemberCount++
+	now := time.Now()
+	c.nextMsgID++
+	welcome := domain.Message{
+		ID:         c.nextMsgID,
+		Peer:       peer,
+		SenderName: dlg.Title,
+		Outgoing:   false,
+		Date:       now,
+		Text:       fmt.Sprintf("欢迎加入 %s！现在可以正常接收更新与参与讨论。", dlg.Title),
+		Status:     domain.StatusSent,
+	}
+	c.messages[peer.String()] = append(c.messages[peer.String()], welcome)
+	dlg.LastMessageID = welcome.ID
+	dlg.LastMessageText = welcome.Text
+	dlg.LastMessageAt = now
+	delete(c.previewDialogs, peer.String())
+	c.dialogs = append(c.dialogs, dlg)
+	cp := dlg
+	return &cp, false, nil
+}
+
+// GetPeerDialogInfo returns live mock membership and metadata for a peer.
+func (c *Client) GetPeerDialogInfo(_ context.Context, peer domain.PeerKey) (*domain.Dialog, error) {
+	if peer.IsZero() {
+		return nil, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, d := range c.dialogs {
+		if d.Peer == peer {
+			cp := d
+			return &cp, nil
+		}
+	}
+	if d, ok := c.previewDialogs[peer.String()]; ok {
+		cp := d
+		return &cp, nil
+	}
+	return nil, nil
 }
 
 // CheckChatInvite simulates messages.checkChatInvite for t.me/+hash and tg://join?invite=hash links.
@@ -317,6 +414,7 @@ func (c *Client) ImportChatInvite(_ context.Context, hash string) (*domain.Dialo
 		Peer:            peer,
 		Title:           title,
 		AvatarColor:     "#10B981",
+		IsMegagroup:     true,
 		MemberCount:     129,
 		LastMessageID:   901,
 		LastMessageText: "欢迎通过私密邀请短链加入本群！",

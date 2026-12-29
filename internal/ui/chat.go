@@ -71,6 +71,21 @@ func chatPane(mgr *app.AccountManager) {
 		return mgr.State.PendingFilePath.Get() != ""
 	})
 
+	canJoinActivePeer := ui.NewMemo(func() bool {
+		d := activeDialog.Get()
+		return d != nil && d.CanJoin()
+	})
+
+	hasReplyKB := ui.NewMemo(func() bool {
+		kb := mgr.State.ReplyKeyboard.Get()
+		return kb != nil && len(kb.Rows) > 0
+	})
+
+	canSend := ui.NewMemo(func() bool {
+		return strings.TrimSpace(mgr.State.Draft.Get()) != "" ||
+			mgr.State.PendingFilePath.Get() != ""
+	})
+
 	// Use SQLite FTS5 + CJK local full-text search when in-chat search is active.
 	visibleMessages := ui.NewMemoFunc(func() []domain.Message {
 		all := mgr.State.Messages.Get()
@@ -107,13 +122,13 @@ func chatPane(mgr *app.AccountManager) {
 		)).
 		Draw(drawChatWallpaper).
 		OnFileDragOver(func(over bool) {
-			if !mgr.State.ActivePeer.Peek().IsZero() {
+			if !mgr.State.ActivePeer.Peek().IsZero() && !canJoinActivePeer.Peek() {
 				mgr.State.DragFileOver.Set(over)
 			}
 		}).
 		OnFileDrop(func(files []string) {
 			mgr.State.DragFileOver.Set(false)
-			if len(files) > 0 && !mgr.State.ActivePeer.Peek().IsZero() {
+			if len(files) > 0 && !mgr.State.ActivePeer.Peek().IsZero() && !canJoinActivePeer.Peek() {
 				mgr.AttachFile(files[0])
 			}
 		}).
@@ -144,9 +159,33 @@ func chatPane(mgr *app.AccountManager) {
 							}
 							switch d.Peer.Type {
 							case domain.PeerChannel:
-								return fmt.Sprintf("频道 · %d 位订阅者", d.MemberCount)
+								var base string
+								if d.IsGroup() {
+									if d.MemberCount > 0 {
+										base = fmt.Sprintf("群组 · %d 位成员", d.MemberCount)
+									} else {
+										base = "公开群组"
+									}
+								} else {
+									if d.MemberCount > 0 {
+										base = fmt.Sprintf("频道 · %d 位订阅者", d.MemberCount)
+									} else {
+										base = "频道"
+									}
+								}
+								if d.NotJoined {
+									if d.JoinRequestSent {
+										return base + " · 等待入群审批"
+									}
+									return base + " · 未加入"
+								}
+								return base
 							case domain.PeerChat:
-								return fmt.Sprintf("群组 · %d 位成员", d.MemberCount)
+								base := fmt.Sprintf("群组 · %d 位成员", d.MemberCount)
+								if d.NotJoined {
+									return base + " · 已退出"
+								}
+								return base
 							default:
 								if d.IsBot {
 									if d.Username != "" {
@@ -777,83 +816,116 @@ func chatPane(mgr *app.AccountManager) {
 						// Collapsible frosted custom ReplyKeyboardMarkup panel above the 62-DIP composer bar.
 						botReplyKeyboardPanel(mgr)
 
-						// Frosted Composer bar with Apple Liquid Glass capsules (strictly aligned 62 DIP height with left bottom account dock):
-						// [Liquid Glass Paperclip] [Liquid Glass Bot Menu?] ( [Liquid Glass Input Capsule] [BotKB?] [Emoji] ) [Liquid Glass Mic / Send]
+						// Frosted Composer bar (62 DIP height): displays macOS-style "加入群组 / 加入频道" action bar when
+						// previewing an unjoined group/channel, or the Apple Liquid Glass message/voice composer once joined.
 						composerRow := ui.Row().Style(styleComposerBar).Label("消息输入栏")
 						applyFrostedSurface(composerRow, glassBlurHeader, colorComposerBarBg, 0, true).Children(func() {
-							ui.Show(mgr.State.RecordingVoice, func() {
-								voiceRecordingComposerBar(mgr)
+							ui.Show(canJoinActivePeer, func() {
+								joinPeerComposerBar(mgr, activeDialog)
 							}, func() {
-								emojiOpen := ui.NewSignal(false)
-								var emojiAnchor ui.Element
-								var inputEl *ui.TextInputElement
+								ui.Show(mgr.State.RecordingVoice, func() {
+									voiceRecordingComposerBar(mgr)
+								}, func() {
+									emojiOpen := ui.NewSignal(false)
+									var emojiAnchor ui.Element
+									var inputEl *ui.TextInputElement
 
-								// Left circular Liquid Glass attachment button.
-								ui.ButtonBase().
-									Label("添加附件").
-									Tooltip("发送图片或文件（也支持直接拖拽文件到聊天区）").
-									Material(glassMatCircleBtn).
-									Style(styleComposerCircleBtn).
-									OnClick(func() {
-										pickAndAttachFile(mgr)
-									}).
-									Children(func() {
-										ui.Icon(svgPaperclip).Style(s.Size(20, 20))
-									})
-
-								// Optional Telegram Bot command menu button & upward Liquid Glass command popover.
-								botMenuButtonAndPopover(mgr)
-
-								// Center rounded Apple Liquid Glass capsule containing borderless TextInput + optional ReplyKB toggle + Emoji button.
-								ui.Row().
-									Material(glassMatPill).
-									Style(styleComposerPill).
-									Label("胶囊消息框").
-									Children(func() {
-										inputEl = ui.TextInputBase(mgr.State.Draft).
-											Placeholder(func() string {
-												if mgr.State.EditingMsgID.Get() > 0 {
-													return "编辑消息内容..."
-												}
-												if mgr.State.PendingFilePath.Get() != "" {
-													return "添加图片/文件说明..."
-												}
-												if kb := mgr.State.ReplyKeyboard.Get(); kb != nil && kb.Placeholder != "" {
-													return kb.Placeholder
-												}
-												return "输入消息..."
-											}).
-											OnSubmit(func() {
-												mgr.SendDraft()
-											})
-										inputEl.
-											Label("消息输入框").
-											Style(s.Of(
-												s.Grow(1),
-												s.MinWidth(0),
-												s.Padding(9, 2),
-												s.Overflow(s.Clip),
-												s.Cursor(s.CursorText),
-												s.FontSize(14),
-												s.Background(s.Transparent),
-												s.TextColor(colorBubbleText),
-												s.PlaceholderColor(colorComposerPlaceholder),
-												s.CaretColor(colorBrand),
-											))
-
-										hasReplyKB := ui.NewMemo(func() bool {
-											kb := mgr.State.ReplyKeyboard.Get()
-											return kb != nil && len(kb.Rows) > 0
+									// Left circular Liquid Glass attachment button.
+									ui.ButtonBase().
+										Label("添加附件").
+										Tooltip("发送图片或文件（也支持直接拖拽文件到聊天区）").
+										Material(glassMatCircleBtn).
+										Style(styleComposerCircleBtn).
+										OnClick(func() {
+											pickAndAttachFile(mgr)
+										}).
+										Children(func() {
+											ui.Icon(svgPaperclip).Style(s.Size(20, 20))
 										})
-										ui.Show(hasReplyKB, func() {
-											ui.ButtonBase().
-												Label("切换回复键盘").
-												Tooltip(func() string {
-													if mgr.State.ShowReplyKeyboard.Get() {
-														return "收起机器人快捷键盘"
+
+									// Optional Telegram Bot command menu button & upward Liquid Glass command popover.
+									botMenuButtonAndPopover(mgr)
+
+									// Center rounded Apple Liquid Glass capsule containing borderless TextInput + optional ReplyKB toggle + Emoji button.
+									ui.Row().
+										Material(glassMatPill).
+										Style(styleComposerPill).
+										Label("胶囊消息框").
+										Children(func() {
+											inputEl = ui.TextInputBase(mgr.State.Draft).
+												Placeholder(func() string {
+													if mgr.State.EditingMsgID.Get() > 0 {
+														return "编辑消息内容..."
 													}
-													return "展开机器人快捷键盘"
+													if mgr.State.PendingFilePath.Get() != "" {
+														return "添加图片/文件说明..."
+													}
+													if kb := mgr.State.ReplyKeyboard.Get(); kb != nil && kb.Placeholder != "" {
+														return kb.Placeholder
+													}
+													return "输入消息..."
 												}).
+												OnSubmit(func() {
+													mgr.SendDraft()
+												})
+											inputEl.
+												Label("消息输入框").
+												Style(s.Of(
+													s.Grow(1),
+													s.MinWidth(0),
+													s.Padding(9, 2),
+													s.Overflow(s.Clip),
+													s.Cursor(s.CursorText),
+													s.FontSize(14),
+													s.Background(s.Transparent),
+													s.TextColor(colorBubbleText),
+													s.PlaceholderColor(colorComposerPlaceholder),
+													s.CaretColor(colorBrand),
+												))
+
+											ui.Show(hasReplyKB, func() {
+												ui.ButtonBase().
+													Label("切换回复键盘").
+													Tooltip(func() string {
+														if mgr.State.ShowReplyKeyboard.Get() {
+															return "收起机器人快捷键盘"
+														}
+														return "展开机器人快捷键盘"
+													}).
+													Style(s.Of(
+														s.Size(32, 32),
+														s.NoShrink(true),
+														s.Radius(16),
+														s.Align(s.Center),
+														s.Justify(s.Center),
+														s.Dynamic(func() s.Attr {
+															if mgr.State.ShowReplyKeyboard.Get() {
+																return s.Of(
+																	s.Background(colorHeaderBtnActive),
+																	s.TextColor(colorBrand),
+																)
+															}
+															return s.Of(
+																s.TextColor(colorComposerPlaceholder),
+																s.Hover(s.Of(
+																	s.Background(colorHeaderBtnHover),
+																	s.TextColor(colorComposerIcon),
+																)),
+															)
+														}),
+													)).
+													OnClick(func() {
+														mgr.ToggleReplyKeyboard()
+													}).
+													Children(func() {
+														ui.Icon(svgBotKeyboard).Style(s.Size(20, 20))
+													})
+											})
+
+											ui.ButtonBase().
+												Ref(&emojiAnchor).
+												Label("表情符号").
+												Tooltip("插入 Emoji 表情").
 												Style(s.Of(
 													s.Size(32, 32),
 													s.NoShrink(true),
@@ -861,7 +933,7 @@ func chatPane(mgr *app.AccountManager) {
 													s.Align(s.Center),
 													s.Justify(s.Center),
 													s.Dynamic(func() s.Attr {
-														if mgr.State.ShowReplyKeyboard.Get() {
+														if emojiOpen.Get() {
 															return s.Of(
 																s.Background(colorHeaderBtnActive),
 																s.TextColor(colorBrand),
@@ -877,109 +949,72 @@ func chatPane(mgr *app.AccountManager) {
 													}),
 												)).
 												OnClick(func() {
-													mgr.ToggleReplyKeyboard()
+													emojiOpen.Set(!emojiOpen.Peek())
 												}).
 												Children(func() {
-													ui.Icon(svgBotKeyboard).Style(s.Size(20, 20))
+													ui.Icon(svgEmojiSmiley).Style(s.Size(22, 22))
 												})
 										})
 
+									// Upward Apple Liquid Glass Emoji Picker Popover anchored to the smiley button.
+									emojiPickerPopover(emojiAnchor, emojiOpen, func(emoji string) {
+										if inputEl != nil {
+											cur := mgr.State.Draft.Peek()
+											start, end := inputEl.TextSelection()
+											if cur != "" && start == 0 && end == 0 {
+												n := utf8.RuneCountInString(cur)
+												inputEl.ReplaceText(n, n, emoji)
+											} else {
+												inputEl.ReplaceText(start, end, emoji)
+											}
+											return
+										}
+										mgr.State.Draft.Update(func(cur string) string {
+											return cur + emoji
+										})
+									})
+
+									// Right circular Liquid Glass action button: Microphone when empty, Apple Blue Liquid Glass Send when ready.
+									ui.Show(canSend, func() {
 										ui.ButtonBase().
-											Ref(&emojiAnchor).
-											Label("表情符号").
-											Tooltip("插入 Emoji 表情").
-											Style(s.Of(
-												s.Size(32, 32),
-												s.NoShrink(true),
-												s.Radius(16),
-												s.Align(s.Center),
-												s.Justify(s.Center),
-												s.Dynamic(func() s.Attr {
-													if emojiOpen.Get() {
-														return s.Of(
-															s.Background(colorHeaderBtnActive),
-															s.TextColor(colorBrand),
-														)
-													}
-													return s.Of(
-														s.TextColor(colorComposerPlaceholder),
-														s.Hover(s.Of(
-															s.Background(colorHeaderBtnHover),
-															s.TextColor(colorComposerIcon),
-														)),
-													)
-												}),
-											)).
+											Label(func() string {
+												if mgr.State.EditingMsgID.Get() > 0 {
+													return "保存消息"
+												}
+												return "发送消息"
+											}).
+											Tooltip(func() string {
+												if mgr.State.EditingMsgID.Get() > 0 {
+													return "保存编辑 (Enter)"
+												}
+												return "发送消息 (Enter)"
+											}).
+											Material(glassMatAccentBtn).
+											Style(styleComposerSendCircleBtn).
 											OnClick(func() {
-												emojiOpen.Set(!emojiOpen.Peek())
+												mgr.SendDraft()
 											}).
 											Children(func() {
-												ui.Icon(svgEmojiSmiley).Style(s.Size(22, 22))
+												ui.Icon(func() *ui.SVG {
+													if mgr.State.EditingMsgID.Get() > 0 {
+														return svgCheckmark
+													}
+													return svgSendPlane
+												}).Style(s.Size(19, 19))
+											})
+									}, func() {
+										ui.ButtonBase().
+											Label("语音消息").
+											Tooltip("点击开始录制语音消息（Ogg Opus）").
+											Material(glassMatCircleBtn).
+											Style(styleComposerCircleBtn).
+											OnClick(func() {
+												mgr.StartVoiceRecording()
+											}).
+											Children(func() {
+												ui.Icon(svgMicrophone).Style(s.Size(20, 20))
 											})
 									})
-
-								// Upward Apple Liquid Glass Emoji Picker Popover anchored to the smiley button.
-								emojiPickerPopover(emojiAnchor, emojiOpen, func(emoji string) {
-									if inputEl != nil {
-										cur := mgr.State.Draft.Peek()
-										start, end := inputEl.TextSelection()
-										if cur != "" && start == 0 && end == 0 {
-											n := utf8.RuneCountInString(cur)
-											inputEl.ReplaceText(n, n, emoji)
-										} else {
-											inputEl.ReplaceText(start, end, emoji)
-										}
-										return
-									}
-									mgr.State.Draft.Update(func(cur string) string {
-										return cur + emoji
-									})
-								})
-
-								// Right circular Liquid Glass action button: Microphone when empty, Apple Blue Liquid Glass Send when ready.
-								canSend := ui.NewMemo(func() bool {
-									return strings.TrimSpace(mgr.State.Draft.Get()) != "" ||
-										mgr.State.PendingFilePath.Get() != ""
-								})
-								ui.Show(canSend, func() {
-									ui.ButtonBase().
-										Label(func() string {
-											if mgr.State.EditingMsgID.Get() > 0 {
-												return "保存消息"
-											}
-											return "发送消息"
-										}).
-										Tooltip(func() string {
-											if mgr.State.EditingMsgID.Get() > 0 {
-												return "保存编辑 (Enter)"
-											}
-											return "发送消息 (Enter)"
-										}).
-										Material(glassMatAccentBtn).
-										Style(styleComposerSendCircleBtn).
-										OnClick(func() {
-											mgr.SendDraft()
-										}).
-										Children(func() {
-											ui.Icon(func() *ui.SVG {
-												if mgr.State.EditingMsgID.Get() > 0 {
-													return svgCheckmark
-												}
-												return svgSendPlane
-											}).Style(s.Size(19, 19))
-										})
-								}, func() {
-									ui.ButtonBase().
-										Label("语音消息").
-										Tooltip("点击开始录制语音消息（Ogg Opus）").
-										Material(glassMatCircleBtn).
-										Style(styleComposerCircleBtn).
-										OnClick(func() {
-											mgr.StartVoiceRecording()
-										}).
-										Children(func() {
-											ui.Icon(svgMicrophone).Style(s.Size(20, 20))
-										})
 								})
 							})
 						})
@@ -1201,4 +1236,102 @@ func statusGlyph(st domain.SendStatus) string {
 	default:
 		return "✓"
 	}
+}
+
+// joinPeerComposerBar renders the bottom Apple Liquid Glass "加入群组 / 加入频道 / 申请加入"
+// action bar inside the 62-DIP composer slot when previewing an unjoined public group or channel.
+func joinPeerComposerBar(mgr *app.AccountManager, activeDialog *ui.Memo[*domain.Dialog]) {
+	ui.Row().
+		Style(s.Of(
+			s.Width(s.Fill),
+			s.Height(s.Fill),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+		)).
+		Children(func() {
+			ui.ButtonBase().
+				Label("加入当前群组").
+				Tooltip(func() string {
+					if d := activeDialog.Get(); d != nil {
+						return d.JoinActionLabel()
+					}
+					return "加入群组"
+				}).
+				Disabled(func() bool {
+					if mgr.State.JoiningPeer.Get() {
+						return true
+					}
+					d := activeDialog.Get()
+					return d == nil || d.JoinRequestSent
+				}).
+				Style(s.Of(
+					s.MinWidth(220),
+					s.Height(40),
+					s.PaddingX(26),
+					s.Radius(20),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.Gap(8),
+					s.Cursor(s.CursorPointer),
+					shadowGlassControl,
+					s.Dynamic(func() s.Attr {
+						d := activeDialog.Get()
+						if d != nil && d.JoinRequestSent {
+							return s.Of(
+								s.Background(colorGroupedCardBg),
+								s.BorderColor(colorGroupedCardBorder),
+								s.BorderWidth(1),
+								s.TextColor(colorSyncing),
+							)
+						}
+						return s.Of(
+							s.Background(colorBrand),
+							s.BorderColor(s.LightDark(s.RGBA(255, 255, 255, 0.35), s.RGBA(255, 255, 255, 0.18))),
+							s.BorderWidth(1),
+							s.TextColor(s.Hex("#FFFFFF")),
+							s.Hover(s.Background(colorBrandHover)),
+						)
+					}),
+				)).
+				OnClick(func() {
+					mgr.JoinActivePeer()
+				}).
+				Children(func() {
+					ui.Show(mgr.State.JoiningPeer, func() {
+						ui.Spinner()
+						ui.Text("正在加入…").Style(s.Of(
+							s.FontSize(14),
+							s.FontWeight(s.Semibold),
+							s.TextColor(s.Hex("#FFFFFF")),
+						))
+					}, func() {
+						ui.Show(func() bool {
+							d := activeDialog.Get()
+							return d == nil || !d.JoinRequestSent
+						}, func() {
+							ui.Icon(svgUserPlus).Style(s.Of(
+								s.Size(17, 17),
+								s.NoShrink(true),
+								s.TextColor(s.Hex("#FFFFFF")),
+							))
+						})
+						ui.Text(func() string {
+							if d := activeDialog.Get(); d != nil {
+								return d.JoinActionLabel()
+							}
+							return "加入群组"
+						}).Style(s.Of(
+							s.FontSize(14),
+							s.FontWeight(s.Semibold),
+							s.SingleLine(true),
+							s.Dynamic(func() s.Attr {
+								if d := activeDialog.Get(); d != nil && d.JoinRequestSent {
+									return s.TextColor(colorSyncing)
+								}
+								return s.TextColor(s.Hex("#FFFFFF"))
+							}),
+						))
+					})
+				})
+		})
 }
