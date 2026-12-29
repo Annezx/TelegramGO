@@ -1,7 +1,7 @@
 {
   "name": "TelegramGO",
   "identifier": "com.annezx.telegramgo",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "description": "Pure Go Telegram desktop client built with MyGo Native UI and gotd/td (MTProto)",
   "urlSchemes": ["tg"]
 }
