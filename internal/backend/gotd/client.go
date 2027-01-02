@@ -173,7 +173,7 @@ func (c *Client) newTelegramClient(
 		Device: telegram.DeviceConfig{
 			DeviceModel:    "TelegramGO Desktop",
 			SystemVersion:  "Pure Go / MyGo",
-			AppVersion:     "1.0.7",
+			AppVersion:     "1.0.8",
 			SystemLangCode: "zh",
 			LangCode:       "zh",
 		},
