@@ -125,10 +125,15 @@ type RootState struct {
 	ShowSettings        *ui.Signal[bool]
 	ShowAddAccount      *ui.Signal[bool]
 	ShowCloseConfirm    *ui.Signal[bool]
-	ThemeMode           *ui.Signal[domain.ThemeMode]
-	CloseToTray         *ui.Signal[bool]
-	SplitSize           *ui.Signal[float32]
-	WindowMaximized     *ui.Signal[bool]
+	ThemeMode            *ui.Signal[domain.ThemeMode]
+	CloseToTray          *ui.Signal[bool]
+	NotificationsEnabled *ui.Signal[bool]
+	NotificationPreview  *ui.Signal[bool]
+	NotificationSound    *ui.Signal[bool]
+	NotificationBadge    *ui.Signal[bool]
+	NotificationStatus   *ui.Signal[string]
+	SplitSize            *ui.Signal[float32]
+	WindowMaximized      *ui.Signal[bool]
 
 	// Auth modal / first-login state.
 	AuthStep         *ui.Signal[domain.AuthStep]
@@ -247,10 +252,15 @@ func NewRootState() *RootState {
 		ShowSettings:        ui.NewSignal(false),
 		ShowAddAccount:      ui.NewSignal(false),
 		ShowCloseConfirm:    ui.NewSignal(false),
-		ThemeMode:           ui.NewSignal(domain.ThemeAuto),
-		CloseToTray:         ui.NewSignal(false),
-		SplitSize:           ui.NewSignal(float32(310)),
-		WindowMaximized:     ui.NewSignal(false),
+		ThemeMode:            ui.NewSignal(domain.ThemeAuto),
+		CloseToTray:          ui.NewSignal(false),
+		NotificationsEnabled: ui.NewSignal(true),
+		NotificationPreview:  ui.NewSignal(true),
+		NotificationSound:    ui.NewSignal(true),
+		NotificationBadge:    ui.NewSignal(true),
+		NotificationStatus:   ui.NewSignal(""),
+		SplitSize:            ui.NewSignal(float32(310)),
+		WindowMaximized:      ui.NewSignal(false),
 
 		AuthStep:         ui.NewSignal(domain.AuthStepPhone),
 		AuthPhone:        ui.NewSignal(""),

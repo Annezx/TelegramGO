@@ -12,13 +12,17 @@ import (
 
 // GlobalConfig persists top-level multi-account registry and app-wide preferences.
 type GlobalConfig struct {
-	ActiveAccountID domain.AccountID        `json:"active_account_id,omitempty"`
-	Accounts        []domain.AccountProfile `json:"accounts"`
-	Credentials     domain.APICredentials   `json:"credentials,omitempty"`
-	GlobalProxy     domain.ProxyConfig      `json:"global_proxy,omitempty"`
-	ThemeMode       domain.ThemeMode        `json:"theme_mode,omitempty"`
-	DarkMode        bool                    `json:"dark_mode"`
-	CloseToTray     bool                    `json:"close_to_tray"`
+	ActiveAccountID      domain.AccountID        `json:"active_account_id,omitempty"`
+	Accounts             []domain.AccountProfile `json:"accounts"`
+	Credentials          domain.APICredentials   `json:"credentials,omitempty"`
+	GlobalProxy          domain.ProxyConfig      `json:"global_proxy,omitempty"`
+	ThemeMode            domain.ThemeMode        `json:"theme_mode,omitempty"`
+	DarkMode             bool                    `json:"dark_mode"`
+	CloseToTray          bool                    `json:"close_to_tray"`
+	NotificationsEnabled bool                    `json:"notifications_enabled"`
+	NotificationPreview  bool                    `json:"notification_preview"`
+	NotificationSound    bool                    `json:"notification_sound"`
+	NotificationBadge    bool                    `json:"notification_badge"`
 }
 
 // Registry manages global configuration and per-account isolated data directories.
@@ -36,7 +40,11 @@ func OpenRegistry(baseDir string) (*Registry, error) {
 	r := &Registry{
 		baseDir: baseDir,
 		cfg: GlobalConfig{
-			GlobalProxy: domain.ProxyConfig{Type: domain.ProxyNone},
+			GlobalProxy:          domain.ProxyConfig{Type: domain.ProxyNone},
+			NotificationsEnabled: true,
+			NotificationPreview:  true,
+			NotificationSound:    true,
+			NotificationBadge:    true,
 		},
 	}
 	if err := r.load(); err != nil && !errors.Is(err, os.ErrNotExist) {

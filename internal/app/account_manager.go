@@ -67,6 +67,16 @@ type AccountManager struct {
 	activeID            domain.AccountID
 	pendingAuth         *pendingAuthSession
 	windowCtrl          WindowController
+	notifMu             sync.Mutex
+	notifier            NotificationService
+	notifEnabled        atomic.Bool
+	notifPreview        atomic.Bool
+	notifSound          atomic.Bool
+	notifBadge          atomic.Bool
+	windowForeground    atomic.Bool
+	lastNotifiedMsgID   map[notificationPeerKey]int64
+	notifTargets        map[string]notificationTarget
+	lastBadgeCount      int
 	bitmaps             *storage.BitmapCache
 	bitmapMu            sync.Mutex
 	bitmapInFlight      map[string]bool
@@ -172,6 +182,9 @@ func NewAccountManager(opts ManagerOptions) (*AccountManager, error) {
 		downloadsDir:       strings.TrimSpace(opts.DownloadsDir),
 		State:              NewRootState(),
 		runtimes:           make(map[domain.AccountID]*AccountRuntime),
+		lastNotifiedMsgID:  make(map[notificationPeerKey]int64),
+		notifTargets:       make(map[string]notificationTarget),
+		lastBadgeCount:     -1,
 		bitmaps:            storage.NewBitmapCache(384),
 		bitmapInFlight:     make(map[string]bool),
 		bitmapSem:          make(chan struct{}, 4),
@@ -215,6 +228,14 @@ func NewAccountManager(opts ManagerOptions) (*AccountManager, error) {
 	m.State.ProxyPassInput.Set(cfg.GlobalProxy.Password)
 	m.State.ThemeMode.Set(domain.NormalizeThemeMode(cfg.ThemeMode, cfg.DarkMode))
 	m.State.CloseToTray.Set(cfg.CloseToTray)
+	m.notifEnabled.Store(cfg.NotificationsEnabled)
+	m.notifPreview.Store(cfg.NotificationPreview)
+	m.notifSound.Store(cfg.NotificationSound)
+	m.notifBadge.Store(cfg.NotificationBadge)
+	m.State.NotificationsEnabled.Set(cfg.NotificationsEnabled)
+	m.State.NotificationPreview.Set(cfg.NotificationPreview)
+	m.State.NotificationSound.Set(cfg.NotificationSound)
+	m.State.NotificationBadge.Set(cfg.NotificationBadge)
 
 	for i := range cfg.Accounts {
 		cfg.Accounts[i].Connection = domain.ConnSleeping
@@ -1074,6 +1095,8 @@ func (m *AccountManager) handleBackendEventForGen(gen uint64, ev domain.Event) {
 
 		dialogs := rt.Cache.Dialogs()
 		updated := false
+		var matchedDlg domain.Dialog
+		hasMatchedDlg := false
 		for i := range dialogs {
 			if dialogs[i].Peer == msg.Peer {
 				dialogs[i].LastMessageID = msg.ID
@@ -1087,6 +1110,8 @@ func (m *AccountManager) handleBackendEventForGen(gen uint64, ev domain.Event) {
 				if !msg.Outgoing && (!isActive || rt.Cache.LastPeer() != msg.Peer || viewingOlderWindow) {
 					dialogs[i].UnreadCount++
 				}
+				matchedDlg = dialogs[i]
+				hasMatchedDlg = true
 				updated = true
 				break
 			}
@@ -1096,6 +1121,9 @@ func (m *AccountManager) handleBackendEventForGen(gen uint64, ev domain.Event) {
 			_ = rt.Cache.SaveDialogs(dialogs)
 			rt.Profile.LastUnread = sumUnread(dialogs)
 		}
+		accountName := rt.Profile.DisplayName()
+		multiAccount := len(m.runtimes) > 1
+		notifAvatarPath := m.resolveNotificationAvatarPathLocked(rt, matchedDlg, hasMatchedDlg, msg)
 		m.mu.Unlock()
 
 		m.refreshAccountListAsync()
@@ -1120,6 +1148,7 @@ func (m *AccountManager) handleBackendEventForGen(gen uint64, ev domain.Event) {
 				}
 			}
 		}
+		m.maybeNotifyIncomingMessage(ev.AccountID, isActive, viewingOlderWindow, msg, matchedDlg, hasMatchedDlg, accountName, multiAccount, notifAvatarPath)
 
 	case domain.EventMessageEdited:
 		if ev.Message == nil {
@@ -1329,6 +1358,7 @@ func (m *AccountManager) SelectPeer(peer domain.PeerKey) {
 	hasNewer := dlg.LastMessageID > 0 && len(cachedMsgs) > 0 && maxServerMessageID(cachedMsgs) < dlg.LastMessageID
 	hasOlder := len(cachedMsgs) == 0 || oldestServerMessageID(cachedMsgs) > 1
 	m.resetHistoryVisit(peer, dlg.ReadInboxMaxID, dlg.UnreadCount, positioned, hasNewer)
+	m.clearPeerNotification(id, peer)
 
 	var scrollReq ChatScrollRequest
 	if positioned {
@@ -2101,6 +2131,10 @@ func (m *AccountManager) SaveSettings() {
 		c.ThemeMode = themeMode
 		c.DarkMode = themeMode == domain.ThemeDark
 		c.CloseToTray = m.State.CloseToTray.Peek()
+		c.NotificationsEnabled = m.State.NotificationsEnabled.Peek()
+		c.NotificationPreview = m.State.NotificationPreview.Peek()
+		c.NotificationSound = m.State.NotificationSound.Peek()
+		c.NotificationBadge = m.State.NotificationBadge.Peek()
 	})
 	m.post(func() {
 		if err != nil {
@@ -2174,6 +2208,7 @@ func (m *AccountManager) refreshAccountListAsync() {
 	}
 	m.mu.Unlock()
 
+	m.syncBadgeCountFromAccounts(out)
 	m.post(func() {
 		m.State.Accounts.Set(out)
 	})

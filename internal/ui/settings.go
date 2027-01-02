@@ -23,6 +23,18 @@ func settingsDialog(mgr *app.AccountManager) {
 	ui.Watch(mgr.State.CloseToTray.Get, func(enabled, _ bool) {
 		mgr.PersistCloseToTray(enabled)
 	})
+	ui.Watch(mgr.State.NotificationsEnabled.Get, func(enabled, _ bool) {
+		mgr.PersistNotificationsEnabled(enabled)
+	})
+	ui.Watch(mgr.State.NotificationPreview.Get, func(enabled, _ bool) {
+		mgr.PersistNotificationPreview(enabled)
+	})
+	ui.Watch(mgr.State.NotificationSound.Get, func(enabled, _ bool) {
+		mgr.PersistNotificationSound(enabled)
+	})
+	ui.Watch(mgr.State.NotificationBadge.Get, func(enabled, _ bool) {
+		mgr.PersistNotificationBadge(enabled)
+	})
 	themeIdx := ui.NewSignal(domain.ThemeModeIndex(mgr.State.ThemeMode.Peek()))
 	ui.Watch(themeIdx.Get, func(idx, _ int) {
 		next := domain.ThemeModeFromIndex(idx)
@@ -84,17 +96,20 @@ func settingsDialog(mgr *app.AccountManager) {
 				})
 		})
 
-		// Top-level segmented pagination separating general settings from multi-account management.
-		ui.Segmented(activeTab, "常规设置", "已登录账号").
+		// Top-level segmented pagination separating general settings, notifications, and multi-account management.
+		ui.Segmented(activeTab, "常规设置", "消息通知", "已登录账号").
 			FillEqually().
 			Label("设置分页")
 
 		ui.DynamicOn(activeTab.Get, func(tab int) {
-			if tab == 1 {
+			switch tab {
+			case 1:
+				renderSettingsNotificationsTab(mgr)
+			case 2:
 				renderSettingsAccountsTab(mgr)
-				return
+			default:
+				renderSettingsGeneralTab(mgr, hasStatus, tgSchemeRegistered, themeIdx)
 			}
-			renderSettingsGeneralTab(mgr, hasStatus, tgSchemeRegistered, themeIdx)
 		})
 	})
 }
@@ -276,6 +291,98 @@ func renderSettingsGeneralTab(mgr *app.AccountManager, hasStatus *ui.Memo[bool],
 						mgr.ClearCache()
 					})
 			})
+		})
+	})
+}
+
+func renderSettingsNotificationsTab(mgr *app.AccountManager) {
+	notificationsOff := func() bool {
+		return !mgr.State.NotificationsEnabled.Get()
+	}
+	hasNotifStatus := func() bool {
+		return mgr.State.NotificationStatus.Get() != ""
+	}
+
+	ui.Column().Style(s.Of(s.Width(s.Fill), s.MinHeight(340), s.Gap(12))).Children(func() {
+		// Master OS desktop notification toggle.
+		ui.Row().Style(s.Of(s.Width(s.Fill), s.Align(s.Center), s.Gap(8))).Children(func() {
+			ui.Column().Style(s.Of(s.Grow(1), s.MinWidth(0), s.Gap(2))).Children(func() {
+				ui.Text("启用系统消息通知").Style(s.Of(s.FontSize(13), s.FontWeight(s.Semibold)))
+				ui.Text("收到新消息时通过操作系统原生通知横幅提醒，点击横幅可直接跳转到对应会话").Style(s.Of(
+					s.FontSize(11),
+					s.TextColor(s.Palette.TextMuted),
+				))
+			})
+			ui.Switch(mgr.State.NotificationsEnabled, "").Label("启用系统消息通知")
+		})
+
+		ui.Divider()
+
+		// Privacy preview toggle.
+		ui.Row().Style(s.Of(s.Width(s.Fill), s.Align(s.Center), s.Gap(8))).Children(func() {
+			ui.Column().Style(s.Of(s.Grow(1), s.MinWidth(0), s.Gap(2))).Children(func() {
+				ui.Text("显示消息内容预览").Style(s.Of(s.FontSize(13), s.FontWeight(s.Semibold)))
+				ui.Text("关闭后系统通知仅提示“收到一条新消息”，保护桌面隐私").Style(s.Of(
+					s.FontSize(11),
+					s.TextColor(s.Palette.TextMuted),
+				))
+			})
+			ui.Switch(mgr.State.NotificationPreview, "").
+				Label("显示消息内容预览").
+				Disabled(notificationsOff)
+		})
+
+		// Sound toggle.
+		ui.Row().Style(s.Of(s.Width(s.Fill), s.Align(s.Center), s.Gap(8))).Children(func() {
+			ui.Column().Style(s.Of(s.Grow(1), s.MinWidth(0), s.Gap(2))).Children(func() {
+				ui.Text("通知提示音").Style(s.Of(s.FontSize(13), s.FontWeight(s.Semibold)))
+				ui.Text("弹出系统通知时播放系统提示音（静音消息与已静音会话自动静音）").Style(s.Of(
+					s.FontSize(11),
+					s.TextColor(s.Palette.TextMuted),
+				))
+			})
+			ui.Switch(mgr.State.NotificationSound, "").
+				Label("通知提示音").
+				Disabled(notificationsOff)
+		})
+
+		ui.Divider()
+
+		// Taskbar / Dock unread badge count toggle.
+		ui.Row().Style(s.Of(s.Width(s.Fill), s.Align(s.Center), s.Gap(8))).Children(func() {
+			ui.Column().Style(s.Of(s.Grow(1), s.MinWidth(0), s.Gap(2))).Children(func() {
+				ui.Text("任务栏 / 程序坞未读角标").Style(s.Of(s.FontSize(13), s.FontWeight(s.Semibold)))
+				ui.Text("在系统任务栏或 Dock 图标上实时显示未静音会话的未读消息数").Style(s.Of(
+					s.FontSize(11),
+					s.TextColor(s.Palette.TextMuted),
+				))
+			})
+			ui.Switch(mgr.State.NotificationBadge, "").Label("显示未读角标")
+		})
+
+		ui.Divider()
+
+		// Test notification trigger & smart suppression note.
+		ui.Row().Style(s.Of(s.Width(s.Fill), s.Align(s.Center), s.Gap(8))).Children(func() {
+			ui.Column().Style(s.Of(s.Grow(1), s.MinWidth(0), s.Gap(2))).Children(func() {
+				ui.Text("测试系统通知").Style(s.Of(s.FontSize(13), s.FontWeight(s.Semibold)))
+				ui.Text("已静音、已归档或当前正位于前台查看的会话不会重复弹窗提醒").Style(s.Of(
+					s.FontSize(11),
+					s.TextColor(s.Palette.TextMuted),
+				))
+			})
+			ui.Button("发送测试通知").
+				Label("发送测试通知").
+				OnClick(func() {
+					mgr.SendTestNotification()
+				})
+		})
+
+		ui.Show(hasNotifStatus, func() {
+			ui.Text(mgr.State.NotificationStatus).Style(s.Of(
+				s.FontSize(12),
+				s.TextColor(colorBrand),
+			))
 		})
 	})
 }

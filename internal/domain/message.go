@@ -168,6 +168,7 @@ type Message struct {
 	SenderAvatarFileKey   string           `json:"sender_avatar_file_key,omitempty"`
 	SenderAvatarLocalPath string           `json:"sender_avatar_local_path,omitempty"`
 	Outgoing              bool             `json:"outgoing"`
+	Silent                bool             `json:"silent,omitempty"`
 	Date                  time.Time        `json:"date"`
 	EditDate              time.Time        `json:"edit_date,omitempty"`
 	ReplyToID             int64            `json:"reply_to_id,omitempty"`

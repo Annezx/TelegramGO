@@ -861,6 +861,9 @@ func (m *AccountManager) MarkVisibleRead(peer domain.PeerKey, maxVisibleID int64
 			m.State.Dialogs.Set(dialogs)
 		})
 	}
+	if dlg.UnreadCount == 0 && !dlg.UnreadMark {
+		m.clearPeerNotification(id, peer)
+	}
 	m.refreshAccountListAsync()
 
 	if b != nil && targetID > 0 {

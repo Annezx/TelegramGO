@@ -159,6 +159,17 @@ func main() {
 		mygo.App.Focus()
 	})
 
+	var appReady atomic.Bool
+	var pendingNotifClick string
+	mygo.App.OnNotificationClick(func(id string) {
+		if !appReady.Load() {
+			pendingNotifClick = id
+			return
+		}
+		mgr.HandleNotificationClick(id)
+		mygo.App.Focus()
+	})
+
 	mygo.App.WhenReady(func() {
 		win := mygo.NewWindow(mygo.WindowOptions{
 			Title:             "TelegramGO",
@@ -224,11 +235,41 @@ func main() {
 			})
 		}
 
+		notifSvc := newDesktopNotificationService(win)
+		mygo.App.OnQuit(func() {
+			notifSvc.Shutdown()
+		})
+
 		mgr.SetWindowController(winCtrl)
+		mgr.SetNotificationService(notifSvc)
 		mgr.SetWindowMaximized(win.IsMaximized())
+
+		syncForeground := func() {
+			fg := win.IsVisible() && !win.IsMinimized() && win.IsFocused()
+			mgr.SetWindowForeground(fg)
+			if fg {
+				win.FlashFrame(false)
+			}
+		}
+		syncForeground()
+
+		win.OnFocus(func() {
+			fg := win.IsVisible() && !win.IsMinimized()
+			mgr.SetWindowForeground(fg)
+			if fg {
+				win.FlashFrame(false)
+			}
+		})
+		win.OnBlur(func() { mgr.SetWindowForeground(false) })
+		win.OnHide(func() { mgr.SetWindowForeground(false) })
+		win.OnMinimize(func() { mgr.SetWindowForeground(false) })
+		win.OnShow(syncForeground)
 		win.OnMaximize(func() { mgr.SetWindowMaximized(true) })
 		win.OnUnmaximize(func() { mgr.SetWindowMaximized(false) })
-		win.OnRestore(func() { mgr.SetWindowMaximized(win.IsMaximized()) })
+		win.OnRestore(func() {
+			mgr.SetWindowMaximized(win.IsMaximized())
+			syncForeground()
+		})
 
 		// Intercept OS window close (Alt+F4 / taskbar close) unless app is actively quitting.
 		win.OnClose(func(e *mygo.CloseEvent) {
@@ -251,6 +292,12 @@ func main() {
 		})
 
 		mgr.Start()
+		appReady.Store(true)
+		if pendingNotifClick != "" {
+			id := pendingNotifClick
+			pendingNotifClick = ""
+			mgr.HandleNotificationClick(id)
+		}
 
 		// Handle any tg:// or t.me/ link passed directly on command-line launch.
 		for _, arg := range flag.Args() {
