@@ -69,179 +69,184 @@ func mediaBubbleContent(mgr *app.AccountManager, msg domain.Message) {
 func renderPhotoBubble(mgr *app.AccountManager, msg domain.Message) {
 	media := *msg.Media
 
-	var (
-		bmp       *ui.Bitmap
-		usingFull bool
-	)
-	if media.LocalPath != "" {
-		if b, err := mgr.LoadBitmap(media.LocalPath, 480); err == nil && b != nil {
-			bmp = b
-			usingFull = true
-		}
-	}
-	if bmp == nil && media.ThumbLocalPath != "" {
-		if b, err := mgr.LoadBitmap(media.ThumbLocalPath, 480); err == nil && b != nil {
-			bmp = b
-		}
-	}
-
 	// Lazily ensure full image downloads automatically for every visible photo without requiring a button click.
-	if !usingFull && media.Error == "" {
+	if media.LocalPath == "" && media.Error == "" {
 		mgr.EnsureMediaPreview(msg)
 	}
 
-	if bmp != nil {
-		bw, bh := bmp.Size()
-		if !usingFull && media.Width > 0 && media.Height > 0 {
-			bw, bh = media.Width, media.Height
-		}
-		if bw <= 0 || bh <= 0 {
-			bw, bh = media.Width, media.Height
-		}
-		dw, dh := fitMediaPreviewSize(bw, bh, 300, 185, 260, 165)
-		badge := formatPhotoBadge(media, bw, bh)
-		if usingFull && mediax.IsAnimatedWebPFile(media.LocalPath) {
-			if badge != "" {
-				badge = "WebP 动图 · " + badge
-			} else {
-				badge = "WebP 动图"
-			}
-		}
-
-		ui.ButtonBase().
-			Label("预览图片 " + media.FileName).
-			Tooltip("点击打开图片预览").
-			Style(s.Of(
-				s.Width(dw),
-				s.Height(dh),
-				s.Radius(12),
-				s.Overflow(s.Clip),
-				s.Background(colorMediaStageBg),
-			)).
-			OnClick(func() {
-				mgr.OpenMediaLightbox(msg)
-			}).
-			Children(func() {
-				ui.Image(bmp).
-					Fit(ui.Cover).
-					Style(s.Of(s.Width(s.Fill), s.Height(s.Fill)))
-
-				if badge != "" {
-					ui.Row().Style(s.Of(
-						s.Position(s.Absolute),
-						s.Top(8),
-						s.Left(8),
-						s.Padding(3, 8),
-						s.Radius(10),
-						s.Background(colorMediaGlassBadge),
-					)).Children(func() {
-						ui.Text(badge).Style(s.Of(
-							s.FontSize(10),
-							s.FontWeight(s.Semibold),
-							s.TextColor(s.Hex("#F8FAFC")),
-						))
-					})
-				}
-
-				if !usingFull || media.Downloading {
-					ui.Row().Style(s.Of(
-						s.Position(s.Absolute),
-						s.Right(8),
-						s.Top(8),
-						s.Padding(3, 8),
-						s.Radius(10),
-						s.Background(colorMediaGlassBadge),
-					)).Children(func() {
-						pct := int(math.Round(media.Progress * 100))
-						label := "加载原图中…"
-						if pct > 0 && pct < 100 {
-							label = fmt.Sprintf("加载中 %d%%", pct)
-						}
-						ui.Text(label).Style(s.Of(
-							s.FontSize(10),
-							s.FontWeight(s.Semibold),
-							s.TextColor(s.Hex("#F8FAFC")),
-						))
-					})
-					ui.Box().Style(s.Of(
-						s.Position(s.Absolute),
-						s.Left(10),
-						s.Right(10),
-						s.Bottom(10),
-					)).Children(func() {
-						prog := media.Progress
-						if prog <= 0 {
-							prog = 0.12
-						}
-						ui.ProgressBar(prog).Style(s.Of(s.Width(s.Fill), s.Height(5), s.TextColor(colorBrand)))
-					})
-				}
-			})
-		if media.Error != "" {
-			ui.Row().Style(s.Of(s.Align(s.Center), s.Gap(8))).Children(func() {
-				ui.Text("传输失败：" + media.Error).Style(s.Of(s.FontSize(11), s.TextColor(s.Palette.Danger)))
-				ui.Button("重试加载").OnClick(func() {
-					mgr.RetryMediaPreview(msg)
-				})
-			})
-		}
-		return
+	type photoBmpKey struct {
+		bmp       *ui.Bitmap
+		usingFull bool
 	}
 
-	// Automatic loading placeholder before thumbnail/full photo arrives (no manual "预览图片" gate needed).
-	dw, dh := fitMediaPreviewSize(media.Width, media.Height, 300, 185, 240, 148)
-	ui.Column().Style(s.Gap(6)).Children(func() {
-		ui.ButtonBase().
-			Label("加载图片 " + media.FileName).
-			Tooltip("正在自动加载图片，点击可打开预览").
-			Style(s.Of(
-				s.Width(dw),
-				s.Height(dh),
-				s.Padding(12),
-				s.Radius(12),
-				s.Background(colorCodeBg),
-				s.BorderColor(colorCodeBorder),
-				s.BorderWidth(1),
-				s.Align(s.Center),
-				s.Justify(s.Center),
-			)).
-			OnClick(func() {
-				if media.Error != "" {
-					mgr.RetryMediaPreview(msg)
-					return
-				}
-				mgr.OpenMediaLightbox(msg)
-			}).
-			Children(func() {
-				ui.Column().Style(s.Of(s.Width(s.Fill), s.Align(s.Center), s.Gap(8))).Children(func() {
-					ui.Icon(svgPhoto).Style(s.Of(s.Size(24, 24), s.TextColor(colorBrand)))
-					statusText := "正在加载图片…"
-					if media.Error != "" {
-						statusText = "图片加载失败"
-					} else if pct := int(math.Round(media.Progress * 100)); pct > 0 && pct < 100 {
-						statusText = fmt.Sprintf("正在加载图片… %d%%", pct)
-					}
-					ui.Text(statusText).Style(s.Of(s.FontSize(12), s.FontWeight(s.Semibold)))
-					if media.SizeBytes > 0 {
-						ui.Text(formatByteSize(media.SizeBytes)).Style(s.Of(s.FontSize(11), s.TextColor(colorBubbleMuted)))
-					}
-					if media.Error == "" {
-						prog := media.Progress
-						if prog <= 0 {
-							prog = 0.15
-						}
-						ui.ProgressBar(prog).Style(s.Of(s.Width(s.Fill), s.Height(5), s.TextColor(colorBrand)))
-					}
-				})
-			})
-		if media.Error != "" {
-			ui.Row().Style(s.Of(s.Align(s.Center), s.Gap(8))).Children(func() {
-				ui.Text("下载失败：" + media.Error).Style(s.Of(s.FontSize(11), s.TextColor(s.Palette.Danger)))
-				ui.Button("重试加载").OnClick(func() {
-					mgr.RetryMediaPreview(msg)
-				})
-			})
+	ui.DynamicOn(func() photoBmpKey {
+		_ = mgr.State.BitmapVersion.Get()
+		if media.LocalPath != "" {
+			if b := mgr.LoadBitmapAsync(media.LocalPath, 480); b != nil {
+				return photoBmpKey{bmp: b, usingFull: true}
+			}
 		}
+		if media.ThumbLocalPath != "" {
+			if b := mgr.LoadBitmapAsync(media.ThumbLocalPath, 480); b != nil {
+				return photoBmpKey{bmp: b, usingFull: false}
+			}
+		}
+		return photoBmpKey{}
+	}, func(st photoBmpKey) {
+		bmp, usingFull := st.bmp, st.usingFull
+		if bmp != nil {
+			bw, bh := bmp.Size()
+			if !usingFull && media.Width > 0 && media.Height > 0 {
+				bw, bh = media.Width, media.Height
+			}
+			if bw <= 0 || bh <= 0 {
+				bw, bh = media.Width, media.Height
+			}
+			dw, dh := fitMediaPreviewSize(bw, bh, 300, 185, 260, 165)
+			badge := formatPhotoBadge(media, bw, bh)
+			if usingFull && media.IsWebP() && mediax.IsAnimatedWebPFile(media.LocalPath) {
+				if badge != "" {
+					badge = "WebP 动图 · " + badge
+				} else {
+					badge = "WebP 动图"
+				}
+			}
+
+			ui.ButtonBase().
+				Label("预览图片 " + media.FileName).
+				Tooltip("点击打开图片预览").
+				Style(s.Of(
+					s.Width(dw),
+					s.Height(dh),
+					s.Radius(12),
+					s.Overflow(s.Clip),
+					s.Background(colorMediaStageBg),
+				)).
+				OnClick(func() {
+					mgr.OpenMediaLightbox(msg)
+				}).
+				Children(func() {
+					ui.Image(bmp).
+						Fit(ui.Cover).
+						Style(s.Of(s.Width(s.Fill), s.Height(s.Fill)))
+
+					if badge != "" {
+						ui.Row().Style(s.Of(
+							s.Position(s.Absolute),
+							s.Top(8),
+							s.Left(8),
+							s.Padding(3, 8),
+							s.Radius(10),
+							s.Background(colorMediaGlassBadge),
+						)).Children(func() {
+							ui.Text(badge).Style(s.Of(
+								s.FontSize(10),
+								s.FontWeight(s.Semibold),
+								s.TextColor(s.Hex("#F8FAFC")),
+							))
+						})
+					}
+
+					if !usingFull || media.Downloading {
+						ui.Row().Style(s.Of(
+							s.Position(s.Absolute),
+							s.Right(8),
+							s.Top(8),
+							s.Padding(3, 8),
+							s.Radius(10),
+							s.Background(colorMediaGlassBadge),
+						)).Children(func() {
+							pct := int(math.Round(media.Progress * 100))
+							label := "加载原图中…"
+							if pct > 0 && pct < 100 {
+								label = fmt.Sprintf("加载中 %d%%", pct)
+							}
+							ui.Text(label).Style(s.Of(
+								s.FontSize(10),
+								s.FontWeight(s.Semibold),
+								s.TextColor(s.Hex("#F8FAFC")),
+							))
+						})
+						ui.Box().Style(s.Of(
+							s.Position(s.Absolute),
+							s.Left(10),
+							s.Right(10),
+							s.Bottom(10),
+						)).Children(func() {
+							prog := media.Progress
+							if prog <= 0 {
+								prog = 0.12
+							}
+							ui.ProgressBar(prog).Style(s.Of(s.Width(s.Fill), s.Height(5), s.TextColor(colorBrand)))
+						})
+					}
+				})
+			if media.Error != "" {
+				ui.Row().Style(s.Of(s.Align(s.Center), s.Gap(8))).Children(func() {
+					ui.Text("传输失败：" + media.Error).Style(s.Of(s.FontSize(11), s.TextColor(s.Palette.Danger)))
+					ui.Button("重试加载").OnClick(func() {
+						mgr.RetryMediaPreview(msg)
+					})
+				})
+			}
+			return
+		}
+
+		// Automatic loading placeholder before thumbnail/full photo arrives (no manual "预览图片" gate needed).
+		dw, dh := fitMediaPreviewSize(media.Width, media.Height, 300, 185, 240, 148)
+		ui.Column().Style(s.Gap(6)).Children(func() {
+			ui.ButtonBase().
+				Label("加载图片 " + media.FileName).
+				Tooltip("正在自动加载图片，点击可打开预览").
+				Style(s.Of(
+					s.Width(dw),
+					s.Height(dh),
+					s.Padding(12),
+					s.Radius(12),
+					s.Background(colorCodeBg),
+					s.BorderColor(colorCodeBorder),
+					s.BorderWidth(1),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+				)).
+				OnClick(func() {
+					if media.Error != "" {
+						mgr.RetryMediaPreview(msg)
+						return
+					}
+					mgr.OpenMediaLightbox(msg)
+				}).
+				Children(func() {
+					ui.Column().Style(s.Of(s.Width(s.Fill), s.Align(s.Center), s.Gap(8))).Children(func() {
+						ui.Icon(svgPhoto).Style(s.Of(s.Size(24, 24), s.TextColor(colorBrand)))
+						statusText := "正在加载图片…"
+						if media.Error != "" {
+							statusText = "图片加载失败"
+						} else if pct := int(math.Round(media.Progress * 100)); pct > 0 && pct < 100 {
+							statusText = fmt.Sprintf("正在加载图片… %d%%", pct)
+						}
+						ui.Text(statusText).Style(s.Of(s.FontSize(12), s.FontWeight(s.Semibold)))
+						if media.SizeBytes > 0 {
+							ui.Text(formatByteSize(media.SizeBytes)).Style(s.Of(s.FontSize(11), s.TextColor(colorBubbleMuted)))
+						}
+						if media.Error == "" {
+							prog := media.Progress
+							if prog <= 0 {
+								prog = 0.15
+							}
+							ui.ProgressBar(prog).Style(s.Of(s.Width(s.Fill), s.Height(5), s.TextColor(colorBrand)))
+						}
+					})
+				})
+			if media.Error != "" {
+				ui.Row().Style(s.Of(s.Align(s.Center), s.Gap(8))).Children(func() {
+					ui.Text("下载失败：" + media.Error).Style(s.Of(s.FontSize(11), s.TextColor(s.Palette.Danger)))
+					ui.Button("重试加载").OnClick(func() {
+						mgr.RetryMediaPreview(msg)
+					})
+				})
+			}
+		})
 	})
 }
 
@@ -254,7 +259,7 @@ func renderStickerBubble(mgr *app.AccountManager, msg domain.Message) {
 	}
 
 	// Try live looped inline playback for downloaded WebM video stickers and animated WebP stickers.
-	if media.LocalPath != "" && (media.IsVideoSticker() || mediax.IsAnimatedWebPFile(media.LocalPath)) {
+	if media.LocalPath != "" && (media.IsVideoSticker() || (media.IsWebP() && mediax.IsAnimatedWebPFile(media.LocalPath))) {
 		if player, err := openStickerInlinePlayer(media.LocalPath); err == nil && player != nil {
 			ui.OnCleanup(func() {
 				player.Close()
@@ -283,73 +288,76 @@ func renderStickerBubble(mgr *app.AccountManager, msg domain.Message) {
 		}
 	}
 
-	var bmp *ui.Bitmap
-	if media.LocalPath != "" && !media.IsTGS() {
-		if b, err := mgr.LoadBitmap(media.LocalPath, 384); err == nil && b != nil {
-			bmp = b
+	ui.DynamicOn(func() *ui.Bitmap {
+		_ = mgr.State.BitmapVersion.Get()
+		if media.LocalPath != "" && !media.IsTGS() {
+			if b := mgr.LoadBitmapAsync(media.LocalPath, 384); b != nil {
+				return b
+			}
 		}
-	}
-	if bmp == nil && media.ThumbLocalPath != "" {
-		if b, err := mgr.LoadBitmap(media.ThumbLocalPath, 384); err == nil && b != nil {
-			bmp = b
+		if media.ThumbLocalPath != "" {
+			if b := mgr.LoadBitmapAsync(media.ThumbLocalPath, 384); b != nil {
+				return b
+			}
 		}
-	}
+		return nil
+	}, func(bmp *ui.Bitmap) {
+		w, h := media.Width, media.Height
+		if (w <= 0 || h <= 0) && bmp != nil {
+			w, h = bmp.Size()
+		}
+		dw, dh := fitStickerPreviewSize(w, h, 184, 184)
 
-	w, h := media.Width, media.Height
-	if (w <= 0 || h <= 0) && bmp != nil {
-		w, h = bmp.Size()
-	}
-	dw, dh := fitStickerPreviewSize(w, h, 184, 184)
-
-	if bmp != nil {
-		ui.ButtonBase().
-			Label("预览贴纸 " + media.FileName).
-			Tooltip("点击打开贴纸预览").
-			Style(s.Of(
-				s.Width(dw),
-				s.Height(dh),
-				s.Radius(12),
-				s.Overflow(s.Clip),
-				s.Align(s.Center),
-				s.Justify(s.Center),
-			)).
-			OnClick(func() {
-				mgr.OpenMediaLightbox(msg)
-			}).
-			Children(func() {
-				ui.Image(bmp).
-					Fit(ui.Contain).
-					Style(s.Of(s.Width(s.Fill), s.Height(s.Fill)))
-			})
-		return
-	}
-
-	// Clean loading placeholder while sticker downloads automatically.
-	ui.Column().Style(s.Of(
-		s.Width(148),
-		s.Height(148),
-		s.Padding(12),
-		s.Radius(14),
-		s.Background(colorCodeBg),
-		s.BorderColor(colorCodeBorder),
-		s.BorderWidth(1),
-		s.Align(s.Center),
-		s.Justify(s.Center),
-		s.Gap(8),
-	)).Children(func() {
-		ui.Icon(svgPhoto).Style(s.Of(s.Size(24, 24), s.TextColor(colorBrand)))
-		label := "正在加载贴纸…"
-		if media.IsTGS() {
-			label = "动态贴纸 (.tgs)"
-		} else if media.Error != "" {
-			label = "贴纸加载失败"
+		if bmp != nil {
+			ui.ButtonBase().
+				Label("预览贴纸 " + media.FileName).
+				Tooltip("点击打开贴纸预览").
+				Style(s.Of(
+					s.Width(dw),
+					s.Height(dh),
+					s.Radius(12),
+					s.Overflow(s.Clip),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+				)).
+				OnClick(func() {
+					mgr.OpenMediaLightbox(msg)
+				}).
+				Children(func() {
+					ui.Image(bmp).
+						Fit(ui.Contain).
+						Style(s.Of(s.Width(s.Fill), s.Height(s.Fill)))
+				})
+			return
 		}
-		ui.Text(label).Style(s.Of(s.FontSize(11), s.TextColor(colorBubbleMuted)))
-		if media.Error != "" {
-			ui.Button("重试加载").OnClick(func() {
-				mgr.RetryMediaPreview(msg)
-			})
-		}
+
+		// Clean loading placeholder while sticker downloads automatically.
+		ui.Column().Style(s.Of(
+			s.Width(148),
+			s.Height(148),
+			s.Padding(12),
+			s.Radius(14),
+			s.Background(colorCodeBg),
+			s.BorderColor(colorCodeBorder),
+			s.BorderWidth(1),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.Gap(8),
+		)).Children(func() {
+			ui.Icon(svgPhoto).Style(s.Of(s.Size(24, 24), s.TextColor(colorBrand)))
+			label := "正在加载贴纸…"
+			if media.IsTGS() {
+				label = "动态贴纸 (.tgs)"
+			} else if media.Error != "" {
+				label = "贴纸加载失败"
+			}
+			ui.Text(label).Style(s.Of(s.FontSize(11), s.TextColor(colorBubbleMuted)))
+			if media.Error != "" {
+				ui.Button("重试加载").OnClick(func() {
+					mgr.RetryMediaPreview(msg)
+				})
+			}
+		})
 	})
 }
 
@@ -388,21 +396,10 @@ func openStickerInlinePlayer(path string) (*ui.VideoPlayer, error) {
 
 func renderVideoBubble(mgr *app.AccountManager, msg domain.Message) {
 	media := *msg.Media
-	var thumbBmp *ui.Bitmap
-	if media.ThumbLocalPath != "" {
-		thumbBmp, _ = mgr.LoadBitmap(media.ThumbLocalPath, 480)
-	}
-	if thumbBmp == nil && media.LocalPath != "" && (media.IsWebM() || media.IsWebP()) {
-		thumbBmp, _ = mgr.LoadBitmap(media.LocalPath, 480)
-	}
-	if (thumbBmp == nil || strings.Contains(filepath.Base(media.ThumbLocalPath), "_stripped")) && media.Error == "" {
+	if (media.ThumbLocalPath == "" || strings.Contains(filepath.Base(media.ThumbLocalPath), "_stripped")) && media.Error == "" {
 		mgr.EnsureMediaPreview(msg)
 	}
-	w, h := media.Width, media.Height
-	if (w <= 0 || h <= 0) && thumbBmp != nil {
-		w, h = thumbBmp.Size()
-	}
-	dw, dh := fitMediaPreviewSize(w, h, 300, 185, 288, 162)
+	dw, dh := fitMediaPreviewSize(media.Width, media.Height, 300, 185, 288, 162)
 	topBadge := formatVideoBadge(media)
 
 	ui.Column().Style(s.Gap(6)).Children(func() {
@@ -420,18 +417,33 @@ func renderVideoBubble(mgr *app.AccountManager, msg domain.Message) {
 				mgr.OpenMediaLightbox(msg)
 			}).
 			Children(func() {
-				// Poster thumbnail backdrop or dark cinema placeholder.
-				if thumbBmp != nil {
-					ui.Image(thumbBmp).
-						Fit(ui.Cover).
-						Style(s.Of(s.Width(s.Fill), s.Height(s.Fill)))
-				} else {
-					ui.Box().Style(s.Of(
-						s.Width(s.Fill),
-						s.Height(s.Fill),
-						s.Background(s.Hex("#132033")),
-					))
-				}
+				// Poster thumbnail backdrop or dark cinema placeholder (decoded asynchronously).
+				ui.DynamicOn(func() *ui.Bitmap {
+					_ = mgr.State.BitmapVersion.Get()
+					if media.ThumbLocalPath != "" {
+						if b := mgr.LoadBitmapAsync(media.ThumbLocalPath, 480); b != nil {
+							return b
+						}
+					}
+					if media.LocalPath != "" && (media.IsWebM() || media.IsWebP()) {
+						if b := mgr.LoadBitmapAsync(media.LocalPath, 480); b != nil {
+							return b
+						}
+					}
+					return nil
+				}, func(thumbBmp *ui.Bitmap) {
+					if thumbBmp != nil {
+						ui.Image(thumbBmp).
+							Fit(ui.Cover).
+							Style(s.Of(s.Width(s.Fill), s.Height(s.Fill)))
+					} else {
+						ui.Box().Style(s.Of(
+							s.Width(s.Fill),
+							s.Height(s.Fill),
+							s.Background(s.Hex("#132033")),
+						))
+					}
+				})
 
 				// Top-left duration + file size pill.
 				ui.Row().Style(s.Of(

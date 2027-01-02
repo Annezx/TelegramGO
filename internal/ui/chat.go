@@ -29,10 +29,37 @@ var (
 	}
 )
 
+func dialogPtrEqual(a, b *domain.Dialog) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Peer == b.Peer &&
+		a.Title == b.Title &&
+		a.Username == b.Username &&
+		a.AvatarColor == b.AvatarColor &&
+		a.AvatarPhotoID == b.AvatarPhotoID &&
+		a.AvatarFileKey == b.AvatarFileKey &&
+		a.AvatarLocalPath == b.AvatarLocalPath &&
+		a.FolderID == b.FolderID &&
+		a.IsBot == b.IsBot &&
+		a.IsBroadcast == b.IsBroadcast &&
+		a.IsMegagroup == b.IsMegagroup &&
+		a.NotJoined == b.NotJoined &&
+		a.JoinRequest == b.JoinRequest &&
+		a.JoinRequestSent == b.JoinRequestSent &&
+		a.IsVerified == b.IsVerified &&
+		a.IsMuted == b.IsMuted &&
+		a.IsPinned == b.IsPinned &&
+		a.IsOnline == b.IsOnline &&
+		a.MemberCount == b.MemberCount &&
+		a.UnreadCount == b.UnreadCount &&
+		a.UnreadMark == b.UnreadMark
+}
+
 // chatPane renders the macOS Telegram-inspired atmospheric wallpaper chat canvas, frosted glass top header,
 // progressive scroll-edge message stream, Liquid Glass floating capsule composer, and frosted info inspector.
 func chatPane(mgr *app.AccountManager) {
-	activeDialog := ui.NewMemo(func() *domain.Dialog {
+	activeDialog := ui.NewMemoFunc(func() *domain.Dialog {
 		peer := mgr.State.ActivePeer.Get()
 		if peer.IsZero() {
 			return nil
@@ -44,7 +71,14 @@ func chatPane(mgr *app.AccountManager) {
 			}
 		}
 		return nil
+	}, dialogPtrEqual)
+
+	activeIsGroup := ui.NewMemo(func() bool {
+		d := activeDialog.Get()
+		return d != nil && d.IsGroup()
 	})
+	unreadSelector := ui.NewSelector(mgr.State.UnreadFirstMsgID)
+	highlightSelector := ui.NewSelector(mgr.State.HighlightedMsgID)
 
 	hasPeer := ui.NewMemo(func() bool {
 		return !mgr.State.ActivePeer.Get().IsZero()
@@ -139,10 +173,36 @@ func chatPane(mgr *app.AccountManager) {
 				DragWindow()
 			applyFrostedSurface(headerBar, glassBlurHeader, colorHeaderBg, 0, false).Children(func() {
 				ui.Show(hasPeer, func() {
-					ui.Dynamic(func() {
-						if d := activeDialog.Get(); d != nil {
-							peerAvatar(mgr, *d, 36, 13, false)
+					type headerAvatarKey struct {
+						peer  domain.PeerKey
+						title string
+						color string
+						fkey  string
+						path  string
+					}
+					ui.DynamicOn(func() headerAvatarKey {
+						d := activeDialog.Get()
+						if d == nil {
+							return headerAvatarKey{}
 						}
+						return headerAvatarKey{
+							peer:  d.Peer,
+							title: d.Title,
+							color: d.AvatarColor,
+							fkey:  d.AvatarFileKey,
+							path:  d.AvatarLocalPath,
+						}
+					}, func(k headerAvatarKey) {
+						if k.peer.IsZero() {
+							return
+						}
+						peerAvatar(mgr, domain.Dialog{
+							Peer:            k.peer,
+							Title:           k.title,
+							AvatarColor:     k.color,
+							AvatarFileKey:   k.fkey,
+							AvatarLocalPath: k.path,
+						}, 36, 13, false)
 					})
 					ui.Column().Style(s.Of(s.Grow(1), s.MinWidth(0), s.Gap(2), s.Margin(0, 0, 0, 6))).Children(func() {
 						ui.Text(func() string {
@@ -390,7 +450,7 @@ func chatPane(mgr *app.AccountManager) {
 								msgList = ui.List(visibleMessages, func(m domain.Message) int64 {
 									return m.StableKey()
 								}, func(m domain.Message, _ ui.ListRow) {
-									messageBubbleRow(mgr, m)
+									messageBubbleRow(mgr, m, activeIsGroup.Peek(), unreadSelector, highlightSelector)
 								}).
 									FollowEnd().
 									EstimatedRowHeight(72).
@@ -1054,7 +1114,13 @@ func chatPane(mgr *app.AccountManager) {
 		})
 }
 
-func messageBubbleRow(mgr *app.AccountManager, m domain.Message) {
+func messageBubbleRow(
+	mgr *app.AccountManager,
+	m domain.Message,
+	isGroup bool,
+	unreadSel *ui.Selector[int64],
+	highlightSel *ui.Selector[int64],
+) {
 	c := ui.Current()
 	justify := s.Start
 	colAlign := s.Start
@@ -1066,6 +1132,12 @@ func messageBubbleRow(mgr *app.AccountManager, m domain.Message) {
 		bubbleBg = colorBubbleOut
 		bubbleBorder = colorBubbleOutBorder
 	}
+	showSenderAvatar := !m.Outgoing && (isGroup || m.Peer.Type == domain.PeerChat || (m.Peer.Type == domain.PeerChannel && m.EffectiveSenderPeer().Type == domain.PeerUser))
+	senderNameColor := colorBrand
+	if showSenderAvatar {
+		senderNameColor = parseHexOrBrand(m.EffectiveSenderColor())
+	}
+
 	hasInline := m.ReplyMarkup != nil && m.ReplyMarkup.Kind == domain.MarkupInline && len(m.ReplyMarkup.Rows) > 0
 	wrapperAttrs := []s.Attr{s.MaxWidth(540)}
 	if hasInline {
@@ -1076,7 +1148,7 @@ func messageBubbleRow(mgr *app.AccountManager, m domain.Message) {
 
 	ui.Column().Style(s.Of(s.Width(s.Fill))).Children(func() {
 		ui.Show(func() bool {
-			return m.ID > 0 && !mgr.State.ShowChatSearch.Get() && mgr.State.UnreadFirstMsgID.Get() == m.ID
+			return m.ID > 0 && !mgr.State.ShowChatSearch.Get() && unreadSel.Is(m.ID)
 		}, func() {
 			ui.Row().
 				Label("未读消息分隔条").
@@ -1112,8 +1184,14 @@ func messageBubbleRow(mgr *app.AccountManager, m domain.Message) {
 		ui.Row().Style(s.Of(
 			s.Width(s.Fill),
 			s.Justify(justify),
+			s.Align(s.End),
+			s.Gap(8),
 			s.PaddingY(3),
 		)).Children(func() {
+			if showSenderAvatar {
+				messageSenderAvatar(mgr, m, 32)
+			}
+
 			ui.Column().Style(s.Of(wrapperAttrs...)).Children(func() {
 				ui.Column().
 					Style(s.Of(
@@ -1124,7 +1202,7 @@ func messageBubbleRow(mgr *app.AccountManager, m domain.Message) {
 						s.Gap(5),
 						shadowBubble,
 						s.Dynamic(func() s.Attr {
-							if m.ID > 0 && mgr.State.HighlightedMsgID.Get() == m.ID {
+							if m.ID > 0 && highlightSel.Is(m.ID) {
 								return s.Of(s.BorderColor(colorHighlightRing), s.BorderWidth(2))
 							}
 							return s.Of(s.BorderColor(bubbleBorder), s.BorderWidth(1))
@@ -1175,7 +1253,7 @@ func messageBubbleRow(mgr *app.AccountManager, m domain.Message) {
 							ui.Text(m.SenderName).Style(s.Of(
 								s.FontSize(12),
 								s.FontWeight(s.Semibold),
-								s.TextColor(colorBrand),
+								s.TextColor(senderNameColor),
 							))
 						}
 						if m.ReplyPreview != "" {
@@ -1223,6 +1301,70 @@ func messageBubbleRow(mgr *app.AccountManager, m domain.Message) {
 			})
 		})
 	})
+}
+
+// messageSenderAvatar renders a circular member avatar next to incoming group/supergroup bubbles.
+// It reactively swaps from colored initials to the real Telegram profile photo once downloaded and decoded
+// in the background, without rebuilding the surrounding message list.
+func messageSenderAvatar(mgr *app.AccountManager, m domain.Message, size float32) {
+	avatarColor := parseHexOrBrand(m.EffectiveSenderColor())
+	initials := m.SenderInitials()
+	fileKey := m.SenderAvatarFileKey
+	fallbackPath := m.SenderAvatarLocalPath
+	senderName := strings.TrimSpace(m.SenderName)
+	label := "成员头像"
+	if senderName != "" {
+		label = "成员头像 " + senderName
+	}
+	maxSide := int(size * 2)
+
+	type senderAvatarState struct {
+		path string
+		bmp  *ui.Bitmap
+	}
+
+	ui.Box().
+		Label(label).
+		Tooltip(senderName).
+		Style(s.Of(
+			s.Width(size),
+			s.Height(size),
+			s.NoShrink(true),
+			s.Radius(size/2),
+			s.Overflow(s.Clip),
+			s.Background(avatarColor),
+			s.BorderColor(s.LightDark(s.RGBA(255, 255, 255, 0.72), s.RGBA(255, 255, 255, 0.14))),
+			s.BorderWidth(1),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+		)).
+		Children(func() {
+			ui.DynamicOn(func() senderAvatarState {
+				_ = mgr.State.AvatarVersion.Get()
+				_ = mgr.State.BitmapVersion.Get()
+				path := mgr.ResolveAvatarPath(fileKey, fallbackPath)
+				if path == "" {
+					return senderAvatarState{}
+				}
+				return senderAvatarState{
+					path: path,
+					bmp:  mgr.LoadBitmapAsync(path, maxSide),
+				}
+			}, func(st senderAvatarState) {
+				if st.bmp != nil {
+					ui.Image(st.bmp).
+						Fit(ui.Cover).
+						Label("成员头像图片 " + senderName).
+						Style(s.Of(s.Width(s.Fill), s.Height(s.Fill)))
+					return
+				}
+				ui.Text(initials).Style(s.Of(
+					s.TextColor(s.Hex("#FFFFFF")),
+					s.FontSize(size*0.38),
+					s.FontWeight(s.Bold),
+				))
+			})
+		})
 }
 
 func statusGlyph(st domain.SendStatus) string {

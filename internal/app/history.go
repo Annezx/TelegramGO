@@ -157,6 +157,10 @@ func mergeChronologicalMessages(batches ...[]domain.Message) []domain.Message {
 }
 
 func preserveCachedMedia(prev, next domain.Message) domain.Message {
+	if next.SenderAvatarLocalPath == "" && prev.SenderAvatarLocalPath != "" &&
+		(next.SenderAvatarFileKey == "" || next.SenderAvatarFileKey == prev.SenderAvatarFileKey) {
+		next.SenderAvatarLocalPath = prev.SenderAvatarLocalPath
+	}
 	if prev.Media == nil || next.Media == nil {
 		return next
 	}
@@ -183,6 +187,11 @@ func hydrateMediaPathsFromCache(cache *storage.AccountCache, msgs []domain.Messa
 		return
 	}
 	for i := range msgs {
+		if msgs[i].SenderAvatarLocalPath == "" && msgs[i].SenderAvatarFileKey != "" {
+			if cachedAvatar, found := cache.LookupMedia(msgs[i].SenderAvatarFileKey); found {
+				msgs[i].SenderAvatarLocalPath = cachedAvatar
+			}
+		}
 		if msgs[i].Media == nil {
 			continue
 		}
@@ -416,6 +425,8 @@ func (m *AccountManager) loadHistoryAsync(id domain.AccountID, peer domain.PeerK
 			}
 		})
 		m.syncReplyKeyboard(peer, merged)
+		m.prewarmMessageBitmaps(merged)
+		m.autoPrefetchSenderAvatars(id, peer, merged)
 		m.autoPrefetchMedia(id, peer, merged)
 	})
 }
@@ -541,6 +552,7 @@ func (m *AccountManager) LoadOlderHistory() {
 			m.State.Messages.Set(m.latestCachedMessagesForActivePeer(id, peer, merged))
 			m.State.HasMoreHistory.Set(stillMore)
 		})
+		m.autoPrefetchSenderAvatars(id, peer, freshOlder)
 		m.autoPrefetchMedia(id, peer, freshOlder)
 	})
 }
@@ -659,6 +671,7 @@ func (m *AccountManager) LoadNewerHistory() {
 			m.State.HasNewerHistory.Set(hasNewer)
 		})
 		m.syncReplyKeyboard(peer, merged)
+		m.autoPrefetchSenderAvatars(id, peer, freshNewer)
 		m.autoPrefetchMedia(id, peer, freshNewer)
 	})
 }
@@ -759,6 +772,7 @@ func (m *AccountManager) JumpToLatest() {
 			m.MarkVisibleRead(peer, maxID, true)
 		}
 		m.syncReplyKeyboard(peer, merged)
+		m.autoPrefetchSenderAvatars(id, peer, merged)
 		m.autoPrefetchMedia(id, peer, merged)
 	})
 }

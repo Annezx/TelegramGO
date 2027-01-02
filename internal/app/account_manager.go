@@ -63,48 +63,61 @@ type AccountManager struct {
 
 	State *RootState
 
-	runtimes           map[domain.AccountID]*AccountRuntime
-	activeID           domain.AccountID
-	pendingAuth        *pendingAuthSession
-	windowCtrl         WindowController
-	bitmaps            *storage.BitmapCache
-	avatarInFlight     map[string]bool
-	mediaInFlight      map[string]bool
-	mediaFailed        map[string]bool
-	mediaRuntime       map[string]mediaRuntimeStatus
-	mediaPrefetchSem   chan struct{}
-	pendingTGLink      string
-	nextLocalID        atomic.Int64
-	scrollReqSeq       atomic.Uint64
-	historyMu          sync.Mutex
-	activePeer         domain.PeerKey
-	hasNewer           bool
-	loadingOlderPeer   domain.PeerKey
-	loadingNewerPeer   domain.PeerKey
-	unreadVisitPeer    domain.PeerKey
-	unreadVisitAnchor  int64
-	unreadVisitCount   int
-	unreadPositioned   bool
-	lastReadSentPeer   domain.PeerKey
-	lastReadSentID     int64
-	voiceMu            sync.Mutex
-	voicePlay          *voicePlaybackSession
-	voiceRec           *voiceRecordSession
-	streamMu           sync.Mutex
-	streamSrv          *videoStreamServer
-	activeStreamToken  string
-	refRefreshMu       sync.Mutex
-	refRefreshInFlight map[string]*fileRefRefreshCall
-	clearingCache      atomic.Bool
-	sidebarTab         domain.SidebarTab
-	contactsLoaded     map[domain.AccountID]bool
-	contactsLoading    map[domain.AccountID]bool
-	profileSaving      atomic.Bool
-	joiningPeer        atomic.Bool
-	rootCtx            context.Context
-	rootCancel         context.CancelFunc
-	closed             bool
-	wg                 sync.WaitGroup
+	runtimes            map[domain.AccountID]*AccountRuntime
+	activeID            domain.AccountID
+	pendingAuth         *pendingAuthSession
+	windowCtrl          WindowController
+	bitmaps             *storage.BitmapCache
+	bitmapMu            sync.Mutex
+	bitmapInFlight      map[string]bool
+	bitmapSem           chan struct{}
+	bitmapNotifyPending atomic.Bool
+	avatarMu            sync.RWMutex
+	avatarPaths         map[string]string
+	avatarNotifyPending atomic.Bool
+	avatarInFlight      map[string]bool
+	mediaInFlight       map[string]bool
+	mediaFailed         map[string]bool
+	mediaRuntime        map[string]mediaRuntimeStatus
+	mediaProgressLast   map[string]progressThrottleEntry
+	mediaPrefetchSem    chan struct{}
+	pendingTGLink       string
+	nextLocalID         atomic.Int64
+	scrollReqSeq        atomic.Uint64
+	historyMu           sync.Mutex
+	activePeer          domain.PeerKey
+	hasNewer            bool
+	loadingOlderPeer    domain.PeerKey
+	loadingNewerPeer    domain.PeerKey
+	unreadVisitPeer     domain.PeerKey
+	unreadVisitAnchor   int64
+	unreadVisitCount    int
+	unreadPositioned    bool
+	lastReadSentPeer    domain.PeerKey
+	lastReadSentID      int64
+	voiceMu             sync.Mutex
+	voicePlay           *voicePlaybackSession
+	voiceRec            *voiceRecordSession
+	streamMu            sync.Mutex
+	streamSrv           *videoStreamServer
+	activeStreamToken   string
+	refRefreshMu        sync.Mutex
+	refRefreshInFlight  map[string]*fileRefRefreshCall
+	clearingCache       atomic.Bool
+	sidebarTab          domain.SidebarTab
+	contactsLoaded      map[domain.AccountID]bool
+	contactsLoading     map[domain.AccountID]bool
+	profileSaving       atomic.Bool
+	joiningPeer         atomic.Bool
+	rootCtx             context.Context
+	rootCancel          context.CancelFunc
+	closed              bool
+	wg                  sync.WaitGroup
+}
+
+type progressThrottleEntry struct {
+	at       time.Time
+	progress float64
 }
 
 type pendingAuthSession struct {
@@ -159,11 +172,15 @@ func NewAccountManager(opts ManagerOptions) (*AccountManager, error) {
 		downloadsDir:       strings.TrimSpace(opts.DownloadsDir),
 		State:              NewRootState(),
 		runtimes:           make(map[domain.AccountID]*AccountRuntime),
-		bitmaps:            storage.NewBitmapCache(128),
+		bitmaps:            storage.NewBitmapCache(384),
+		bitmapInFlight:     make(map[string]bool),
+		bitmapSem:          make(chan struct{}, 4),
+		avatarPaths:        make(map[string]string),
 		avatarInFlight:     make(map[string]bool),
 		mediaInFlight:      make(map[string]bool),
 		mediaFailed:        make(map[string]bool),
 		mediaRuntime:       make(map[string]mediaRuntimeStatus),
+		mediaProgressLast:  make(map[string]progressThrottleEntry),
 		mediaPrefetchSem:   make(chan struct{}, 4),
 		refRefreshInFlight: make(map[string]*fileRefRefreshCall),
 		sidebarTab:         domain.SidebarTabChats,
@@ -509,8 +526,11 @@ func (m *AccountManager) SwitchAccount(targetID domain.AccountID) {
 		m.refreshAccountListAsync()
 	}
 
-	if prev != nil && m.bitmaps != nil {
-		m.bitmaps.Clear()
+	if prev != nil {
+		if m.bitmaps != nil {
+			m.bitmaps.Clear()
+		}
+		m.clearAvatarCache()
 	}
 
 	var lastDlg domain.Dialog
@@ -1276,6 +1296,14 @@ func (m *AccountManager) SelectPeer(peer domain.PeerKey) {
 	if peer.IsZero() {
 		return
 	}
+	m.historyMu.Lock()
+	curActivePeer := m.activePeer
+	m.historyMu.Unlock()
+	prevPeer := m.State.ActivePeer.Peek()
+	if curActivePeer == peer && prevPeer == peer && len(m.State.Messages.Peek()) > 0 {
+		return
+	}
+
 	m.mu.Lock()
 	id := m.activeID
 	rt, ok := m.runtimes[id]
@@ -1284,14 +1312,14 @@ func (m *AccountManager) SelectPeer(peer domain.PeerKey) {
 		return
 	}
 
-	// Persist current draft before leaving previous peer.
-	prevPeer := m.State.ActivePeer.Peek()
+	// Persist current draft before leaving previous peer (in-memory no-op when unchanged).
 	if !prevPeer.IsZero() && prevPeer != peer {
 		_ = rt.Cache.SaveDraft(prevPeer, m.State.Draft.Peek())
 	}
 
 	_ = rt.Cache.SaveLastPeer(peer)
 	cachedMsgs := rt.Cache.Messages(peer)
+	m.applyMediaRuntimeLocked(id, peer, cachedMsgs)
 	draft := rt.Cache.Draft(peer)
 	dlg, _ := m.findDialogSnapshotLocked(rt, peer)
 	m.mu.Unlock()
@@ -1312,8 +1340,14 @@ func (m *AccountManager) SelectPeer(peer domain.PeerKey) {
 		if m.State.ActiveAccountID.Peek() != id {
 			return
 		}
+		m.historyMu.Lock()
+		stillTarget := m.activePeer == peer
+		m.historyMu.Unlock()
+		if !stillTarget {
+			return
+		}
 		m.State.ActivePeer.Set(peer)
-		m.State.Messages.Set(m.latestCachedMessagesForActivePeer(id, peer, cachedMsgs))
+		m.State.Messages.Set(cachedMsgs)
 		m.State.UnreadFirstMsgID.Set(firstUnread)
 		m.State.LoadingOlderHistory.Set(false)
 		m.State.HasMoreHistory.Set(hasOlder)
@@ -1333,7 +1367,13 @@ func (m *AccountManager) SelectPeer(peer domain.PeerKey) {
 		m.State.ChatSearchQuery.Set("")
 		m.State.JoiningPeer.Set(false)
 	})
-	m.autoPrefetchMedia(id, peer, cachedMsgs)
+	if len(cachedMsgs) > 0 {
+		m.goRun(func() {
+			m.prewarmMessageBitmaps(cachedMsgs)
+			m.autoPrefetchSenderAvatars(id, peer, cachedMsgs)
+			m.autoPrefetchMedia(id, peer, cachedMsgs)
+		})
+	}
 	m.loadHistoryAsync(id, peer)
 	m.loadBotInfoAsync(id, peer)
 	m.refreshPeerDialogInfoAsync(id, peer)

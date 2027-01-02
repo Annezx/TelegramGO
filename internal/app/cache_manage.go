@@ -91,6 +91,7 @@ func (m *AccountManager) ClearCache() {
 		if m.bitmaps != nil {
 			m.bitmaps.Clear()
 		}
+		m.clearAvatarCache()
 
 		m.mu.Lock()
 		openCaches := make(map[domain.AccountID]*storage.AccountCache, len(m.runtimes))
@@ -102,6 +103,7 @@ func (m *AccountManager) ClearCache() {
 		activeID := m.activeID
 		m.mediaFailed = make(map[string]bool)
 		m.mediaRuntime = make(map[string]mediaRuntimeStatus)
+		m.mediaProgressLast = make(map[string]progressThrottleEntry)
 		m.mu.Unlock()
 
 		var (

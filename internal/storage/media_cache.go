@@ -37,6 +37,21 @@ func NewBitmapCache(capacity int) *BitmapCache {
 	}
 }
 
+// Peek returns a cached *ui.Bitmap without touching disk or decoding on cache miss.
+func (c *BitmapCache) Peek(path string, maxSide int) (*ui.Bitmap, bool) {
+	if path == "" {
+		return nil, false
+	}
+	key := fmt.Sprintf("%s#%d", path, maxSide)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.items[key]; ok {
+		c.order.MoveToFront(el)
+		return el.Value.(*bitmapEntry).bmp, true
+	}
+	return nil, false
+}
+
 // Load decodes (and downscales to maxSide) an image file from disk, caching the resulting *ui.Bitmap.
 // Supports PNG, JPEG, GIF, BMP, WebP (static lossy/lossless/alpha & animated first frame),
 // and WebM (first video frame with alpha channel when present).

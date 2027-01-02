@@ -254,14 +254,22 @@ func (c *Client) seedData() {
 		codeSnippet := "go tool mygo build -platform windows/amd64"
 		codeMsg := "跨平台编译 Windows 客户端只需一行命令：\n" + codeSnippet
 
+		kenjiPeer := domain.PeerKey{Type: domain.PeerUser, ID: 2101}
+		mayaPeer := domain.PeerKey{Type: domain.PeerUser, ID: 2102}
+
 		c.messages[p1.String()] = []domain.Message{
 			{
-				ID:         101,
-				Peer:       p1,
-				SenderName: "Kenji",
-				Outgoing:   false,
-				Date:       now.Add(-45 * time.Minute),
-				Text:       richMsg,
+				ID:                  101,
+				Peer:                p1,
+				SenderID:            kenjiPeer.ID,
+				SenderPeer:          kenjiPeer,
+				SenderName:          "Kenji",
+				SenderAvatarColor:   "#8B5CF6",
+				SenderAvatarPhotoID: 7002101,
+				SenderAvatarFileKey: "avatar_user_2101_7002101",
+				Outgoing:            false,
+				Date:                now.Add(-45 * time.Minute),
+				Text:                richMsg,
 				Entities: []domain.TextEntity{
 					makeEntity(richMsg, "Milestone 3", domain.EntityBold),
 					makeEntity(richMsg, "go test -race", domain.EntityCode),
@@ -273,6 +281,8 @@ func (c *Client) seedData() {
 			{
 				ID:         102,
 				Peer:       p1,
+				SenderID:   c.account.UserID,
+				SenderPeer: domain.PeerKey{Type: domain.PeerUser, ID: c.account.UserID},
 				SenderName: "Alex Chen",
 				Outgoing:   true,
 				Date:       now.Add(-30 * time.Minute),
@@ -283,12 +293,17 @@ func (c *Client) seedData() {
 				Status: domain.StatusRead,
 			},
 			{
-				ID:         104,
-				Peer:       p1,
-				SenderName: "Maya",
-				Outgoing:   false,
-				Date:       now.Add(-8 * time.Minute),
-				Text:       "这是刚截的 GPU 渲染预览图，点开可进入大图灯箱：",
+				ID:                  104,
+				Peer:                p1,
+				SenderID:            mayaPeer.ID,
+				SenderPeer:          mayaPeer,
+				SenderName:          "Maya",
+				SenderAvatarColor:   "#EC4899",
+				SenderAvatarPhotoID: 7002102,
+				SenderAvatarFileKey: "avatar_user_2102_7002102",
+				Outgoing:            false,
+				Date:                now.Add(-8 * time.Minute),
+				Text:                "这是刚截的 GPU 渲染预览图，点开可进入大图灯箱：",
 				Media: &domain.MediaAttachment{
 					Kind:      domain.MediaPhoto,
 					FileKey:   "mock_photo_ui_preview",
@@ -303,12 +318,17 @@ func (c *Client) seedData() {
 				Status: domain.StatusSent,
 			},
 			{
-				ID:         105,
-				Peer:       p1,
-				SenderName: "Kenji",
-				Outgoing:   false,
-				Date:       now.Add(-5 * time.Minute),
-				Text:       "录了一段 GPU 原生视频预览演示，点击可直接打开视频播放器：",
+				ID:                  105,
+				Peer:                p1,
+				SenderID:            kenjiPeer.ID,
+				SenderPeer:          kenjiPeer,
+				SenderName:          "Kenji",
+				SenderAvatarColor:   "#8B5CF6",
+				SenderAvatarPhotoID: 7002101,
+				SenderAvatarFileKey: "avatar_user_2101_7002101",
+				Outgoing:            false,
+				Date:                now.Add(-5 * time.Minute),
+				Text:                "录了一段 GPU 原生视频预览演示，点击可直接打开视频播放器：",
 				Media: &domain.MediaAttachment{
 					Kind:         domain.MediaVideo,
 					IsDocument:   true,
@@ -327,12 +347,17 @@ func (c *Client) seedData() {
 				Status: domain.StatusSent,
 			},
 			{
-				ID:         106,
-				Peer:       p1,
-				SenderName: "Maya",
-				Outgoing:   false,
-				Date:       now.Add(-2 * time.Minute),
-				Text:       "附上 Milestone 3 架构说明文档，支持一键下载并用系统程序打开。",
+				ID:                  106,
+				Peer:                p1,
+				SenderID:            mayaPeer.ID,
+				SenderPeer:          mayaPeer,
+				SenderName:          "Maya",
+				SenderAvatarColor:   "#EC4899",
+				SenderAvatarPhotoID: 7002102,
+				SenderAvatarFileKey: "avatar_user_2102_7002102",
+				Outgoing:            false,
+				Date:                now.Add(-2 * time.Minute),
+				Text:                "附上 Milestone 3 架构说明文档，支持一键下载并用系统程序打开。",
 				Media: &domain.MediaAttachment{
 					Kind:      domain.MediaDocument,
 					FileKey:   "mock_doc_m3_arch",
@@ -429,8 +454,8 @@ func (c *Client) seedData() {
 			{ID: 502, Peer: p1, SenderName: "Sora", Outgoing: false, Date: now.Add(-5 * time.Minute), Text: "周末去拍银杏吗？天气预报说是大晴天 ☀️", Status: domain.StatusSent},
 		}
 		c.messages[p2.String()] = []domain.Message{
-			{ID: 601, Peer: p2, SenderName: "Lin Personal", Outgoing: true, Date: now.Add(-90 * time.Minute), Text: "这周打算去哪家店？", Status: domain.StatusRead},
-			{ID: 602, Peer: p2, SenderName: "Taro", Outgoing: false, Date: now.Add(-1 * time.Hour), Text: "新开的手冲店在静安寺附近，周六下午两点集合！", Status: domain.StatusRead},
+			{ID: 601, Peer: p2, SenderID: c.account.UserID, SenderPeer: domain.PeerKey{Type: domain.PeerUser, ID: c.account.UserID}, SenderName: "Lin Personal", Outgoing: true, Date: now.Add(-90 * time.Minute), Text: "这周打算去哪家店？", Status: domain.StatusRead},
+			{ID: 602, Peer: p2, SenderID: 3101, SenderPeer: domain.PeerKey{Type: domain.PeerUser, ID: 3101}, SenderName: "Taro", SenderAvatarColor: "#F59E0B", Outgoing: false, Date: now.Add(-1 * time.Hour), Text: "新开的手冲店在静安寺附近，周六下午两点集合！", Status: domain.StatusRead},
 		}
 		c.messages[p3.String()] = []domain.Message{
 			{ID: 701, Peer: p3, SenderName: "独立设计灵感站", Outgoing: false, Date: now.Add(-3 * time.Hour), Text: "极简原生桌面应用的视觉层次与留白技巧", Status: domain.StatusRead},

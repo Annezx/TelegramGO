@@ -89,6 +89,10 @@ type RootState struct {
 	PendingFileThumb    *ui.Signal[string]
 	DragFileOver        *ui.Signal[bool]
 
+	// Async decoded bitmap & avatar readiness counters (coalesced notifications avoid full list rebuilds).
+	BitmapVersion *ui.Signal[uint64]
+	AvatarVersion *ui.Signal[uint64]
+
 	// Overlays & workspace chrome.
 	ShowInfoDrawer      *ui.Signal[bool]
 	ShowChatSearch      *ui.Signal[bool]
@@ -208,6 +212,9 @@ func NewRootState() *RootState {
 		PendingFileIsVideo:  ui.NewSignal(false),
 		PendingFileThumb:    ui.NewSignal(""),
 		DragFileOver:        ui.NewSignal(false),
+
+		BitmapVersion: ui.NewSignal(uint64(0)),
+		AvatarVersion: ui.NewSignal(uint64(0)),
 
 		ShowInfoDrawer:      ui.NewSignal(false),
 		ShowChatSearch:      ui.NewSignal(false),

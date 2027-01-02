@@ -12,7 +12,7 @@ import (
 
 // infoDrawer renders a macOS Telegram-style frosted glass inspector sheet on the right side.
 func infoDrawer(mgr *app.AccountManager) {
-	activeDialog := ui.NewMemo(func() *domain.Dialog {
+	activeDialog := ui.NewMemoFunc(func() *domain.Dialog {
 		peer := mgr.State.ActivePeer.Get()
 		if peer.IsZero() {
 			return nil
@@ -24,7 +24,7 @@ func infoDrawer(mgr *app.AccountManager) {
 			}
 		}
 		return nil
-	})
+	}, dialogPtrEqual)
 
 	ui.Show(mgr.State.ShowInfoDrawer, func() {
 		c := ui.Current()

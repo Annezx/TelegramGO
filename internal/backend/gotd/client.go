@@ -59,28 +59,42 @@ func NewFactory() backend.Factory {
 	}
 }
 
+type peerAvatarMeta struct {
+	PhotoID int64
+	DCID    int
+	FileKey string
+	MinHash int64
+}
+
+type peerMsgRef struct {
+	ChatPeer domain.PeerKey
+	MsgID    int64
+}
+
 // Client wraps a single account's gotd/td MTProto client and peer access-hash cache.
 // Because telegram.Client.Run is single-use, Connect constructs a fresh telegram.Client
 // each time so account switches, network drops, proxy restarts, and sleep/wake cycles
 // recover cleanly without restarting the application.
 type Client struct {
-	mu           sync.RWMutex
-	cfg          backend.Config
-	client       *telegram.Client
-	api          *tg.Client
-	dispatcher   tg.UpdateDispatcher
-	qrSignal     qrlogin.LoggedIn
-	onEvent      func(domain.Event)
-	cancel       context.CancelFunc
-	readyCh      chan struct{}
-	readyClosed  bool
-	connectErr   error
-	connected    bool
-	authorized   bool
-	resyncing    bool
-	accessHashes map[domain.PeerKey]int64
-	peerTitles   map[domain.PeerKey]string
-	selfID       int64
+	mu            sync.RWMutex
+	cfg           backend.Config
+	client        *telegram.Client
+	api           *tg.Client
+	dispatcher    tg.UpdateDispatcher
+	qrSignal      qrlogin.LoggedIn
+	onEvent       func(domain.Event)
+	cancel        context.CancelFunc
+	readyCh       chan struct{}
+	readyClosed   bool
+	connectErr    error
+	connected     bool
+	authorized    bool
+	resyncing     bool
+	accessHashes  map[domain.PeerKey]int64
+	peerTitles    map[domain.PeerKey]string
+	peerAvatars   map[domain.PeerKey]peerAvatarMeta
+	peerMsgSource map[domain.PeerKey]peerMsgRef
+	selfID        int64
 }
 
 // NewClient validates credentials and proxy configuration for one account without dialing until Connect is called.
@@ -93,11 +107,13 @@ func NewClient(cfg backend.Config) (*Client, error) {
 	}
 
 	c := &Client{
-		cfg:          cfg,
-		dispatcher:   tg.NewUpdateDispatcher(),
-		readyCh:      make(chan struct{}),
-		accessHashes: make(map[domain.PeerKey]int64),
-		peerTitles:   make(map[domain.PeerKey]string),
+		cfg:           cfg,
+		dispatcher:    tg.NewUpdateDispatcher(),
+		readyCh:       make(chan struct{}),
+		accessHashes:  make(map[domain.PeerKey]int64),
+		peerTitles:    make(map[domain.PeerKey]string),
+		peerAvatars:   make(map[domain.PeerKey]peerAvatarMeta),
+		peerMsgSource: make(map[domain.PeerKey]peerMsgRef),
 	}
 	c.qrSignal = qrlogin.OnLoginToken(c.dispatcher)
 	c.registerUpdateHandlers()
@@ -734,7 +750,7 @@ func (c *Client) loadDialogsByFolder(ctx context.Context, api *tg.Client, folder
 		switch v := ch.(type) {
 		case *tg.Chat:
 			chats[v.ID] = v
-			c.rememberPeerFull(domain.PeerKey{Type: domain.PeerChat, ID: v.ID}, 0, v.Title, "")
+			c.rememberChat(v)
 		case *tg.Channel:
 			channels[v.ID] = v
 			c.rememberChannel(v)
@@ -1357,33 +1373,95 @@ func (c *Client) DownloadThumbnail(ctx context.Context, media domain.MediaAttach
 	return c.downloadLocation(ctx, loc, media.DCID, 0, destPath, nil)
 }
 
+// avatarInputPeers returns ordered InputPeer candidates for downloading a peer's profile photo,
+// handling self, full access hashes, Min users/channels via InputPeer*FromMessage, and Min access hashes.
+func (c *Client) avatarInputPeers(peer domain.PeerKey) ([]tg.InputPeerClass, error) {
+	c.mu.RLock()
+	selfID := c.selfID
+	meta := c.peerAvatars[peer]
+	src, hasSrc := c.peerMsgSource[peer]
+	c.mu.RUnlock()
+
+	if peer.Type == domain.PeerUser && selfID != 0 && peer.ID == selfID {
+		return []tg.InputPeerClass{&tg.InputPeerSelf{}}, nil
+	}
+
+	var candidates []tg.InputPeerClass
+	fullHash := c.resolveAccessHash(peer)
+
+	switch peer.Type {
+	case domain.PeerChat:
+		candidates = append(candidates, &tg.InputPeerChat{ChatID: peer.ID})
+	case domain.PeerUser:
+		if fullHash != 0 {
+			candidates = append(candidates, &tg.InputPeerUser{UserID: peer.ID, AccessHash: fullHash})
+		}
+		if hasSrc && src.MsgID > 0 && !src.ChatPeer.IsZero() {
+			if chatInput, err := c.toInputPeer(src.ChatPeer); err == nil {
+				candidates = append(candidates, &tg.InputPeerUserFromMessage{
+					Peer:   chatInput,
+					MsgID:  int(src.MsgID),
+					UserID: peer.ID,
+				})
+			}
+		}
+		if meta.MinHash != 0 && meta.MinHash != fullHash {
+			candidates = append(candidates, &tg.InputPeerUser{UserID: peer.ID, AccessHash: meta.MinHash})
+		}
+		if len(candidates) == 0 {
+			candidates = append(candidates, &tg.InputPeerUser{UserID: peer.ID, AccessHash: 0})
+		}
+	case domain.PeerChannel:
+		if fullHash != 0 {
+			candidates = append(candidates, &tg.InputPeerChannel{ChannelID: peer.ID, AccessHash: fullHash})
+		}
+		if hasSrc && src.MsgID > 0 && !src.ChatPeer.IsZero() {
+			if chatInput, err := c.toInputPeer(src.ChatPeer); err == nil {
+				candidates = append(candidates, &tg.InputPeerChannelFromMessage{
+					Peer:      chatInput,
+					MsgID:     int(src.MsgID),
+					ChannelID: peer.ID,
+				})
+			}
+		}
+		if meta.MinHash != 0 && meta.MinHash != fullHash {
+			candidates = append(candidates, &tg.InputPeerChannel{ChannelID: peer.ID, AccessHash: meta.MinHash})
+		}
+		if len(candidates) == 0 {
+			candidates = append(candidates, &tg.InputPeerChannel{ChannelID: peer.ID, AccessHash: 0})
+		}
+	default:
+		return nil, fmt.Errorf("未知会话类型: %s", peer.Type)
+	}
+	return candidates, nil
+}
+
 // DownloadPeerAvatar downloads a peer's profile photo (user, group, or channel) using FileDC cross-DC support.
 func (c *Client) DownloadPeerAvatar(ctx context.Context, peer domain.PeerKey, photoID int64, dcID int, destPath string) (string, error) {
 	if peer.IsZero() || photoID == 0 {
 		return "", errors.New("缺少头像定位信息")
 	}
-	c.mu.RLock()
-	selfID := c.selfID
-	c.mu.RUnlock()
-
-	var (
-		inputPeer tg.InputPeerClass
-		err       error
-	)
-	if peer.Type == domain.PeerUser && selfID != 0 && peer.ID == selfID {
-		inputPeer = &tg.InputPeerSelf{}
-	} else {
-		inputPeer, err = c.toInputPeer(peer)
-		if err != nil {
-			return "", err
+	candidates, err := c.avatarInputPeers(peer)
+	if err != nil {
+		return "", err
+	}
+	var lastErr error
+	for _, inputPeer := range candidates {
+		loc := &tg.InputPeerPhotoFileLocation{
+			Peer:    inputPeer,
+			PhotoID: photoID,
+			Big:     false,
+		}
+		path, derr := c.downloadLocation(ctx, loc, dcID, 0, destPath, nil)
+		if derr == nil {
+			return path, nil
+		}
+		lastErr = derr
+		if ctx.Err() != nil {
+			break
 		}
 	}
-	loc := &tg.InputPeerPhotoFileLocation{
-		Peer:    inputPeer,
-		PhotoID: photoID,
-		Big:     false,
-	}
-	return c.downloadLocation(ctx, loc, dcID, 0, destPath, nil)
+	return "", lastErr
 }
 
 func (c *Client) fileAPI(ctx context.Context, dcID int) (*tg.Client, error) {
@@ -1495,7 +1573,7 @@ func (c *Client) rememberEntities(e tg.Entities) map[int64]string {
 	}
 	for _, ch := range e.Chats {
 		if ch != nil {
-			c.rememberPeerFull(domain.PeerKey{Type: domain.PeerChat, ID: ch.ID}, 0, ch.Title, "")
+			c.rememberChat(ch)
 		}
 	}
 	for _, ch := range e.Channels {
@@ -1515,31 +1593,48 @@ func (c *Client) handleUpdates(ctx context.Context, updates tg.UpdatesClass) err
 			return nil
 		}
 		peer := domain.PeerKey{Type: domain.PeerUser, ID: u.UserID}
+		senderPeer := peer
 		senderID := u.UserID
 		senderName := ""
 		c.mu.RLock()
 		if u.Out {
 			senderID = c.selfID
+			if c.selfID != 0 {
+				senderPeer = domain.PeerKey{Type: domain.PeerUser, ID: c.selfID}
+			}
 			senderName = "我"
 		} else {
 			senderName = c.peerTitles[peer]
 		}
+		avatarMeta := c.peerAvatars[senderPeer]
 		c.mu.RUnlock()
+		senderAvatarLocal := ""
+		if avatarMeta.FileKey != "" && c.cfg.Cache != nil {
+			if cached, ok := c.cfg.Cache.LookupMedia(avatarMeta.FileKey); ok {
+				senderAvatarLocal = cached
+			}
+		}
 		var replyID int64
 		if r, ok := u.ReplyTo.(*tg.MessageReplyHeader); ok {
 			replyID = int64(r.ReplyToMsgID)
 		}
 		msg := domain.Message{
-			ID:         int64(u.ID),
-			Peer:       peer,
-			SenderID:   senderID,
-			SenderName: senderName,
-			Outgoing:   u.Out,
-			Date:       time.Unix(int64(u.Date), 0),
-			ReplyToID:  replyID,
-			Text:       u.Message,
-			Entities:   convertEntities(u.Entities),
-			Status:     domain.StatusSent,
+			ID:                    int64(u.ID),
+			Peer:                  peer,
+			SenderID:              senderID,
+			SenderPeer:            senderPeer,
+			SenderName:            senderName,
+			SenderAvatarColor:     pickColor(senderPeer.ID),
+			SenderAvatarPhotoID:   avatarMeta.PhotoID,
+			SenderAvatarDCID:      avatarMeta.DCID,
+			SenderAvatarFileKey:   avatarMeta.FileKey,
+			SenderAvatarLocalPath: senderAvatarLocal,
+			Outgoing:              u.Out,
+			Date:                  time.Unix(int64(u.Date), 0),
+			ReplyToID:             replyID,
+			Text:                  u.Message,
+			Entities:              convertEntities(u.Entities),
+			Status:                domain.StatusSent,
 		}
 		c.emit(domain.Event{Kind: domain.EventNewMessage, Peer: peer, Message: &msg})
 		return nil
@@ -1550,27 +1645,41 @@ func (c *Client) handleUpdates(ctx context.Context, updates tg.UpdatesClass) err
 		}
 		peer := domain.PeerKey{Type: domain.PeerChat, ID: u.ChatID}
 		fromKey := domain.PeerKey{Type: domain.PeerUser, ID: u.FromID}
+		c.rememberSenderSource(fromKey, peer, int64(u.ID))
 		c.mu.RLock()
 		senderName := c.peerTitles[fromKey]
 		if senderName == "" {
 			senderName = c.peerTitles[peer]
 		}
+		avatarMeta := c.peerAvatars[fromKey]
 		c.mu.RUnlock()
+		senderAvatarLocal := ""
+		if avatarMeta.FileKey != "" && c.cfg.Cache != nil {
+			if cached, ok := c.cfg.Cache.LookupMedia(avatarMeta.FileKey); ok {
+				senderAvatarLocal = cached
+			}
+		}
 		var replyID int64
 		if r, ok := u.ReplyTo.(*tg.MessageReplyHeader); ok {
 			replyID = int64(r.ReplyToMsgID)
 		}
 		msg := domain.Message{
-			ID:         int64(u.ID),
-			Peer:       peer,
-			SenderID:   u.FromID,
-			SenderName: senderName,
-			Outgoing:   u.Out,
-			Date:       time.Unix(int64(u.Date), 0),
-			ReplyToID:  replyID,
-			Text:       u.Message,
-			Entities:   convertEntities(u.Entities),
-			Status:     domain.StatusSent,
+			ID:                    int64(u.ID),
+			Peer:                  peer,
+			SenderID:              u.FromID,
+			SenderPeer:            fromKey,
+			SenderName:            senderName,
+			SenderAvatarColor:     pickColor(u.FromID),
+			SenderAvatarPhotoID:   avatarMeta.PhotoID,
+			SenderAvatarDCID:      avatarMeta.DCID,
+			SenderAvatarFileKey:   avatarMeta.FileKey,
+			SenderAvatarLocalPath: senderAvatarLocal,
+			Outgoing:              u.Out,
+			Date:                  time.Unix(int64(u.Date), 0),
+			ReplyToID:             replyID,
+			Text:                  u.Message,
+			Entities:              convertEntities(u.Entities),
+			Status:                domain.StatusSent,
 		}
 		c.emit(domain.Event{Kind: domain.EventNewMessage, Peer: peer, Message: &msg})
 		return nil
@@ -1684,22 +1793,57 @@ func (c *Client) registerUpdateHandlers() {
 
 func (c *Client) convertMessage(peer domain.PeerKey, msg *tg.Message, names map[int64]string) domain.Message {
 	senderName := ""
-	var senderID int64
+	var (
+		senderID   int64
+		senderPeer domain.PeerKey
+	)
 	if msg.FromID != nil {
-		fromKey := tgPeerToKey(msg.FromID)
-		senderID = fromKey.ID
-		if names != nil && names[senderID] != "" {
+		senderPeer = tgPeerToKey(msg.FromID)
+		senderID = senderPeer.ID
+		if senderPeer.Type == domain.PeerUser && names != nil && names[senderID] != "" {
 			senderName = names[senderID]
 		} else {
 			c.mu.RLock()
-			senderName = c.peerTitles[fromKey]
+			senderName = c.peerTitles[senderPeer]
 			c.mu.RUnlock()
 		}
+	} else if peer.Type == domain.PeerUser {
+		if msg.Out {
+			c.mu.RLock()
+			selfID := c.selfID
+			c.mu.RUnlock()
+			if selfID != 0 {
+				senderPeer = domain.PeerKey{Type: domain.PeerUser, ID: selfID}
+				senderID = selfID
+			}
+		} else {
+			senderPeer = peer
+			senderID = peer.ID
+		}
+	} else if peer.Type == domain.PeerChannel || peer.Type == domain.PeerChat {
+		senderPeer = peer
+		senderID = peer.ID
 	}
+	if !senderPeer.IsZero() && msg.ID > 0 && (peer.Type == domain.PeerChannel || peer.Type == domain.PeerChat) && senderPeer != peer {
+		c.rememberSenderSource(senderPeer, peer, int64(msg.ID))
+	}
+	c.mu.RLock()
 	if senderName == "" {
-		c.mu.RLock()
-		senderName = c.peerTitles[peer]
-		c.mu.RUnlock()
+		if !senderPeer.IsZero() {
+			senderName = c.peerTitles[senderPeer]
+		}
+		if senderName == "" {
+			senderName = c.peerTitles[peer]
+		}
+	}
+	avatarMeta := c.peerAvatars[senderPeer]
+	c.mu.RUnlock()
+
+	senderAvatarLocal := ""
+	if avatarMeta.FileKey != "" && c.cfg.Cache != nil {
+		if cached, ok := c.cfg.Cache.LookupMedia(avatarMeta.FileKey); ok {
+			senderAvatarLocal = cached
+		}
 	}
 	var replyID int64
 	if r, ok := msg.ReplyTo.(*tg.MessageReplyHeader); ok {
@@ -1751,20 +1895,30 @@ func (c *Client) convertMessage(peer domain.PeerKey, msg *tg.Message, names map[
 	if text == "" && media == nil && msg.Media != nil {
 		text = "[媒体消息]"
 	}
+	avatarColor := ""
+	if senderID != 0 {
+		avatarColor = pickColor(senderID)
+	}
 	return domain.Message{
-		ID:          int64(msg.ID),
-		Peer:        peer,
-		SenderID:    senderID,
-		SenderName:  senderName,
-		Outgoing:    msg.Out,
-		Date:        time.Unix(int64(msg.Date), 0),
-		EditDate:    editDate,
-		ReplyToID:   replyID,
-		Text:        text,
-		Entities:    convertEntities(msg.Entities),
-		Media:       media,
-		ReplyMarkup: convertReplyMarkup(msg.ReplyMarkup),
-		Status:      domain.StatusSent,
+		ID:                    int64(msg.ID),
+		Peer:                  peer,
+		SenderID:              senderID,
+		SenderPeer:            senderPeer,
+		SenderName:            senderName,
+		SenderAvatarColor:     avatarColor,
+		SenderAvatarPhotoID:   avatarMeta.PhotoID,
+		SenderAvatarDCID:      avatarMeta.DCID,
+		SenderAvatarFileKey:   avatarMeta.FileKey,
+		SenderAvatarLocalPath: senderAvatarLocal,
+		Outgoing:              msg.Out,
+		Date:                  time.Unix(int64(msg.Date), 0),
+		EditDate:              editDate,
+		ReplyToID:             replyID,
+		Text:                  text,
+		Entities:              convertEntities(msg.Entities),
+		Media:                 media,
+		ReplyMarkup:           convertReplyMarkup(msg.ReplyMarkup),
+		Status:                domain.StatusSent,
 	}
 }
 
@@ -2148,37 +2302,122 @@ func (c *Client) rememberPeerFull(key domain.PeerKey, accessHash int64, title st
 	}
 }
 
+func (c *Client) rememberPeerAvatar(key domain.PeerKey, photoID int64, dcID int, fileKey string, clearPhoto bool, minHash int64) {
+	if key.IsZero() {
+		return
+	}
+	c.mu.Lock()
+	meta := c.peerAvatars[key]
+	if photoID != 0 {
+		meta.PhotoID = photoID
+		meta.DCID = dcID
+		meta.FileKey = fileKey
+	} else if clearPhoto {
+		meta.PhotoID = 0
+		meta.DCID = 0
+		meta.FileKey = ""
+	}
+	if minHash != 0 {
+		meta.MinHash = minHash
+	}
+	c.peerAvatars[key] = meta
+	c.mu.Unlock()
+}
+
+func (c *Client) rememberSenderSource(senderPeer, chatPeer domain.PeerKey, msgID int64) {
+	if senderPeer.IsZero() || chatPeer.IsZero() || msgID <= 0 {
+		return
+	}
+	c.mu.Lock()
+	prev := c.peerMsgSource[senderPeer]
+	if prev.MsgID == 0 || prev.ChatPeer != chatPeer || msgID > prev.MsgID {
+		c.peerMsgSource[senderPeer] = peerMsgRef{ChatPeer: chatPeer, MsgID: msgID}
+	}
+	c.mu.Unlock()
+}
+
 func (c *Client) rememberUser(u *tg.User) string {
 	if u == nil {
 		return ""
 	}
 	name := formatUserName(u)
+	key := domain.PeerKey{Type: domain.PeerUser, ID: u.ID}
 	hash := u.AccessHash
+	var minHash int64
 	if u.Min {
-		// Telegram Min entities carry a restricted access_hash that is invalid for getMessages/getHistory.
+		// Telegram Min entities carry a restricted access_hash that is invalid for getMessages/getHistory
+		// but can still help download avatars alongside InputPeerUserFromMessage.
+		minHash = u.AccessHash
 		hash = 0
 	}
-	c.rememberPeerFull(domain.PeerKey{Type: domain.PeerUser, ID: u.ID}, hash, name, u.Username)
+	c.rememberPeerFull(key, hash, name, u.Username)
+	switch p := u.Photo.(type) {
+	case *tg.UserProfilePhoto:
+		if p.PhotoID != 0 {
+			c.rememberPeerAvatar(key, p.PhotoID, p.DCID, fmt.Sprintf("avatar_user_%d_%d", u.ID, p.PhotoID), false, minHash)
+		} else if minHash != 0 {
+			c.rememberPeerAvatar(key, 0, 0, "", false, minHash)
+		}
+	case *tg.UserProfilePhotoEmpty:
+		c.rememberPeerAvatar(key, 0, 0, "", true, minHash)
+	default:
+		if minHash != 0 {
+			c.rememberPeerAvatar(key, 0, 0, "", false, minHash)
+		}
+	}
 	return name
+}
+
+func (c *Client) rememberChat(ch *tg.Chat) {
+	if ch == nil {
+		return
+	}
+	key := domain.PeerKey{Type: domain.PeerChat, ID: ch.ID}
+	c.rememberPeerFull(key, 0, ch.Title, "")
+	switch p := ch.Photo.(type) {
+	case *tg.ChatPhoto:
+		if p.PhotoID != 0 {
+			c.rememberPeerAvatar(key, p.PhotoID, p.DCID, fmt.Sprintf("avatar_chat_%d_%d", ch.ID, p.PhotoID), false, 0)
+		}
+	case *tg.ChatPhotoEmpty:
+		c.rememberPeerAvatar(key, 0, 0, "", true, 0)
+	}
 }
 
 func (c *Client) rememberChannel(ch *tg.Channel) {
 	if ch == nil {
 		return
 	}
+	key := domain.PeerKey{Type: domain.PeerChannel, ID: ch.ID}
 	hash := ch.AccessHash
+	var minHash int64
 	if ch.Min {
 		// Never overwrite a real channel access_hash with a Min hash (which causes 400 CHANNEL_INVALID).
+		minHash = ch.AccessHash
 		hash = 0
 	}
-	c.rememberPeerFull(domain.PeerKey{Type: domain.PeerChannel, ID: ch.ID}, hash, ch.Title, ch.Username)
+	c.rememberPeerFull(key, hash, ch.Title, ch.Username)
+	switch p := ch.Photo.(type) {
+	case *tg.ChatPhoto:
+		if p.PhotoID != 0 {
+			c.rememberPeerAvatar(key, p.PhotoID, p.DCID, fmt.Sprintf("avatar_channel_%d_%d", ch.ID, p.PhotoID), false, minHash)
+		} else if minHash != 0 {
+			c.rememberPeerAvatar(key, 0, 0, "", false, minHash)
+		}
+	case *tg.ChatPhotoEmpty:
+		c.rememberPeerAvatar(key, 0, 0, "", true, minHash)
+	default:
+		if minHash != 0 {
+			c.rememberPeerAvatar(key, 0, 0, "", false, minHash)
+		}
+	}
 }
 
 func (c *Client) rememberChats(rawChats []tg.ChatClass) {
 	for _, ch := range rawChats {
 		switch v := ch.(type) {
 		case *tg.Chat:
-			c.rememberPeerFull(domain.PeerKey{Type: domain.PeerChat, ID: v.ID}, 0, v.Title, "")
+			c.rememberChat(v)
 		case *tg.Channel:
 			c.rememberChannel(v)
 		}

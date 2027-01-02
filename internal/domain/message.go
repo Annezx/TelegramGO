@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // SendStatus represents delivery status of a message.
@@ -155,22 +156,77 @@ func (a MediaAttachment) IsVoice() bool {
 
 // Message represents a single chat message.
 type Message struct {
-	ID           int64            `json:"id"`
-	LocalID      int64            `json:"local_id,omitempty"`
-	Peer         PeerKey          `json:"peer"`
-	SenderID     int64            `json:"sender_id,omitempty"`
-	SenderName   string           `json:"sender_name,omitempty"`
-	Outgoing     bool             `json:"outgoing"`
-	Date         time.Time        `json:"date"`
-	EditDate     time.Time        `json:"edit_date,omitempty"`
-	ReplyToID    int64            `json:"reply_to_id,omitempty"`
-	ReplyPreview string           `json:"reply_preview,omitempty"`
-	Text         string           `json:"text"`
-	Entities     []TextEntity     `json:"entities,omitempty"`
-	Media        *MediaAttachment `json:"media,omitempty"`
-	ReplyMarkup  *ReplyMarkup     `json:"reply_markup,omitempty"`
-	Status       SendStatus       `json:"status"`
-	RandomID     int64            `json:"random_id,omitempty"`
+	ID                    int64            `json:"id"`
+	LocalID               int64            `json:"local_id,omitempty"`
+	Peer                  PeerKey          `json:"peer"`
+	SenderID              int64            `json:"sender_id,omitempty"`
+	SenderPeer            PeerKey          `json:"sender_peer,omitempty"`
+	SenderName            string           `json:"sender_name,omitempty"`
+	SenderAvatarColor     string           `json:"sender_avatar_color,omitempty"`
+	SenderAvatarPhotoID   int64            `json:"sender_avatar_photo_id,omitempty"`
+	SenderAvatarDCID      int              `json:"sender_avatar_dc_id,omitempty"`
+	SenderAvatarFileKey   string           `json:"sender_avatar_file_key,omitempty"`
+	SenderAvatarLocalPath string           `json:"sender_avatar_local_path,omitempty"`
+	Outgoing              bool             `json:"outgoing"`
+	Date                  time.Time        `json:"date"`
+	EditDate              time.Time        `json:"edit_date,omitempty"`
+	ReplyToID             int64            `json:"reply_to_id,omitempty"`
+	ReplyPreview          string           `json:"reply_preview,omitempty"`
+	Text                  string           `json:"text"`
+	Entities              []TextEntity     `json:"entities,omitempty"`
+	Media                 *MediaAttachment `json:"media,omitempty"`
+	ReplyMarkup           *ReplyMarkup     `json:"reply_markup,omitempty"`
+	Status                SendStatus       `json:"status"`
+	RandomID              int64            `json:"random_id,omitempty"`
+}
+
+// EffectiveSenderPeer returns the sender's PeerKey, falling back to PeerUser from SenderID
+// for backward compatibility with older cached messages.
+func (m Message) EffectiveSenderPeer() PeerKey {
+	if !m.SenderPeer.IsZero() {
+		return m.SenderPeer
+	}
+	if m.SenderID != 0 {
+		return PeerKey{Type: PeerUser, ID: m.SenderID}
+	}
+	return PeerKey{}
+}
+
+// SenderInitials returns up to two leading runes from SenderName for avatar fallback display.
+func (m Message) SenderInitials() string {
+	parts := strings.Fields(strings.TrimSpace(m.SenderName))
+	if len(parts) == 0 {
+		return "?"
+	}
+	r1, _ := utf8.DecodeRuneInString(parts[0])
+	if len(parts) == 1 {
+		return strings.ToUpper(string(r1))
+	}
+	r2, _ := utf8.DecodeRuneInString(parts[1])
+	return strings.ToUpper(string(r1) + string(r2))
+}
+
+// EffectiveSenderColor returns SenderAvatarColor if present, or a deterministic palette hex color.
+func (m Message) EffectiveSenderColor() string {
+	if m.SenderAvatarColor != "" {
+		return m.SenderAvatarColor
+	}
+	palette := []string{"#2AABEE", "#8B5CF6", "#10B981", "#F59E0B", "#EC4899", "#0EA5E9", "#14B8A6"}
+	id := m.SenderID
+	if id == 0 && !m.SenderPeer.IsZero() {
+		id = m.SenderPeer.ID
+	}
+	if id == 0 && m.SenderName != "" {
+		var h int64
+		for _, r := range m.SenderName {
+			h = h*31 + int64(r)
+		}
+		id = h
+	}
+	if id < 0 {
+		id = -id
+	}
+	return palette[int(id)%len(palette)]
 }
 
 // StableKey returns a unique key for virtual list reconciliation across optimistic sends.

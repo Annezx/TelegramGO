@@ -25,6 +25,90 @@ func (m *AccountManager) LoadBitmap(path string, maxSide int) (*ui.Bitmap, error
 	return m.bitmaps.Load(path, maxSide)
 }
 
+// LoadBitmapAsync returns a cached *ui.Bitmap immediately without blocking the UI thread.
+// On a cache miss it schedules deduplicated background decoding and bumps State.BitmapVersion once ready.
+func (m *AccountManager) LoadBitmapAsync(path string, maxSide int) *ui.Bitmap {
+	if path == "" || m.bitmaps == nil {
+		return nil
+	}
+	if bmp, ok := m.bitmaps.Peek(path, maxSide); ok {
+		return bmp
+	}
+	key := fmt.Sprintf("%s#%d", path, maxSide)
+	m.bitmapMu.Lock()
+	if m.bitmapInFlight[key] {
+		m.bitmapMu.Unlock()
+		return nil
+	}
+	m.bitmapInFlight[key] = true
+	m.bitmapMu.Unlock()
+
+	m.goRun(func() {
+		defer func() {
+			m.bitmapMu.Lock()
+			delete(m.bitmapInFlight, key)
+			m.bitmapMu.Unlock()
+		}()
+
+		select {
+		case m.bitmapSem <- struct{}{}:
+			defer func() { <-m.bitmapSem }()
+		case <-m.rootCtx.Done():
+			return
+		}
+
+		if bmp, err := m.bitmaps.Load(path, maxSide); err == nil && bmp != nil {
+			m.notifyBitmapReady()
+		}
+	})
+	return nil
+}
+
+func (m *AccountManager) notifyBitmapReady() {
+	if !m.bitmapNotifyPending.CompareAndSwap(false, true) {
+		return
+	}
+	m.post(func() {
+		m.bitmapNotifyPending.Store(false)
+		m.State.BitmapVersion.Update(func(v uint64) uint64 { return v + 1 })
+	})
+}
+
+// prewarmMessageBitmaps decodes cached bitmaps for the newest visible messages in the background
+// so switching chats immediately populates photos, thumbnails, and member avatars without UI-thread jank.
+func (m *AccountManager) prewarmMessageBitmaps(msgs []domain.Message) {
+	if m.bitmaps == nil || len(msgs) == 0 {
+		return
+	}
+	start := len(msgs) - 16
+	if start < 0 {
+		start = 0
+	}
+	for i := len(msgs) - 1; i >= start; i-- {
+		msg := msgs[i]
+		if !msg.Outgoing {
+			avPath := m.ResolveAvatarPath(msg.SenderAvatarFileKey, msg.SenderAvatarLocalPath)
+			if avPath != "" {
+				m.LoadBitmapAsync(avPath, 64)
+			}
+		}
+		if msg.Media == nil {
+			continue
+		}
+		if msg.Media.LocalPath != "" {
+			switch {
+			case msg.Media.Kind == domain.MediaPhoto || msg.Media.IsPreviewableImage():
+				m.LoadBitmapAsync(msg.Media.LocalPath, 480)
+			case msg.Media.Kind == domain.MediaSticker && !msg.Media.IsTGS():
+				m.LoadBitmapAsync(msg.Media.LocalPath, 384)
+			}
+		}
+		if msg.Media.ThumbLocalPath != "" {
+			m.LoadBitmapAsync(msg.Media.ThumbLocalPath, 480)
+		}
+	}
+}
+
 // StartEdit enters message edit mode in the composer for an outgoing message.
 func (m *AccountManager) StartEdit(msg domain.Message) {
 	if !msg.Outgoing || msg.ID <= 0 {
@@ -802,15 +886,6 @@ func (m *AccountManager) EnsureMediaPreview(msg domain.Message) {
 			m.downloadMediaToCache(id, peer, msg, false)
 			return
 		}
-		// Recover automatically if a previously cached preview file was deleted or evicted on disk.
-		if _, err := os.Stat(media.LocalPath); os.IsNotExist(err) {
-			cp := msg
-			mCopy := media
-			mCopy.LocalPath = ""
-			cp.Media = &mCopy
-			m.downloadMediaToCache(id, peer, cp, false)
-			return
-		}
 	}
 
 	if needsThumbUpgrade(media) && (media.ThumbSize != "" || (media.LocalPath != "" && (media.Kind == domain.MediaVideo || media.IsWebM()))) {
@@ -993,6 +1068,9 @@ func (m *AccountManager) autoPrefetchDialogAvatars(id domain.AccountID, dialogs 
 }
 
 func (m *AccountManager) updateDialogAvatarPath(id domain.AccountID, peer domain.PeerKey, fileKey, localPath string) {
+	if fileKey != "" && localPath != "" {
+		m.recordAvatarPath(fileKey, localPath)
+	}
 	m.mu.Lock()
 	rt, ok := m.runtimes[id]
 	if !ok || rt.Cache == nil {
@@ -1031,6 +1109,205 @@ func (m *AccountManager) updateDialogAvatarPath(id domain.AccountID, peer domain
 			m.mu.Unlock()
 			if latest != nil {
 				m.State.Dialogs.Set(latest)
+			}
+		})
+	}
+}
+
+// ResolveAvatarPath returns the cached local file path for a peer/sender avatar using the
+// lock-light in-memory avatar table first, falling back to fallbackPath.
+func (m *AccountManager) ResolveAvatarPath(fileKey, fallbackPath string) string {
+	if fileKey != "" {
+		m.avatarMu.RLock()
+		p := m.avatarPaths[fileKey]
+		m.avatarMu.RUnlock()
+		if p != "" {
+			return p
+		}
+	}
+	return fallbackPath
+}
+
+func (m *AccountManager) recordAvatarPath(fileKey, localPath string) bool {
+	if fileKey == "" || localPath == "" {
+		return false
+	}
+	m.avatarMu.Lock()
+	changed := m.avatarPaths[fileKey] != localPath
+	m.avatarPaths[fileKey] = localPath
+	m.avatarMu.Unlock()
+	return changed
+}
+
+func (m *AccountManager) clearAvatarCache() {
+	m.avatarMu.Lock()
+	m.avatarPaths = make(map[string]string)
+	m.avatarMu.Unlock()
+	m.notifyAvatarReady()
+}
+
+func (m *AccountManager) notifyAvatarReady() {
+	if !m.avatarNotifyPending.CompareAndSwap(false, true) {
+		return
+	}
+	m.post(func() {
+		m.avatarNotifyPending.Store(false)
+		m.State.AvatarVersion.Update(func(v uint64) uint64 { return v + 1 })
+	})
+}
+
+// autoPrefetchSenderAvatars downloads missing profile photos for unique incoming message senders
+// (especially group/supergroup members) concurrently without triggering full message-list rebuilds.
+func (m *AccountManager) autoPrefetchSenderAvatars(id domain.AccountID, peer domain.PeerKey, msgs []domain.Message) {
+	if len(msgs) == 0 {
+		return
+	}
+	type senderAvatarJob struct {
+		senderPeer domain.PeerKey
+		photoID    int64
+		dcID       int
+		fileKey    string
+	}
+
+	m.mu.Lock()
+	rt, ok := m.runtimes[id]
+	if !ok || rt.Backend == nil || rt.Cache == nil || m.activeID != id {
+		m.mu.Unlock()
+		return
+	}
+	b := rt.Backend
+	mediaDir := rt.Cache.MediaDir()
+
+	seen := make(map[string]bool, 16)
+	jobs := make([]senderAvatarJob, 0, 16)
+	recordedAny := false
+	// Scan newest messages first so currently visible group members get avatars first.
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if len(jobs) >= 40 {
+			break
+		}
+		msg := msgs[i]
+		if msg.Outgoing || msg.SenderAvatarPhotoID == 0 {
+			continue
+		}
+		senderPeer := msg.EffectiveSenderPeer()
+		if senderPeer.IsZero() {
+			continue
+		}
+		fileKey := msg.SenderAvatarFileKey
+		if fileKey == "" {
+			fileKey = fmt.Sprintf("avatar_%s_%d_%d", senderPeer.Type, senderPeer.ID, msg.SenderAvatarPhotoID)
+		}
+		if seen[fileKey] {
+			continue
+		}
+		seen[fileKey] = true
+
+		if msg.SenderAvatarLocalPath != "" {
+			if m.recordAvatarPath(fileKey, msg.SenderAvatarLocalPath) {
+				recordedAny = true
+			}
+			continue
+		}
+		if m.ResolveAvatarPath(fileKey, "") != "" {
+			continue
+		}
+		inFlightKey := string(id) + ":sender:" + fileKey
+		if m.avatarInFlight[inFlightKey] {
+			continue
+		}
+		m.avatarInFlight[inFlightKey] = true
+		jobs = append(jobs, senderAvatarJob{
+			senderPeer: senderPeer,
+			photoID:    msg.SenderAvatarPhotoID,
+			dcID:       msg.SenderAvatarDCID,
+			fileKey:    fileKey,
+		})
+	}
+	m.mu.Unlock()
+
+	if recordedAny {
+		m.notifyAvatarReady()
+	}
+
+	if len(jobs) == 0 {
+		return
+	}
+
+	jobCh := make(chan senderAvatarJob, len(jobs))
+	for _, j := range jobs {
+		jobCh <- j
+	}
+	close(jobCh)
+
+	workers := min(4, len(jobs))
+	for w := 0; w < workers; w++ {
+		m.goRun(func() {
+			for job := range jobCh {
+				inFlightKey := string(id) + ":sender:" + job.fileKey
+				func() {
+					defer func() {
+						m.mu.Lock()
+						delete(m.avatarInFlight, inFlightKey)
+						m.mu.Unlock()
+					}()
+
+					if !m.isMediaPrefetchRelevant(id, peer) {
+						return
+					}
+
+					m.mu.Lock()
+					rt, ok := m.runtimes[id]
+					var cachedPath string
+					var found bool
+					if ok && rt.Cache != nil {
+						cachedPath, found = rt.Cache.LookupMedia(job.fileKey)
+					}
+					m.mu.Unlock()
+					if !ok {
+						return
+					}
+					if found && cachedPath != "" {
+						if m.bitmaps != nil {
+							_, _ = m.bitmaps.Load(cachedPath, 64)
+						}
+						if m.recordAvatarPath(job.fileKey, cachedPath) {
+							m.notifyAvatarReady()
+						}
+						return
+					}
+
+					destPath := filepath.Join(mediaDir, sanitizeFileName(job.fileKey+".jpg"))
+					ctx, cancel := context.WithTimeout(m.rootCtx, 20*time.Second)
+					localPath, err := b.DownloadPeerAvatar(ctx, job.senderPeer, job.photoID, job.dcID, destPath)
+					cancel()
+					if err != nil || localPath == "" {
+						return
+					}
+
+					var sizeBytes int64
+					if stat, serr := os.Stat(localPath); serr == nil {
+						sizeBytes = stat.Size()
+					}
+					m.mu.Lock()
+					stillActive := m.activeID == id
+					if rt, ok := m.runtimes[id]; ok && rt.Cache != nil {
+						_ = rt.Cache.PutMedia(job.fileKey, localPath, "image/jpeg", sizeBytes)
+						_ = rt.Cache.PruneMediaLRU(mediaCacheMaxBytes)
+					}
+					m.mu.Unlock()
+
+					if !stillActive {
+						return
+					}
+					// Pre-decode the 64px avatar bitmap on this worker goroutine so UI renders it immediately with zero stutter.
+					if m.bitmaps != nil {
+						_, _ = m.bitmaps.Load(localPath, 64)
+					}
+					if m.recordAvatarPath(job.fileKey, localPath) {
+						m.notifyAvatarReady()
+					}
+				}()
 			}
 		})
 	}
@@ -1194,32 +1471,56 @@ func (m *AccountManager) updateMessageThumbPath(id domain.AccountID, peer domain
 }
 
 func (m *AccountManager) updateMessageMediaProgress(id domain.AccountID, peer domain.PeerKey, stableKey int64, progress float64, localPath string, downloading bool, errText string) {
+	persist := !downloading || localPath != "" || errText != ""
+	progressKey := fmt.Sprintf("%s:%s:%d", id, peer.String(), stableKey)
+
 	m.mu.Lock()
 	rt, ok := m.runtimes[id]
 	if !ok {
 		m.mu.Unlock()
 		return
 	}
-	msgs := rt.Cache.Messages(peer)
-	changed := false
-	for i := range msgs {
-		if msgs[i].StableKey() == stableKey && msgs[i].Media != nil {
-			msgs[i].Media.Progress = progress
-			msgs[i].Media.Downloading = downloading
-			msgs[i].Media.Error = errText
-			if localPath != "" {
-				msgs[i].Media.LocalPath = localPath
-			}
-			if errText != "" && msgs[i].Status == domain.StatusSending {
-				msgs[i].Status = domain.StatusFailed
-			}
-			changed = true
-			break
+	if !persist {
+		now := time.Now()
+		if prev, ok := m.mediaProgressLast[progressKey]; ok &&
+			now.Sub(prev.at) < 100*time.Millisecond &&
+			progress-prev.progress < 0.05 && progress < 1 {
+			m.mu.Unlock()
+			return
 		}
+		m.mediaProgressLast[progressKey] = progressThrottleEntry{at: now, progress: progress}
+	} else {
+		delete(m.mediaProgressLast, progressKey)
 	}
-	if changed {
-		m.setMediaRuntimeLocked(id, peer, stableKey, progress, downloading, errText)
-		_ = rt.Cache.SaveMessages(peer, msgs)
+
+	m.setMediaRuntimeLocked(id, peer, stableKey, progress, downloading, errText)
+
+	var (
+		msgs    []domain.Message
+		changed bool
+	)
+	if persist {
+		msgs = rt.Cache.Messages(peer)
+		for i := range msgs {
+			if msgs[i].StableKey() == stableKey && msgs[i].Media != nil {
+				msgs[i].Media.Progress = progress
+				msgs[i].Media.Downloading = downloading
+				msgs[i].Media.Error = errText
+				if localPath != "" {
+					msgs[i].Media.LocalPath = localPath
+				}
+				if errText != "" && msgs[i].Status == domain.StatusSending {
+					msgs[i].Status = domain.StatusFailed
+				}
+				changed = true
+				break
+			}
+		}
+		if changed {
+			_ = rt.Cache.SaveMessages(peer, msgs)
+		}
+	} else {
+		changed = true
 	}
 	stillActive := m.activeID == id
 	m.mu.Unlock()

@@ -448,3 +448,100 @@ func TestDialogFromChatClassMembershipAndJoinHelpers(t *testing.T) {
 		t.Fatalf("expected USER_ALREADY_PARTICIPANT to be detected")
 	}
 }
+
+func TestConvertMessagePopulatesSenderAvatarAndMinUserInputPeer(t *testing.T) {
+	c, err := NewClient(backend.Config{
+		Account: domain.AccountProfile{ID: "acc_group_avatars"},
+		Credentials: domain.APICredentials{
+			APIID:   12345,
+			APIHash: "0123456789abcdef0123456789abcdef",
+		},
+		SessionStore: storage.NewEncryptedSessionFile(t.TempDir(), t.TempDir()),
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	groupPeer := domain.PeerKey{Type: domain.PeerChannel, ID: 90001}
+	c.rememberChannel(&tg.Channel{
+		ID:         groupPeer.ID,
+		AccessHash: 555666777,
+		Title:      "Go Supergroup",
+		Megagroup:  true,
+	})
+
+	minUser := &tg.User{
+		ID:         88001,
+		Min:        true,
+		AccessHash: 11223344,
+		FirstName:  "Bob",
+		Photo: &tg.UserProfilePhoto{
+			PhotoID: 99887766,
+			DCID:    4,
+		},
+	}
+	names := map[int64]string{
+		minUser.ID: c.rememberUser(minUser),
+	}
+
+	// Min user must NOT pollute accessHashes, but MUST record avatar metadata and MinHash.
+	if got := c.resolveAccessHash(domain.PeerKey{Type: domain.PeerUser, ID: minUser.ID}); got != 0 {
+		t.Fatalf("expected Min user full accessHash to stay 0, got %d", got)
+	}
+
+	converted := c.convertMessage(groupPeer, &tg.Message{
+		ID:      321,
+		PeerID:  &tg.PeerChannel{ChannelID: groupPeer.ID},
+		FromID:  &tg.PeerUser{UserID: minUser.ID},
+		Date:    int(time.Now().Unix()),
+		Message: "hello group",
+	}, names)
+
+	wantSenderPeer := domain.PeerKey{Type: domain.PeerUser, ID: minUser.ID}
+	if converted.SenderPeer != wantSenderPeer || converted.SenderID != minUser.ID {
+		t.Fatalf("unexpected sender peer/id: peer=%+v id=%d", converted.SenderPeer, converted.SenderID)
+	}
+	if converted.SenderName != "Bob" {
+		t.Fatalf("SenderName = %q, want Bob", converted.SenderName)
+	}
+	if converted.SenderAvatarPhotoID != 99887766 || converted.SenderAvatarDCID != 4 || converted.SenderAvatarFileKey != "avatar_user_88001_99887766" {
+		t.Fatalf("unexpected sender avatar metadata: %+v", converted)
+	}
+	if converted.SenderAvatarColor == "" {
+		t.Fatalf("expected non-empty SenderAvatarColor")
+	}
+
+	// Verify avatarInputPeers produces InputPeerUserFromMessage first, then MinHash fallback.
+	candidates, err := c.avatarInputPeers(wantSenderPeer)
+	if err != nil {
+		t.Fatalf("avatarInputPeers: %v", err)
+	}
+	if len(candidates) < 2 {
+		t.Fatalf("expected at least 2 InputPeer candidates (FromMessage + MinHash), got %d: %#v", len(candidates), candidates)
+	}
+	fromMsg, ok := candidates[0].(*tg.InputPeerUserFromMessage)
+	if !ok || fromMsg.UserID != minUser.ID || fromMsg.MsgID != 321 {
+		t.Fatalf("expected first candidate to be InputPeerUserFromMessage{UserID:88001, MsgID:321}, got %#v", candidates[0])
+	}
+	minPeer, ok := candidates[1].(*tg.InputPeerUser)
+	if !ok || minPeer.UserID != minUser.ID || minPeer.AccessHash != 11223344 {
+		t.Fatalf("expected second candidate to be MinHash InputPeerUser, got %#v", candidates[1])
+	}
+
+	// Empty profile photo clears cached avatar photo ID.
+	c.rememberUser(&tg.User{
+		ID:        minUser.ID,
+		FirstName: "Bob",
+		Photo:     &tg.UserProfilePhotoEmpty{},
+	})
+	cleared := c.convertMessage(groupPeer, &tg.Message{
+		ID:      322,
+		PeerID:  &tg.PeerChannel{ChannelID: groupPeer.ID},
+		FromID:  &tg.PeerUser{UserID: minUser.ID},
+		Date:    int(time.Now().Unix()),
+		Message: "removed avatar",
+	}, names)
+	if cleared.SenderAvatarPhotoID != 0 || cleared.SenderAvatarFileKey != "" {
+		t.Fatalf("expected cleared avatar photo metadata, got photoID=%d key=%q", cleared.SenderAvatarPhotoID, cleared.SenderAvatarFileKey)
+	}
+}

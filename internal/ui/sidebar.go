@@ -1070,9 +1070,15 @@ func dialogRow(mgr *app.AccountManager, d domain.Dialog, r ui.ListRow) {
 // with a subtle glass hairline rim and graceful colored initials fallback.
 func peerAvatar(mgr *app.AccountManager, d domain.Dialog, size float32, fontSize float32, showOnline bool) {
 	avatarColor := parseHexOrBrand(d.AvatarColor)
-	var bmp *ui.Bitmap
-	if d.AvatarLocalPath != "" {
-		bmp, _ = mgr.LoadBitmap(d.AvatarLocalPath, int(size*2))
+	initials := d.Initials()
+	title := d.Title
+	fileKey := d.AvatarFileKey
+	fallbackPath := d.AvatarLocalPath
+	maxSide := int(size * 2)
+
+	type peerAvatarState struct {
+		path string
+		bmp  *ui.Bitmap
 	}
 
 	ui.Box().Style(s.Of(
@@ -1091,18 +1097,31 @@ func peerAvatar(mgr *app.AccountManager, d domain.Dialog, size float32, fontSize
 			s.Align(s.Center),
 			s.Justify(s.Center),
 		)).Children(func() {
-			if bmp != nil {
-				ui.Image(bmp).
-					Fit(ui.Cover).
-					Label("会话头像 " + d.Title).
-					Style(s.Of(s.Width(s.Fill), s.Height(s.Fill)))
-			} else {
-				ui.Text(d.Initials()).Style(s.Of(
+			ui.DynamicOn(func() peerAvatarState {
+				_ = mgr.State.AvatarVersion.Get()
+				_ = mgr.State.BitmapVersion.Get()
+				path := mgr.ResolveAvatarPath(fileKey, fallbackPath)
+				if path == "" {
+					return peerAvatarState{}
+				}
+				return peerAvatarState{
+					path: path,
+					bmp:  mgr.LoadBitmapAsync(path, maxSide),
+				}
+			}, func(st peerAvatarState) {
+				if st.bmp != nil {
+					ui.Image(st.bmp).
+						Fit(ui.Cover).
+						Label("会话头像 " + title).
+						Style(s.Of(s.Width(s.Fill), s.Height(s.Fill)))
+					return
+				}
+				ui.Text(initials).Style(s.Of(
 					s.TextColor(s.Hex("#FFFFFF")),
 					s.FontSize(fontSize),
 					s.FontWeight(s.Bold),
 				))
-			}
+			})
 		})
 
 		if showOnline && d.IsOnline {
